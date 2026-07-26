@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pet-companion.local/contracts/action-plan.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "plan_id", "source", "steps", "interrupt_policy", "fallback_action"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "plan_id": {"type": "string", "minLength": 1, "maxLength": 80},
+    "source": {"type": "string", "enum": ["interactive", "simulation"]},
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["idle_observe", "look_at", "walk_to", "greet", "play_ball", "enter_bed", "turn_in_bed", "settle", "withdraw"]
+          },
+          "duration_ms": {"type": "integer", "minimum": 100, "maximum": 10000},
+          "speed": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+          "intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+          "tail_speed": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+          "loops": {"type": "integer", "minimum": 1, "maximum": 3},
+          "target": {"type": "string", "maxLength": 80},
+          "variant": {"type": "string", "enum": ["default", "open", "closed"]}
+        }
+      }
+    },
+    "interrupt_policy": {"const": "at_safe_transition"},
+    "fallback_action": {"const": "idle_observe"}
+  }
+}

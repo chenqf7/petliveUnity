@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "plan_id": "plan_fixture_01",
+  "source": "interactive",
+  "steps": [
+    {"action": "look_at", "duration_ms": 800},
+    {"action": "walk_to", "speed": 0.58, "target": "favorite_bed"},
+    {"action": "enter_bed", "variant": "open"},
+    {"action": "turn_in_bed", "loops": 1},
+    {"action": "settle", "tail_speed": 0.22}
+  ],
+  "interrupt_policy": "at_safe_transition",
+  "fallback_action": "idle_observe"
+}
