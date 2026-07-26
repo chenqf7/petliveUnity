@@ -25,7 +25,13 @@ class GeminiIdentityProvider:
                 types.Part.from_bytes(data=source, mime_type=mime_type),
                 IDENTITY_SHEET_PROMPT,
             ],
-            config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"],
+                image_config=types.ImageConfig(
+                    aspect_ratio="21:9",
+                    image_size="1K",
+                ),
+            ),
         )
         for candidate in getattr(response, "candidates", None) or []:
             content = getattr(candidate, "content", None)

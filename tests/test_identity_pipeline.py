@@ -38,6 +38,13 @@ def _source_png() -> bytes:
     return output.getvalue()
 
 
+def _source_jpeg() -> bytes:
+    with Image.new("RGB", (3, 2), color=(120, 90, 60)) as image:
+        output = BytesIO()
+        image.save(output, format="JPEG")
+    return output.getvalue()
+
+
 def _sheet_png(width: int = 12, height: int = 4) -> bytes:
     with Image.new("RGB", (width, height), color=PANEL_COLORS[0]) as image:
         if width % 3 == 0:
@@ -292,7 +299,10 @@ def test_gemini_provider_sends_reference_part_and_image_config(
     assert reference_part.inline_data.mime_type == "image/png"
     assert isinstance(contents[1], str)
     assert "three equal panels" in contents[1]
-    assert call["config"].response_modalities == ["IMAGE"]
+    config = call["config"]
+    assert config.response_modalities == ["IMAGE"]
+    assert config.image_config.aspect_ratio == "21:9"
+    assert config.image_config.image_size == "1K"
 
 
 @pytest.mark.parametrize(
@@ -334,6 +344,15 @@ def test_fixture_script_extracts_first_image_not_first_inline_data() -> None:
     assert generate_identity_fixture._first_image(response) == b"image-data"
 
 
+def test_fixture_script_normalizes_generated_jpeg_to_png() -> None:
+    normalized = generate_identity_fixture._normalize_png(_source_jpeg())
+
+    assert normalized.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(BytesIO(normalized)) as image:
+        assert image.format == "PNG"
+        assert image.size == (3, 2)
+
+
 def _fake_settings(api_key: str) -> SimpleNamespace:
     secret = SimpleNamespace(get_secret_value=lambda: api_key)
     return SimpleNamespace(
@@ -354,6 +373,33 @@ def test_fixture_script_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> Non
         match="^Set GOOGLE_API_KEY before generating the synthetic fixture$",
     ):
         generate_identity_fixture.main()
+
+
+def test_fixture_script_reports_invalid_generated_image(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        generate_identity_fixture,
+        "Settings",
+        lambda: _fake_settings("test-key"),
+    )
+    response = _response_with_parts([_image_part(b"not an image")])
+    client = FakeClient(response)
+    monkeypatch.setattr(
+        generate_identity_fixture.genai,
+        "Client",
+        lambda *, api_key: client,
+    )
+
+    with pytest.raises(
+        SystemExit,
+        match="^Fixture generation returned an invalid image$",
+    ):
+        generate_identity_fixture.main()
+
+    assert not Path("tests/fixtures/identity/synthetic-cat-source.png").exists()
 
 
 def test_bakeoff_script_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

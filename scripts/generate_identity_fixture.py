@@ -1,7 +1,9 @@
+from io import BytesIO
 from pathlib import Path
 
 from google import genai
 from google.genai import types
+from PIL import Image, UnidentifiedImageError
 
 from pet_companion.settings import Settings
 
@@ -25,6 +27,19 @@ def _first_image(response: object) -> bytes | None:
     return None
 
 
+def _normalize_png(image_bytes: bytes) -> bytes:
+    try:
+        with (
+            Image.open(BytesIO(image_bytes)) as opened,
+            opened.convert("RGBA") as image,
+            BytesIO() as output,
+        ):
+            image.save(output, format="PNG")
+            return output.getvalue()
+    except (UnidentifiedImageError, OSError) as error:
+        raise ValueError("Fixture generation returned an invalid image") from error
+
+
 def main() -> None:
     settings = Settings()
     api_key = settings.google_api_key.get_secret_value()
@@ -40,10 +55,14 @@ def main() -> None:
     image_bytes = _first_image(response)
     if image_bytes is None:
         raise SystemExit("Fixture generation returned no image")
+    try:
+        png_bytes = _normalize_png(image_bytes)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
     output = Path("tests/fixtures/identity/synthetic-cat-source.png")
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(image_bytes)
+    output.write_bytes(png_bytes)
     print(output)
 
 
