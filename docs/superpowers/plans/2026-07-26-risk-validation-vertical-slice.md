@@ -387,29 +387,33 @@ git commit -m "chore: scaffold risk-validation backend"
 
 ### Task 2: Define shared behavior contracts
 
-**Files:**
+**Initial feature files (`feat: define behavior and action contracts`):**
 - Create: `contracts/behavior-intent.schema.json`
 - Create: `contracts/action-plan.schema.json`
 - Create: `contracts/fixtures/behavior-intent.valid.json`
 - Create: `contracts/fixtures/action-plan.valid.json`
 - Create: `contracts/fixtures/action-plan.invalid.json`
-- Modify: `pyproject.toml`
 - Create: `src/pet_companion/contracts.py`
 - Create: `tests/test_contracts.py`
 
-- [ ] **Step 1: Write failing contract tests**
+**Hardening follow-up files (`fix: enforce portable contract validation`):**
+- Modify: `pyproject.toml`
+- Modify: `src/pet_companion/contracts.py`
+- Modify: `tests/test_contracts.py`
+- Modify: `docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md`
+
+#### Phase A: Initial contract feature
+
+- [ ] **Step 1: Write the initial failing contract tests**
 
 ```python
 # tests/test_contracts.py
 import json
-import shutil
-from importlib import resources
 from pathlib import Path
 
 import pytest
 from jsonschema import ValidationError
 
-from pet_companion import contracts
 from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
 
 
@@ -426,148 +430,6 @@ def test_invalid_action_plan_is_rejected() -> None:
 def test_fixture_files_are_json() -> None:
     for path in Path("contracts/fixtures").glob("*.json"):
         assert isinstance(json.loads(path.read_text()), dict)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [float("nan"), float("inf"), float("-inf")],
-    ids=["nan", "positive-infinity", "negative-infinity"],
-)
-def test_action_plan_rejects_non_finite_numbers(value: float) -> None:
-    plan = load_fixture("action-plan.valid.json")
-    plan["steps"][1]["speed"] = value
-
-    with pytest.raises(ValidationError, match="non-finite"):
-        validate_action_plan(plan)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [float("nan"), float("inf"), float("-inf")],
-    ids=["nan", "positive-infinity", "negative-infinity"],
-)
-def test_behavior_intent_rejects_non_finite_numbers(value: float) -> None:
-    intent = load_fixture("behavior-intent.valid.json")
-    intent["intensity"] = value
-
-    with pytest.raises(ValidationError, match="non-finite"):
-        validate_behavior_intent(intent)
-
-
-def test_action_plan_rejects_non_finite_mapping_keys() -> None:
-    plan = load_fixture("action-plan.valid.json")
-    plan["steps"][0][float("nan")] = "unexpected"
-
-    with pytest.raises(ValidationError, match="non-finite"):
-        validate_action_plan(plan)
-
-
-@pytest.mark.parametrize("value", [0.1, 1.0])
-def test_action_plan_accepts_finite_speed_boundaries(value: float) -> None:
-    plan = load_fixture("action-plan.valid.json")
-    plan["steps"][1]["speed"] = value
-
-    validate_action_plan(plan)
-
-
-@pytest.mark.parametrize("value", [0.0, 1.0])
-def test_behavior_intent_accepts_finite_intensity_boundaries(value: float) -> None:
-    intent = load_fixture("behavior-intent.valid.json")
-    intent["intensity"] = value
-
-    validate_behavior_intent(intent)
-
-
-@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e400"])
-def test_load_fixture_rejects_non_finite_json_numbers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str
-) -> None:
-    fixture_dir = tmp_path / "fixtures"
-    fixture_dir.mkdir()
-    (fixture_dir / "non-finite.json").write_text(f'{{"value": {token}}}')
-    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
-
-    with pytest.raises(ValueError, match="non-finite"):
-        load_fixture("non-finite.json")
-
-
-def test_schema_loader_rejects_non_finite_json_numbers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "behavior-intent.schema.json").write_text(
-        '{"type": "object", "maximum": NaN}'
-    )
-    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
-    contracts._validator.cache_clear()
-
-    try:
-        with pytest.raises(ValueError, match="non-finite"):
-            validate_behavior_intent({})
-    finally:
-        contracts._validator.cache_clear()
-
-
-def test_load_fixture_requires_object_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fixture_dir = tmp_path / "fixtures"
-    fixture_dir.mkdir()
-    (fixture_dir / "array.json").write_text("[]")
-    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
-
-    with pytest.raises(TypeError, match="object"):
-        load_fixture("array.json")
-
-
-@pytest.mark.parametrize("path_kind", ["parent", "nested", "absolute"])
-def test_load_fixture_requires_basename(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
-) -> None:
-    contracts_dir = tmp_path / "contracts"
-    fixture_dir = contracts_dir / "fixtures"
-    fixture_dir.mkdir(parents=True)
-    outside = contracts_dir / "outside.json"
-    outside.write_text("{}")
-    nested = fixture_dir / "nested"
-    nested.mkdir()
-    (nested / "fixture.json").write_text("{}")
-    absolute = tmp_path / "absolute.json"
-    absolute.write_text("{}")
-    names = {
-        "parent": "../outside.json",
-        "nested": "nested/fixture.json",
-        "absolute": str(absolute),
-    }
-    monkeypatch.setattr(contracts, "CONTRACTS", contracts_dir)
-
-    with pytest.raises(ValueError, match="basename"):
-        load_fixture(names[path_kind])
-
-
-def test_contracts_fall_back_to_package_resources(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    package_root = tmp_path / "package"
-    shutil.copytree(Path("contracts"), package_root / "_contracts")
-    source_contracts = tmp_path / "missing-source-contracts"
-    real_files = resources.files
-
-    def package_files(anchor: str) -> resources.abc.Traversable:
-        if anchor == "pet_companion":
-            return package_root
-        return real_files(anchor)
-
-    monkeypatch.setattr(contracts, "CONTRACTS", source_contracts)
-    monkeypatch.setattr(resources, "files", package_files)
-    contracts._validator.cache_clear()
-
-    try:
-        validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
-        validate_action_plan(load_fixture("action-plan.valid.json"))
-        with pytest.raises(ValidationError):
-            validate_action_plan(load_fixture("action-plan.invalid.json"))
-    finally:
-        contracts._validator.cache_clear()
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -578,12 +440,9 @@ Run:
 uv run pytest tests/test_contracts.py -q
 ```
 
-Expected: FAIL because `pet_companion.contracts` does not exist. When hardening an
-existing Task 2 implementation, the new tests must instead fail because NaN is
-accepted, non-standard JSON numbers decode, unsafe fixture names are accepted,
-and a missing source contract tree does not fall back to package resources.
+Expected: collection fails because `pet_companion.contracts` does not exist.
 
-- [ ] **Step 3: Add complete JSON Schemas, fixtures, strict loading, and wheel resources**
+- [ ] **Step 3: Add the canonical JSON Schemas, fixtures, and initial loader**
 
 `contracts/behavior-intent.schema.json`:
 
@@ -718,6 +577,285 @@ and a missing source contract tree does not fall back to package resources.
 # src/pet_companion/contracts.py
 import json
 from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACTS = ROOT / "contracts"
+
+
+@lru_cache(maxsize=2)
+def _validator(name: str) -> Draft202012Validator:
+    schema = json.loads((CONTRACTS / name).read_text())
+    return Draft202012Validator(schema)
+
+
+def validate_behavior_intent(value: dict[str, Any]) -> None:
+    _validator("behavior-intent.schema.json").validate(value)
+
+
+def validate_action_plan(value: dict[str, Any]) -> None:
+    _validator("action-plan.schema.json").validate(value)
+
+
+def load_fixture(name: str) -> dict[str, Any]:
+    return json.loads((CONTRACTS / "fixtures" / name).read_text())
+```
+
+- [ ] **Step 4: Run the initial contract tests**
+
+Run:
+
+```bash
+uv run pytest tests/test_contracts.py -q
+```
+
+Expected: all three initial tests pass.
+
+- [ ] **Step 5: Commit the initial seven-file feature**
+
+```bash
+git add contracts/behavior-intent.schema.json contracts/action-plan.schema.json \
+  contracts/fixtures/behavior-intent.valid.json \
+  contracts/fixtures/action-plan.valid.json \
+  contracts/fixtures/action-plan.invalid.json \
+  src/pet_companion/contracts.py tests/test_contracts.py
+git commit -m "feat: define behavior and action contracts"
+```
+
+#### Phase B: Portable and strict validation hardening
+
+- [ ] **Step 6: Extend the contract suite with hardening coverage**
+
+Replace `tests/test_contracts.py` with this final form:
+
+```python
+import json
+import shutil
+from importlib import resources
+from pathlib import Path
+
+import pytest
+from jsonschema import SchemaError, ValidationError
+
+from pet_companion import contracts
+from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
+
+
+def test_valid_fixtures_match_contracts() -> None:
+    validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
+    validate_action_plan(load_fixture("action-plan.valid.json"))
+
+
+def test_invalid_action_plan_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        validate_action_plan(load_fixture("action-plan.invalid.json"))
+
+
+def test_fixture_files_are_json() -> None:
+    for path in Path("contracts/fixtures").glob("*.json"):
+        assert isinstance(json.loads(path.read_text()), dict)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_action_plan_rejects_non_finite_numbers(value: float) -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_action_plan(plan)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_behavior_intent_rejects_non_finite_numbers(value: float) -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["intensity"] = value
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_behavior_intent(intent)
+
+
+def test_action_plan_rejects_non_finite_mapping_keys() -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][0][float("nan")] = "unexpected"
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_action_plan(plan)
+
+
+@pytest.mark.parametrize("value", [0.1, 1.0])
+def test_action_plan_accepts_finite_speed_boundaries(value: float) -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+
+    validate_action_plan(plan)
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_behavior_intent_accepts_finite_intensity_boundaries(value: float) -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["intensity"] = value
+
+    validate_behavior_intent(intent)
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_load_fixture_rejects_non_finite_json_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    fixture_dir = tmp_path / "fixtures"
+    fixture_dir.mkdir()
+    (fixture_dir / "non-finite.json").write_text(f'{{"value": {token}}}')
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+
+    with pytest.raises(ValueError, match="non-finite"):
+        load_fixture("non-finite.json")
+
+
+def test_schema_loader_rejects_non_finite_json_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "behavior-intent.schema.json").write_text(
+        '{"type": "object", "maximum": NaN}'
+    )
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+    contracts._validator.cache_clear()
+
+    try:
+        with pytest.raises(ValueError, match="non-finite"):
+            validate_behavior_intent({})
+    finally:
+        contracts._validator.cache_clear()
+
+
+def test_schema_loader_rejects_invalid_draft_2020_12_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "behavior-intent.schema.json").write_text('{"type": 42}')
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+    contracts._validator.cache_clear()
+
+    try:
+        with pytest.raises(SchemaError):
+            validate_behavior_intent({})
+    finally:
+        contracts._validator.cache_clear()
+
+
+def test_load_fixture_requires_object_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture_dir = tmp_path / "fixtures"
+    fixture_dir.mkdir()
+    (fixture_dir / "array.json").write_text("[]")
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+
+    with pytest.raises(TypeError, match="object"):
+        load_fixture("array.json")
+
+
+@pytest.mark.parametrize("path_kind", ["parent", "nested", "absolute"])
+def test_load_fixture_requires_basename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
+) -> None:
+    contracts_dir = tmp_path / "contracts"
+    fixture_dir = contracts_dir / "fixtures"
+    fixture_dir.mkdir(parents=True)
+    outside = contracts_dir / "outside.json"
+    outside.write_text("{}")
+    nested = fixture_dir / "nested"
+    nested.mkdir()
+    (nested / "fixture.json").write_text("{}")
+    absolute = tmp_path / "absolute.json"
+    absolute.write_text("{}")
+    names = {
+        "parent": "../outside.json",
+        "nested": "nested/fixture.json",
+        "absolute": str(absolute),
+    }
+    monkeypatch.setattr(contracts, "CONTRACTS", contracts_dir)
+
+    with pytest.raises(ValueError, match="basename"):
+        load_fixture(names[path_kind])
+
+
+def test_contracts_fall_back_to_package_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package_root = tmp_path / "package"
+    shutil.copytree(Path("contracts"), package_root / "_contracts")
+    source_contracts = tmp_path / "missing-source-contracts"
+    real_files = resources.files
+
+    def package_files(anchor: str) -> resources.abc.Traversable:
+        if anchor == "pet_companion":
+            return package_root
+        return real_files(anchor)
+
+    monkeypatch.setattr(contracts, "CONTRACTS", source_contracts)
+    monkeypatch.setattr(resources, "files", package_files)
+    contracts._validator.cache_clear()
+
+    try:
+        validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
+        validate_action_plan(load_fixture("action-plan.valid.json"))
+        with pytest.raises(ValidationError):
+            validate_action_plan(load_fixture("action-plan.invalid.json"))
+    finally:
+        contracts._validator.cache_clear()
+```
+
+- [ ] **Step 7: Capture the hardening RED**
+
+Run the focused suite against the initial implementation:
+
+```bash
+uv run pytest tests/test_contracts.py -q
+```
+
+Expected: FAIL because NaN bypasses range checks, Python accepts non-standard
+and overflow-created non-finite numbers, invalid schema shapes are not
+meta-validated, unsafe fixture paths and non-object roots are accepted, and a
+missing source contract tree has no package-resource fallback.
+
+Build and install the still-unhardened wheel from a temporary directory:
+
+```bash
+hardening_red="$(mktemp -d)"
+uv build --wheel --out-dir "$hardening_red/dist"
+uv run python -m zipfile -l "$hardening_red"/dist/*.whl
+uv venv "$hardening_red/venv"
+uv pip install --python "$hardening_red/venv/bin/python" jsonschema
+uv pip install --python "$hardening_red/venv/bin/python" --no-deps \
+  "$hardening_red"/dist/*.whl
+mkdir "$hardening_red/run"
+(
+  cd "$hardening_red/run"
+  "$hardening_red/venv/bin/python" -c \
+    'from pet_companion.contracts import load_fixture; load_fixture("action-plan.valid.json")'
+)
+```
+
+Expected: the wheel listing contains no `pet_companion/_contracts` files and the
+isolated load fails with `FileNotFoundError`.
+
+- [ ] **Step 8: Add strict portable contract loading**
+
+Replace `src/pet_companion/contracts.py` with the final implementation:
+
+```python
+import json
+from functools import lru_cache
 from importlib import resources
 from math import isfinite
 from pathlib import Path
@@ -789,8 +927,8 @@ def load_fixture(name: str) -> dict[str, Any]:
     return _decode_json_object(_contract_text("fixtures", name))
 ```
 
-Keep `contracts/` as the canonical Unity/Python source tree and map that tree into
-the built wheel:
+Keep `contracts/` as the canonical Unity/Python source tree and map it into the
+wheel:
 
 ```toml
 # pyproject.toml
@@ -798,7 +936,10 @@ the built wheel:
 "contracts" = "pet_companion/_contracts"
 ```
 
-- [ ] **Step 4: Run contract and installed-wheel verification**
+Update this Task 2 section and Task 14 so the plan records the strict validation
+and installed-wheel checks.
+
+- [ ] **Step 9: Verify the hardened contracts and installed wheel**
 
 Run:
 
@@ -828,21 +969,33 @@ except ValidationError:
     pass
 else:
     raise AssertionError("invalid action fixture was accepted")
+
+for value in (float("nan"), float("inf"), float("-inf")):
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+    try:
+        validate_action_plan(plan)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(f"non-finite action speed was accepted: {value!r}")
 PY
 )
 ```
 
 Expected: all focused tests pass; both schemas meta-validate; direct NaN and
 infinities plus decoded `NaN`, `Infinity`, `-Infinity`, and `1e400` are rejected;
-finite range boundaries remain valid; the wheel contains
-`pet_companion/_contracts/{behavior-intent.schema.json,action-plan.schema.json,fixtures/...}`;
-and the isolated smoke test passes outside the repository.
+finite range boundaries remain valid; the wheel contains both schemas and all
+three fixtures under `pet_companion/_contracts`; and, outside the repository,
+the isolated install validates both valid fixtures while rejecting the invalid
+fixture and each of NaN, positive infinity, and negative infinity.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 10: Commit the hardening follow-up**
 
 ```bash
-git add contracts pyproject.toml src/pet_companion/contracts.py tests/test_contracts.py
-git commit -m "feat: define behavior and action contracts"
+git add docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md \
+  pyproject.toml src/pet_companion/contracts.py tests/test_contracts.py
+git commit -m "fix: enforce portable contract validation"
 ```
 
 ### Task 3: Implement deterministic action compilation
@@ -2793,13 +2946,24 @@ except ValidationError:
     pass
 else:
     raise AssertionError("invalid action fixture was accepted")
+
+for value in (float("nan"), float("inf"), float("-inf")):
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+    try:
+        validate_action_plan(plan)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(f"non-finite action speed was accepted: {value!r}")
 PY
 )
 ```
 
 Expected: the wheel contains both schemas and all fixtures under
 `pet_companion/_contracts`; from outside the repository, the isolated
-installation validates both valid fixtures and rejects the invalid action plan.
+installation validates both valid fixtures and rejects the invalid action plan,
+NaN, positive infinity, and negative infinity.
 
 - [ ] **Step 3: Run Unity verification**
 

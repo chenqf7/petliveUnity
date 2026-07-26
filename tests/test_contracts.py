@@ -4,7 +4,7 @@ from importlib import resources
 from pathlib import Path
 
 import pytest
-from jsonschema import ValidationError
+from jsonschema import SchemaError, ValidationError
 
 from pet_companion import contracts
 from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
@@ -99,6 +99,20 @@ def test_schema_loader_rejects_non_finite_json_numbers(
 
     try:
         with pytest.raises(ValueError, match="non-finite"):
+            validate_behavior_intent({})
+    finally:
+        contracts._validator.cache_clear()
+
+
+def test_schema_loader_rejects_invalid_draft_2020_12_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "behavior-intent.schema.json").write_text('{"type": 42}')
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+    contracts._validator.cache_clear()
+
+    try:
+        with pytest.raises(SchemaError):
             validate_behavior_intent({})
     finally:
         contracts._validator.cache_clear()
