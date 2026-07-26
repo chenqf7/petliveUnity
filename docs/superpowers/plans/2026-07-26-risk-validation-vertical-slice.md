@@ -58,6 +58,8 @@ Do not start a successor plan until this plan's go/no-go report passes all three
 │   ├── test_contracts.py
 │   ├── test_director.py
 │   ├── test_identity_pipeline.py
+│   ├── test_settings.py
+│   ├── test_unity_script.py
 │   └── fixtures/
 │       └── identity/
 │           └── synthetic-cat-source.png
@@ -107,7 +109,9 @@ Do not start a successor plan until this plan's go/no-go report passes all three
 
 - Gemini image generation supports image-and-text input and documents video input for `gemini-3.1-flash-image`: [Google AI image generation](https://ai.google.dev/gemini-api/docs/generate-content/image-generation).
 - Unity Test Framework supports Edit Mode and Play Mode tests: [Unity Test Framework](https://docs.unity3d.com/Manual/com.unity.test-framework.html).
+- Unity's Editor command-line reference warns that `-quit` must not be combined with `-runTests`: [Unity Editor command-line arguments](https://docs.unity3d.com/6000.3/Documentation/Manual/EditorCommandLineArguments.html).
 - Unity CLI is experimental and supports editor/project management plus the Pipeline package: [Unity CLI documentation](https://docs.unity.com/en-us/unity-cli/use-unity-cli).
+- Starlette's TestClient uses the `httpx2` package: [Starlette TestClient](https://www.starlette.io/testclient/).
 
 ### Task 1: Scaffold the Python prototype
 
@@ -120,9 +124,11 @@ Do not start a successor plan until this plan's go/no-go report passes all three
 - Create: `src/pet_companion/settings.py`
 - Create: `scripts/unity.sh`
 - Create: `tests/test_api.py`
+- Create: `tests/test_settings.py`
+- Create: `tests/test_unity_script.py`
 - Modify: `.gitignore`
 
-- [ ] **Step 1: Write the failing health-check test**
+- [ ] **Step 1: Write the failing scaffold tests**
 
 ```python
 # tests/test_api.py
@@ -136,6 +142,58 @@ def test_health_check() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+```
+
+```python
+# tests/test_settings.py
+from pet_companion.settings import Settings
+
+
+def test_google_api_key_is_secret() -> None:
+    raw_key = "super-secret-test-key"
+    settings = Settings(google_api_key=raw_key)
+
+    assert raw_key not in repr(settings)
+    assert raw_key not in settings.model_dump_json()
+    assert settings.google_api_key.get_secret_value() == raw_key
+```
+
+```python
+# tests/test_unity_script.py
+import os
+import subprocess
+from pathlib import Path
+
+
+def test_unity_test_command_waits_for_editmode_results(tmp_path: Path) -> None:
+    fake_editor = tmp_path / "fake-unity"
+    fake_editor.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+    fake_editor.chmod(0o755)
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "unity.sh"
+    environment = os.environ | {"UNITY_EDITOR_BINARY": str(fake_editor)}
+    completed = subprocess.run(
+        [script_path, "test", "editmode"],
+        cwd=tmp_path,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.stdout.splitlines() == [
+        "-batchmode",
+        "-nographics",
+        "-projectPath",
+        "clients/unity/PetCompanion",
+        "-runTests",
+        "-testPlatform",
+        "editmode",
+        "-testResults",
+        "clients/unity/PetCompanion/TestResults/editmode.xml",
+        "-logFile",
+        "clients/unity/PetCompanion/TestResults/editmode.log",
+    ]
 ```
 
 - [ ] **Step 2: Create the package definition and verify the test fails**
@@ -159,7 +217,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-  "httpx",
+  "httpx2",
   "pytest",
   "pytest-asyncio",
   "pytest-cov",
@@ -186,10 +244,10 @@ Run:
 
 ```bash
 uv sync
-uv run pytest tests/test_api.py -q
+uv run pytest tests/test_api.py tests/test_settings.py tests/test_unity_script.py -q
 ```
 
-Expected: FAIL because `pet_companion.api` does not exist.
+Expected: FAIL because the package and Unity adapter do not exist.
 
 - [ ] **Step 3: Implement the minimal app and settings**
 
@@ -201,11 +259,12 @@ __version__ = "0.1.0"
 
 ```python
 # src/pet_companion/settings.py
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    google_api_key: str = ""
+    google_api_key: SecretStr = SecretStr("")
     identity_model: str = "gemini-3.1-flash-image"
     director_model: str = "gemini-2.5-flash"
     director_timeout_seconds: float = 2.5
@@ -279,7 +338,6 @@ fi
 "${editor_binary}" \
   -batchmode \
   -nographics \
-  -quit \
   -projectPath "${project_path}" \
   -runTests \
   -testPlatform "${platform}" \
@@ -314,16 +372,16 @@ clients/unity/PetCompanion/TestResults/
 Run:
 
 ```bash
-uv run pytest tests/test_api.py -q
+uv run pytest tests/test_api.py tests/test_settings.py tests/test_unity_script.py -q
 uv run ruff check src tests
 ```
 
-Expected: one passing test and no lint errors.
+Expected: three passing tests, no Starlette deprecation warning, and no lint errors.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add .gitignore .env.example Makefile pyproject.toml uv.lock src scripts/unity.sh tests/test_api.py
+git add .gitignore .env.example Makefile pyproject.toml uv.lock src scripts/unity.sh tests
 git commit -m "chore: scaffold risk-validation backend"
 ```
 
@@ -940,7 +998,10 @@ from pet_companion.settings import Settings
 async def main() -> None:
     settings = Settings()
     director = Director(
-        GeminiIntentModel(settings.google_api_key, settings.director_model),
+        GeminiIntentModel(
+            settings.google_api_key.get_secret_value(),
+            settings.director_model,
+        ),
         timeout_seconds=settings.director_timeout_seconds,
     )
     context = {
@@ -1276,9 +1337,10 @@ from pet_companion.settings import Settings
 
 def main() -> None:
     settings = Settings()
-    if not settings.google_api_key:
+    api_key = settings.google_api_key.get_secret_value()
+    if not api_key:
         raise SystemExit("Set GOOGLE_API_KEY before generating the synthetic fixture")
-    client = genai.Client(api_key=settings.google_api_key)
+    client = genai.Client(api_key=api_key)
     response = client.models.generate_content(
         model=settings.identity_model,
         contents=(
@@ -1316,6 +1378,9 @@ from pet_companion.settings import Settings
 
 def main() -> None:
     settings = Settings()
+    api_key = settings.google_api_key.get_secret_value()
+    if not api_key:
+        raise SystemExit("Set GOOGLE_API_KEY before running the identity bake-off")
     source_path = Path("tests/fixtures/identity/synthetic-cat-source.png")
     if not source_path.exists():
         raise SystemExit(f"Missing fixture: {source_path}")
@@ -1324,7 +1389,7 @@ def main() -> None:
     manifest = generate_avatar_views(
         source=source_path.read_bytes(),
         mime_type="image/png",
-        provider=GeminiIdentityProvider(settings.google_api_key, settings.identity_model),
+        provider=GeminiIdentityProvider(api_key, settings.identity_model),
         output_dir=output_dir,
     )
     print(output_dir / "manifest.json")
@@ -2138,7 +2203,7 @@ git commit -m "feat: connect Unity runtime to behavior director"
 
 **Files:**
 - Modify: `scripts/unity.sh`
-- Create: `tests/test_unity_script.py`
+- Modify: `tests/test_unity_script.py`
 
 - [ ] **Step 1: Write failing adapter tests**
 
@@ -2146,6 +2211,38 @@ git commit -m "feat: connect Unity runtime to behavior director"
 # tests/test_unity_script.py
 import os
 import subprocess
+from pathlib import Path
+
+
+def test_unity_test_command_waits_for_editmode_results(tmp_path: Path) -> None:
+    fake_editor = tmp_path / "fake-unity"
+    fake_editor.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+    fake_editor.chmod(0o755)
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "unity.sh"
+    environment = os.environ | {"UNITY_EDITOR_BINARY": str(fake_editor)}
+    completed = subprocess.run(
+        [script_path, "test", "editmode"],
+        cwd=tmp_path,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.stdout.splitlines() == [
+        "-batchmode",
+        "-nographics",
+        "-projectPath",
+        "clients/unity/PetCompanion",
+        "-runTests",
+        "-testPlatform",
+        "editmode",
+        "-testResults",
+        "clients/unity/PetCompanion/TestResults/editmode.xml",
+        "-logFile",
+        "clients/unity/PetCompanion/TestResults/editmode.log",
+    ]
 
 
 def test_unity_script_rejects_unknown_command() -> None:
@@ -2175,6 +2272,7 @@ def test_unity_script_dry_run_prints_editor_command() -> None:
 
     assert result.returncode == 0
     assert "-testPlatform editmode" in result.stdout
+    assert "-quit" not in result.stdout
 ```
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -2185,7 +2283,7 @@ Run:
 uv run pytest tests/test_unity_script.py -q
 ```
 
-Expected: one test passes and the dry-run test fails because the initial adapter checks for an executable editor before exposing its command.
+Expected: two tests pass and the dry-run test fails because the initial adapter checks for an executable editor before exposing its command.
 
 - [ ] **Step 3: Add dry-run inspection without opening the Unity Editor**
 
@@ -2215,7 +2313,7 @@ editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.7f1/
 
 if [[ "${UNITY_DRY_RUN:-0}" == "1" ]]; then
   printf '%s\n' \
-    "${editor_binary} -batchmode -nographics -quit -projectPath ${project_path} -runTests -testPlatform ${platform} -testResults ${results_path}/${platform}.xml -logFile ${results_path}/${platform}.log"
+    "${editor_binary} -batchmode -nographics -projectPath ${project_path} -runTests -testPlatform ${platform} -testResults ${results_path}/${platform}.xml -logFile ${results_path}/${platform}.log"
   exit 0
 fi
 
@@ -2227,7 +2325,6 @@ fi
 "${editor_binary}" \
   -batchmode \
   -nographics \
-  -quit \
   -projectPath "${project_path}" \
   -runTests \
   -testPlatform "${platform}" \

@@ -28,7 +28,6 @@ fi
 "${editor_binary}" \
   -batchmode \
   -nographics \
-  -quit \
   -projectPath "${project_path}" \
   -runTests \
   -testPlatform "${platform}" \
