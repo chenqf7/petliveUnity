@@ -660,6 +660,40 @@ def test_fixture_files_are_json() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "error_type"),
+    [
+        ("[]", TypeError),
+        ('{"value": NaN}', ValueError),
+        ('{"value": 1e400}', ValueError),
+    ],
+    ids=["array-root", "nan", "overflow"],
+)
+def test_decode_json_object_is_public_and_strict(
+    text: str,
+    error_type: type[Exception],
+) -> None:
+    with pytest.raises(error_type):
+        contracts.decode_json_object(text)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "../behavior-intent.schema.json", "fixtures/action-plan.valid.json", "unknown.json"],
+    ids=["empty", "parent", "nested", "unknown"],
+)
+def test_load_contract_schema_requires_known_contract_name(name: str) -> None:
+    with pytest.raises(ValueError, match="contract schema"):
+        contracts.load_contract_schema(name)
+
+
+def test_load_contract_schema_returns_canonical_schema() -> None:
+    schema = contracts.load_contract_schema("behavior-intent.schema.json")
+
+    assert schema["$id"].endswith("/behavior-intent.schema.json")
+    assert schema["type"] == "object"
+
+
+@pytest.mark.parametrize(
     "value",
     [float("nan"), float("inf"), float("-inf")],
     ids=["nan", "positive-infinity", "negative-infinity"],
@@ -725,9 +759,7 @@ def test_load_fixture_rejects_non_finite_json_numbers(
 def test_schema_loader_rejects_non_finite_json_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "behavior-intent.schema.json").write_text(
-        '{"type": "object", "maximum": NaN}'
-    )
+    (tmp_path / "behavior-intent.schema.json").write_text('{"type": "object", "maximum": NaN}')
     monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
     contracts._validator.cache_clear()
 
@@ -752,9 +784,7 @@ def test_schema_loader_rejects_invalid_draft_2020_12_schema(
         contracts._validator.cache_clear()
 
 
-def test_load_fixture_requires_object_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_load_fixture_requires_object_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixture_dir = tmp_path / "fixtures"
     fixture_dir.mkdir()
     (fixture_dir / "array.json").write_text("[]")
@@ -807,6 +837,8 @@ def test_contracts_fall_back_to_package_resources(
     contracts._validator.cache_clear()
 
     try:
+        schema = contracts.load_contract_schema("behavior-intent.schema.json")
+        assert schema["type"] == "object"
         validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
         validate_action_plan(load_fixture("action-plan.valid.json"))
         with pytest.raises(ValidationError):
@@ -825,8 +857,9 @@ uv run pytest tests/test_contracts.py -q
 
 Expected: FAIL because NaN bypasses range checks, Python accepts non-standard
 and overflow-created non-finite numbers, invalid schema shapes are not
-meta-validated, unsafe fixture paths and non-object roots are accepted, and a
-missing source contract tree has no package-resource fallback.
+meta-validated, the public strict decoder and allowlisted schema loader do not
+exist, unsafe fixture paths and non-object roots are accepted, and a missing
+source contract tree has no package-resource fallback.
 
 Build and install the still-unhardened wheel from a temporary directory:
 
@@ -865,6 +898,12 @@ from jsonschema import Draft202012Validator, ValidationError
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = ROOT / "contracts"
+_CONTRACT_SCHEMA_NAMES = frozenset(
+    {
+        "action-plan.schema.json",
+        "behavior-intent.schema.json",
+    }
+)
 
 
 def _contract_text(*parts: str) -> str:
@@ -890,7 +929,7 @@ def _ensure_finite(value: Any) -> None:
             _ensure_finite(nested)
 
 
-def _decode_json_object(text: str) -> dict[str, Any]:
+def decode_json_object(text: str) -> dict[str, Any]:
     value = json.loads(text, parse_constant=_reject_non_finite_constant)
     if not isinstance(value, dict):
         raise TypeError("JSON root must be an object")
@@ -898,11 +937,17 @@ def _decode_json_object(text: str) -> dict[str, Any]:
     return value
 
 
+def load_contract_schema(name: str) -> dict[str, Any]:
+    if name not in _CONTRACT_SCHEMA_NAMES:
+        raise ValueError(f"unknown contract schema: {name!r}")
+    schema = decode_json_object(_contract_text(name))
+    Draft202012Validator.check_schema(schema)
+    return schema
+
+
 @lru_cache(maxsize=2)
 def _validator(name: str) -> Draft202012Validator:
-    schema = _decode_json_object(_contract_text(name))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    return Draft202012Validator(load_contract_schema(name))
 
 
 def validate_behavior_intent(value: dict[str, Any]) -> None:
@@ -924,7 +969,7 @@ def validate_action_plan(value: dict[str, Any]) -> None:
 def load_fixture(name: str) -> dict[str, Any]:
     if not name or Path(name).name != name or name in {".", ".."}:
         raise ValueError("fixture name must be a basename")
-    return _decode_json_object(_contract_text("fixtures", name))
+    return decode_json_object(_contract_text("fixtures", name))
 ```
 
 Keep `contracts/` as the canonical Unity/Python source tree and map it into the
@@ -936,8 +981,9 @@ wheel:
 "contracts" = "pet_companion/_contracts"
 ```
 
-Update this Task 2 section and Task 14 so the plan records the strict validation
-and installed-wheel checks.
+Keep the Task 2, Task 5 Phase B, and Task 14 snippets synchronized around the
+public strict loader, packaged contract resources, and offline director
+construction.
 
 - [ ] **Step 9: Verify the hardened contracts and installed wheel**
 
@@ -959,8 +1005,15 @@ mkdir "$task2_tmp/run"
   "$task2_tmp/venv/bin/python" - <<'PY'
 from jsonschema import ValidationError
 
-from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
+from pet_companion.contracts import (
+    load_contract_schema,
+    load_fixture,
+    validate_action_plan,
+    validate_behavior_intent,
+)
 
+schema = load_contract_schema("behavior-intent.schema.json")
+assert schema["type"] == "object"
 validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
 validate_action_plan(load_fixture("action-plan.valid.json"))
 try:
@@ -1273,10 +1326,19 @@ git commit -m "feat: build evidence-safe behavior context"
 
 ### Task 5: Add a model director with validated fallback
 
-**Files:**
+**Phase A files (`feat: add validated behavior director fallback`):**
 - Create: `src/pet_companion/behavior/director.py`
 - Create: `tests/test_director.py`
 - Create: `scripts/run_director_bakeoff.py`
+
+**Phase B files (`fix: harden director provider boundary`):**
+- Modify: `src/pet_companion/contracts.py`
+- Modify: `src/pet_companion/behavior/director.py`
+- Modify: `tests/test_contracts.py`
+- Modify: `tests/test_director.py`
+- Modify: `docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md`
+
+#### Phase A: Initial director feature
 
 - [ ] **Step 1: Write failing director tests**
 
@@ -1479,22 +1541,601 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-- [ ] **Step 4: Run director tests and the live provider bake-off**
+- [ ] **Step 4: Run director tests and gate the live provider bake-off**
 
 Run:
 
 ```bash
 uv run pytest tests/test_director.py -q
-uv run python scripts/run_director_bakeoff.py
+uv run python -m py_compile scripts/run_director_bakeoff.py
 ```
 
-Expected: two passing tests; the live bake-off validates 20 ActionPlans and reports no more than two degraded results.
+Expected: two passing tests and a compiling bake-off script. Check whether
+`GOOGLE_API_KEY` is nonempty without printing it. With no key, do not run paid
+calls and confirm a forced-empty key fails clearly. With an existing key and
+explicit authorization, run the live bake-off; it validates 20 ActionPlans and
+allows no more than two degraded results.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/pet_companion/behavior/director.py tests/test_director.py scripts/run_director_bakeoff.py
 git commit -m "feat: add validated behavior director fallback"
+```
+
+#### Phase B: Harden provider, response, and packaged-resource boundaries
+
+- [ ] **Step 6: Add provider, schema-resource, strict-output, success, and cancellation regressions**
+
+Replace `tests/test_director.py` with this RED form:
+
+```python
+import asyncio
+from typing import Any
+
+import httpx
+import pytest
+from google.genai import errors
+
+import pet_companion.behavior.director as director_module
+from pet_companion.behavior.director import Director, DirectorResult, GeminiIntentModel
+from pet_companion.contracts import validate_action_plan
+
+
+class FakeModel:
+    def __init__(
+        self,
+        payload: dict[str, object] | None = None,
+        error: Exception | None = None,
+        delay_seconds: float = 0.0,
+    ):
+        self.payload = payload
+        self.error = error
+        self.delay_seconds = delay_seconds
+
+    async def generate_intent(self, context: dict[str, object]) -> dict[str, object]:
+        await asyncio.sleep(self.delay_seconds)
+        if self.error is not None:
+            raise self.error
+        assert self.payload is not None
+        return self.payload
+
+
+class FakeResponse:
+    def __init__(self, text: str | None):
+        self.text = text
+
+
+class FakeModels:
+    def __init__(
+        self,
+        response_text: str | None = None,
+        error: Exception | None = None,
+    ):
+        self.response_text = response_text
+        self.error = error
+
+    async def generate_content(self, **kwargs: object) -> FakeResponse:
+        if self.error is not None:
+            raise self.error
+        return FakeResponse(self.response_text)
+
+
+class FakeAio:
+    def __init__(self, models: FakeModels):
+        self.models = models
+
+
+class FakeGenAIClient:
+    def __init__(
+        self,
+        response_text: str | None = None,
+        error: Exception | None = None,
+    ):
+        self.aio = FakeAio(FakeModels(response_text=response_text, error=error))
+
+
+class CancellableModel:
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
+def valid_settle_intent() -> dict[str, object]:
+    return {
+        "schema_version": "1.0",
+        "intent_id": "intent_test_01",
+        "intent": "approach_and_settle",
+        "emotion": "cautious_affection",
+        "intensity": 0.64,
+        "target": {"kind": "prop", "id": "favorite_bed"},
+        "reason_refs": ["habit:observe_first"],
+        "caption_mode": "optional",
+    }
+
+
+@pytest.mark.asyncio
+async def test_valid_model_output_compiles_favorite_bed_sequence() -> None:
+    director = Director(FakeModel(payload=valid_settle_intent()))
+
+    result = await director.direct(
+        {"user_input": "rest", "memories": []},
+        {"favorite_bed"},
+    )
+
+    assert result.degraded is False
+    assert result.reason == "model"
+    assert [step["action"] for step in result.plan["steps"]] == [
+        "look_at",
+        "walk_to",
+        "enter_bed",
+        "turn_in_bed",
+        "settle",
+    ]
+    validate_action_plan(result.plan)
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_output_degrades_to_safe_plan() -> None:
+    director = Director(FakeModel(payload={"intent": "run_code"}))
+
+    result = await director.direct({"user_input": "hello", "memories": []}, set())
+
+    assert isinstance(result, DirectorResult)
+    assert result.degraded is True
+    assert result.plan["steps"][0]["action"] == "idle_observe"
+
+
+@pytest.mark.asyncio
+async def test_model_timeout_degrades_to_safe_plan() -> None:
+    director = Director(
+        FakeModel(payload={"unused": True}, delay_seconds=0.02),
+        timeout_seconds=0.001,
+    )
+
+    result = await director.direct({"user_input": "hello", "memories": []}, set())
+
+    assert result.degraded is True
+    assert result.reason == "model_error"
+
+
+@pytest.mark.parametrize(
+    "provider_error",
+    [
+        errors.ServerError(503, {"message": "down"}),
+        httpx.ReadTimeout("timed out"),
+    ],
+    ids=["google-server-error", "httpx-read-timeout"],
+)
+@pytest.mark.asyncio
+async def test_provider_failure_degrades_to_safe_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_error: Exception,
+) -> None:
+    fake_client = FakeGenAIClient(error=provider_error)
+    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
+    model = GeminiIntentModel("test-key", "test-model")
+
+    result = await Director(model).direct(
+        {"user_input": "hello", "memories": []},
+        set(),
+    )
+
+    assert result.degraded is True
+    assert result.reason == "model_error"
+    assert result.plan["steps"][0]["action"] == "idle_observe"
+    validate_action_plan(result.plan)
+
+
+def test_gemini_model_loads_canonical_behavior_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[str] = []
+    expected_schema = {"type": "object"}
+    fake_client = FakeGenAIClient(response_text="{}")
+
+    def fake_load_contract_schema(name: str) -> dict[str, Any]:
+        requested.append(name)
+        return expected_schema
+
+    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
+    monkeypatch.setattr(
+        director_module,
+        "load_contract_schema",
+        fake_load_contract_schema,
+        raising=False,
+    )
+
+    model = GeminiIntentModel("test-key", "test-model")
+
+    assert requested == ["behavior-intent.schema.json"]
+    assert model._schema is expected_schema
+
+
+@pytest.mark.parametrize(
+    "response_text",
+    ["", "[]", '{"intent": NaN}', "{"],
+    ids=["empty", "array", "non-finite", "malformed"],
+)
+@pytest.mark.asyncio
+async def test_gemini_model_rejects_invalid_response_as_domain_error(
+    monkeypatch: pytest.MonkeyPatch,
+    response_text: str,
+) -> None:
+    fake_client = FakeGenAIClient(response_text=response_text)
+    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
+    model = GeminiIntentModel("test-key", "test-model")
+
+    with pytest.raises(Exception) as error_info:
+        await model.generate_intent({"user_input": "hello", "memories": []})
+
+    assert error_info.type is director_module.IntentModelError
+    assert str(error_info.value) == "behavior provider returned invalid JSON"
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_propagates_and_cancels_model() -> None:
+    model = CancellableModel()
+    task = asyncio.create_task(Director(model).direct({}, set()))
+    await model.started.wait()
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert model.cancelled.is_set()
+```
+
+Add these public contract-helper tests to `tests/test_contracts.py`, and exercise
+the schema loader inside `test_contracts_fall_back_to_package_resources`:
+
+```python
+@pytest.mark.parametrize(
+    ("text", "error_type"),
+    [
+        ("[]", TypeError),
+        ('{"value": NaN}', ValueError),
+        ('{"value": 1e400}', ValueError),
+    ],
+    ids=["array-root", "nan", "overflow"],
+)
+def test_decode_json_object_is_public_and_strict(
+    text: str,
+    error_type: type[Exception],
+) -> None:
+    with pytest.raises(error_type):
+        contracts.decode_json_object(text)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "../behavior-intent.schema.json", "fixtures/action-plan.valid.json", "unknown.json"],
+    ids=["empty", "parent", "nested", "unknown"],
+)
+def test_load_contract_schema_requires_known_contract_name(name: str) -> None:
+    with pytest.raises(ValueError, match="contract schema"):
+        contracts.load_contract_schema(name)
+
+
+def test_load_contract_schema_returns_canonical_schema() -> None:
+    schema = contracts.load_contract_schema("behavior-intent.schema.json")
+
+    assert schema["$id"].endswith("/behavior-intent.schema.json")
+    assert schema["type"] == "object"
+
+
+# Inside test_contracts_fall_back_to_package_resources, after monkeypatching:
+schema = contracts.load_contract_schema("behavior-intent.schema.json")
+assert schema["type"] == "object"
+```
+
+- [ ] **Step 7: Capture Phase B RED and the passing characterizations**
+
+Run:
+
+```bash
+uv run pytest -q \
+  tests/test_director.py::test_valid_model_output_compiles_favorite_bed_sequence \
+  tests/test_director.py::test_caller_cancellation_propagates_and_cancels_model
+uv run pytest -q tests/test_director.py::test_provider_failure_degrades_to_safe_plan
+uv run pytest -q tests/test_director.py::test_gemini_model_loads_canonical_behavior_schema
+uv run pytest -q tests/test_director.py::test_gemini_model_rejects_invalid_response_as_domain_error
+uv run pytest -q \
+  tests/test_contracts.py::test_decode_json_object_is_public_and_strict \
+  tests/test_contracts.py::test_load_contract_schema_requires_known_contract_name \
+  tests/test_contracts.py::test_load_contract_schema_returns_canonical_schema \
+  tests/test_contracts.py::test_contracts_fall_back_to_package_resources
+```
+
+Expected:
+
+- Success and caller cancellation are existing characterizations and pass `2/2`.
+- Both provider cases fail because raw Google `ServerError` and HTTPX
+  `ReadTimeout` escape.
+- The schema seam fails because the source-relative constructor does not call
+  `load_contract_schema`.
+- All four strict-output cases fail: arrays and NaN are accepted, while empty
+  and malformed JSON raise non-domain exceptions.
+- The nine selected contract cases fail because the public strict decoder and
+  allowlisted schema loader do not exist.
+
+- [ ] **Step 8: Add the public contract API and hardened director**
+
+Use this final `src/pet_companion/contracts.py`:
+
+```python
+import json
+from functools import lru_cache
+from importlib import resources
+from math import isfinite
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator, ValidationError
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTRACTS = ROOT / "contracts"
+_CONTRACT_SCHEMA_NAMES = frozenset(
+    {
+        "action-plan.schema.json",
+        "behavior-intent.schema.json",
+    }
+)
+
+
+def _contract_text(*parts: str) -> str:
+    if CONTRACTS.is_dir():
+        return CONTRACTS.joinpath(*parts).read_text(encoding="utf-8")
+    resource = resources.files("pet_companion").joinpath("_contracts", *parts)
+    return resource.read_text(encoding="utf-8")
+
+
+def _reject_non_finite_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON number is not permitted: {value}")
+
+
+def _ensure_finite(value: Any) -> None:
+    if isinstance(value, float) and not isfinite(value):
+        raise ValueError("non-finite number is not permitted")
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            _ensure_finite(key)
+            _ensure_finite(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            _ensure_finite(nested)
+
+
+def decode_json_object(text: str) -> dict[str, Any]:
+    value = json.loads(text, parse_constant=_reject_non_finite_constant)
+    if not isinstance(value, dict):
+        raise TypeError("JSON root must be an object")
+    _ensure_finite(value)
+    return value
+
+
+def load_contract_schema(name: str) -> dict[str, Any]:
+    if name not in _CONTRACT_SCHEMA_NAMES:
+        raise ValueError(f"unknown contract schema: {name!r}")
+    schema = decode_json_object(_contract_text(name))
+    Draft202012Validator.check_schema(schema)
+    return schema
+
+
+@lru_cache(maxsize=2)
+def _validator(name: str) -> Draft202012Validator:
+    return Draft202012Validator(load_contract_schema(name))
+
+
+def validate_behavior_intent(value: dict[str, Any]) -> None:
+    try:
+        _ensure_finite(value)
+    except ValueError as error:
+        raise ValidationError(str(error)) from error
+    _validator("behavior-intent.schema.json").validate(value)
+
+
+def validate_action_plan(value: dict[str, Any]) -> None:
+    try:
+        _ensure_finite(value)
+    except ValueError as error:
+        raise ValidationError(str(error)) from error
+    _validator("action-plan.schema.json").validate(value)
+
+
+def load_fixture(name: str) -> dict[str, Any]:
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise ValueError("fixture name must be a basename")
+    return decode_json_object(_contract_text("fixtures", name))
+```
+
+Use this final `src/pet_companion/behavior/director.py`:
+
+```python
+import asyncio
+import json
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from google import genai
+from google.genai import types
+from jsonschema import ValidationError
+
+from pet_companion.behavior.compiler import compile_intent
+from pet_companion.contracts import decode_json_object, load_contract_schema
+
+
+class IntentModelError(Exception):
+    pass
+
+
+class IntentModel(Protocol):
+    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class GeminiIntentModel:
+    def __init__(self, api_key: str, model: str):
+        if not api_key:
+            raise ValueError("GOOGLE_API_KEY is required for live behavior direction")
+        self._client = genai.Client(api_key=api_key)
+        self._model = model
+        self._schema = load_contract_schema("behavior-intent.schema.json")
+
+    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
+        prompt = (
+            "You are a cat behavior director. Return one JSON object matching the supplied schema. "
+            "Use only enum values from the schema. Never emit code, URLs, animation names, or "
+            "claims unsupported by reason_refs. Context: " + json.dumps(context, ensure_ascii=False)
+        )
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self._model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=self._schema,
+                ),
+            )
+        except Exception as error:
+            raise IntentModelError("behavior provider request failed") from error
+        if not response.text:
+            raise IntentModelError("behavior provider returned invalid JSON")
+        try:
+            return decode_json_object(response.text)
+        except (TypeError, ValueError) as error:
+            raise IntentModelError("behavior provider returned invalid JSON") from error
+
+
+@dataclass(frozen=True)
+class DirectorResult:
+    plan: dict[str, Any]
+    degraded: bool
+    reason: str
+
+
+def _fallback_intent() -> dict[str, Any]:
+    return {
+        "schema_version": "1.0",
+        "intent_id": "fallback_observe",
+        "intent": "observe",
+        "emotion": "calm",
+        "intensity": 0.2,
+        "target": {"kind": "none", "id": ""},
+        "reason_refs": [],
+        "caption_mode": "off",
+    }
+
+
+class Director:
+    def __init__(self, model: IntentModel, timeout_seconds: float = 2.5):
+        self._model = model
+        self._timeout_seconds = timeout_seconds
+
+    async def direct(
+        self,
+        context: dict[str, object],
+        available_props: set[str],
+    ) -> DirectorResult:
+        try:
+            intent = await asyncio.wait_for(
+                self._model.generate_intent(context),
+                timeout=self._timeout_seconds,
+            )
+            plan = compile_intent(intent, available_props)
+            return DirectorResult(plan=plan, degraded=False, reason="model")
+        except (ValidationError, TimeoutError, IntentModelError):
+            plan = compile_intent(_fallback_intent(), available_props)
+            return DirectorResult(plan=plan, degraded=True, reason="model_error")
+```
+
+After `IntentModelError` exists, tighten the strict-output test import and
+assertion:
+
+```python
+from pet_companion.behavior.director import (
+    Director,
+    DirectorResult,
+    GeminiIntentModel,
+    IntentModelError,
+)
+
+# In test_gemini_model_rejects_invalid_response_as_domain_error:
+with pytest.raises(
+    IntentModelError,
+    match="^behavior provider returned invalid JSON$",
+):
+    await model.generate_intent({"user_input": "hello", "memories": []})
+```
+
+- [ ] **Step 9: Verify GREEN, packaged resources, cancellation, and the live-call gate**
+
+Run:
+
+```bash
+uv run pytest tests/test_director.py -q
+uv run pytest tests/test_contracts.py -q
+uv run pytest -q
+uv run ruff check src tests scripts
+uv run ruff format --check \
+  src/pet_companion/contracts.py \
+  src/pet_companion/behavior/director.py \
+  tests/test_contracts.py \
+  tests/test_director.py
+
+task5_tmp="$(mktemp -d)"
+uv build --wheel --out-dir "$task5_tmp/dist"
+uv venv "$task5_tmp/venv"
+uv pip install --python "$task5_tmp/venv/bin/python" jsonschema google-genai
+uv pip install --python "$task5_tmp/venv/bin/python" --no-deps "$task5_tmp"/dist/*.whl
+mkdir "$task5_tmp/run"
+(
+  cd "$task5_tmp/run"
+  "$task5_tmp/venv/bin/python" - <<'PY'
+from pathlib import Path
+
+import pet_companion.behavior.director as director_module
+from pet_companion.behavior.director import GeminiIntentModel
+
+module_path = Path(director_module.__file__).resolve()
+assert "site-packages" in module_path.parts
+model = GeminiIntentModel("wheel-smoke-key", "wheel-smoke-model")
+assert model._schema["$id"].endswith("/behavior-intent.schema.json")
+PY
+)
+```
+
+Expected: 11 director tests, 33 contract tests, and the full suite pass. The
+provider cases degrade to schema-valid idle plans; strict response cases raise
+the generic domain error; caller cancellation propagates and cancels the model
+coroutine. The outside-repository wheel imports from `site-packages` and
+constructs `GeminiIntentModel` from packaged `_contracts` without calling the
+provider.
+
+Compile/import `scripts/run_director_bakeoff.py` without executing it. Check only
+whether `GOOGLE_API_KEY` is nonempty, without printing its value. If absent, do
+not run the 20 live calls; verify that a forced-empty key fails clearly before
+provider access. If present, obtain explicit authorization before incurring the
+20 calls.
+
+- [ ] **Step 10: Commit the hardening follow-up separately**
+
+```bash
+git add \
+  docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md \
+  src/pet_companion/contracts.py \
+  src/pet_companion/behavior/director.py \
+  tests/test_contracts.py \
+  tests/test_director.py
+git commit -m "fix: harden director provider boundary"
 ```
 
 ### Task 6: Expose the end-to-end director API
@@ -2966,15 +3607,13 @@ Run:
 uv run ruff check src tests scripts
 uv run pytest --cov=pet_companion --cov-report=term-missing
 uv run python - <<'PY'
-import json
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from pet_companion.contracts import load_contract_schema
 
 for schema_path in Path("contracts").glob("*.schema.json"):
-    schema = json.loads(schema_path.read_text())
+    schema = load_contract_schema(schema_path.name)
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
-    Draft202012Validator.check_schema(schema)
 PY
 ```
 
@@ -2989,16 +3628,31 @@ wheel_tmp="$(mktemp -d)"
 uv build --wheel --out-dir "$wheel_tmp/dist"
 uv run python -m zipfile -l "$wheel_tmp"/dist/*.whl
 uv venv "$wheel_tmp/venv"
-uv pip install --python "$wheel_tmp/venv/bin/python" jsonschema
+uv pip install --python "$wheel_tmp/venv/bin/python" jsonschema google-genai
 uv pip install --python "$wheel_tmp/venv/bin/python" --no-deps "$wheel_tmp"/dist/*.whl
 mkdir "$wheel_tmp/run"
 (
   cd "$wheel_tmp/run"
   "$wheel_tmp/venv/bin/python" - <<'PY'
+from pathlib import Path
+
 from jsonschema import ValidationError
 
-from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
+import pet_companion.behavior.director as director_module
+from pet_companion.behavior.director import GeminiIntentModel
+from pet_companion.contracts import (
+    load_contract_schema,
+    load_fixture,
+    validate_action_plan,
+    validate_behavior_intent,
+)
 
+module_path = Path(director_module.__file__).resolve()
+assert "site-packages" in module_path.parts
+schema = load_contract_schema("behavior-intent.schema.json")
+assert schema["type"] == "object"
+model = GeminiIntentModel("wheel-smoke-key", "wheel-smoke-model")
+assert model._schema["$id"].endswith("/behavior-intent.schema.json")
 validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
 validate_action_plan(load_fixture("action-plan.valid.json"))
 try:
@@ -3024,7 +3678,9 @@ PY
 Expected: the wheel contains both schemas and all fixtures under
 `pet_companion/_contracts`; from outside the repository, the isolated
 installation validates both valid fixtures and rejects the invalid action plan,
-NaN, positive infinity, and negative infinity.
+NaN, positive infinity, and negative infinity. The director module resolves
+from the installed wheel, and `GeminiIntentModel` constructs from the packaged
+behavior schema without invoking the provider.
 
 - [ ] **Step 3: Run Unity verification**
 

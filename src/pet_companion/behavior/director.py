@@ -1,7 +1,6 @@
 import asyncio
 import json
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Protocol
 
 from google import genai
@@ -9,6 +8,11 @@ from google.genai import types
 from jsonschema import ValidationError
 
 from pet_companion.behavior.compiler import compile_intent
+from pet_companion.contracts import decode_json_object, load_contract_schema
+
+
+class IntentModelError(Exception):
+    pass
 
 
 class IntentModel(Protocol):
@@ -22,10 +26,7 @@ class GeminiIntentModel:
             raise ValueError("GOOGLE_API_KEY is required for live behavior direction")
         self._client = genai.Client(api_key=api_key)
         self._model = model
-        schema_path = (
-            Path(__file__).resolve().parents[3] / "contracts" / "behavior-intent.schema.json"
-        )
-        self._schema = json.loads(schema_path.read_text())
+        self._schema = load_contract_schema("behavior-intent.schema.json")
 
     async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
         prompt = (
@@ -33,17 +34,23 @@ class GeminiIntentModel:
             "Use only enum values from the schema. Never emit code, URLs, animation names, or "
             "claims unsupported by reason_refs. Context: " + json.dumps(context, ensure_ascii=False)
         )
-        response = await self._client.aio.models.generate_content(
-            model=self._model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_json_schema=self._schema,
-            ),
-        )
+        try:
+            response = await self._client.aio.models.generate_content(
+                model=self._model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=self._schema,
+                ),
+            )
+        except Exception as error:
+            raise IntentModelError("behavior provider request failed") from error
         if not response.text:
-            raise ValueError("behavior model returned no JSON")
-        return json.loads(response.text)
+            raise IntentModelError("behavior provider returned invalid JSON")
+        try:
+            return decode_json_object(response.text)
+        except (TypeError, ValueError) as error:
+            raise IntentModelError("behavior provider returned invalid JSON") from error
 
 
 @dataclass(frozen=True)
@@ -83,6 +90,6 @@ class Director:
             )
             plan = compile_intent(intent, available_props)
             return DirectorResult(plan=plan, degraded=False, reason="model")
-        except (ValidationError, TimeoutError, ValueError, KeyError, TypeError):
+        except (ValidationError, TimeoutError, IntentModelError):
             plan = compile_intent(_fallback_intent(), available_props)
             return DirectorResult(plan=plan, degraded=True, reason="model_error")

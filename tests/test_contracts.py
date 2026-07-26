@@ -26,6 +26,40 @@ def test_fixture_files_are_json() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "error_type"),
+    [
+        ("[]", TypeError),
+        ('{"value": NaN}', ValueError),
+        ('{"value": 1e400}', ValueError),
+    ],
+    ids=["array-root", "nan", "overflow"],
+)
+def test_decode_json_object_is_public_and_strict(
+    text: str,
+    error_type: type[Exception],
+) -> None:
+    with pytest.raises(error_type):
+        contracts.decode_json_object(text)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "../behavior-intent.schema.json", "fixtures/action-plan.valid.json", "unknown.json"],
+    ids=["empty", "parent", "nested", "unknown"],
+)
+def test_load_contract_schema_requires_known_contract_name(name: str) -> None:
+    with pytest.raises(ValueError, match="contract schema"):
+        contracts.load_contract_schema(name)
+
+
+def test_load_contract_schema_returns_canonical_schema() -> None:
+    schema = contracts.load_contract_schema("behavior-intent.schema.json")
+
+    assert schema["$id"].endswith("/behavior-intent.schema.json")
+    assert schema["type"] == "object"
+
+
+@pytest.mark.parametrize(
     "value",
     [float("nan"), float("inf"), float("-inf")],
     ids=["nan", "positive-infinity", "negative-infinity"],
@@ -91,9 +125,7 @@ def test_load_fixture_rejects_non_finite_json_numbers(
 def test_schema_loader_rejects_non_finite_json_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "behavior-intent.schema.json").write_text(
-        '{"type": "object", "maximum": NaN}'
-    )
+    (tmp_path / "behavior-intent.schema.json").write_text('{"type": "object", "maximum": NaN}')
     monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
     contracts._validator.cache_clear()
 
@@ -118,9 +150,7 @@ def test_schema_loader_rejects_invalid_draft_2020_12_schema(
         contracts._validator.cache_clear()
 
 
-def test_load_fixture_requires_object_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_load_fixture_requires_object_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixture_dir = tmp_path / "fixtures"
     fixture_dir.mkdir()
     (fixture_dir / "array.json").write_text("[]")
@@ -173,6 +203,8 @@ def test_contracts_fall_back_to_package_resources(
     contracts._validator.cache_clear()
 
     try:
+        schema = contracts.load_contract_schema("behavior-intent.schema.json")
+        assert schema["type"] == "object"
         validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
         validate_action_plan(load_fixture("action-plan.valid.json"))
         with pytest.raises(ValidationError):

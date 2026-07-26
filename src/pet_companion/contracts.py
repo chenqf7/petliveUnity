@@ -9,6 +9,12 @@ from jsonschema import Draft202012Validator, ValidationError
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = ROOT / "contracts"
+_CONTRACT_SCHEMA_NAMES = frozenset(
+    {
+        "action-plan.schema.json",
+        "behavior-intent.schema.json",
+    }
+)
 
 
 def _contract_text(*parts: str) -> str:
@@ -34,7 +40,7 @@ def _ensure_finite(value: Any) -> None:
             _ensure_finite(nested)
 
 
-def _decode_json_object(text: str) -> dict[str, Any]:
+def decode_json_object(text: str) -> dict[str, Any]:
     value = json.loads(text, parse_constant=_reject_non_finite_constant)
     if not isinstance(value, dict):
         raise TypeError("JSON root must be an object")
@@ -42,11 +48,17 @@ def _decode_json_object(text: str) -> dict[str, Any]:
     return value
 
 
+def load_contract_schema(name: str) -> dict[str, Any]:
+    if name not in _CONTRACT_SCHEMA_NAMES:
+        raise ValueError(f"unknown contract schema: {name!r}")
+    schema = decode_json_object(_contract_text(name))
+    Draft202012Validator.check_schema(schema)
+    return schema
+
+
 @lru_cache(maxsize=2)
 def _validator(name: str) -> Draft202012Validator:
-    schema = _decode_json_object(_contract_text(name))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    return Draft202012Validator(load_contract_schema(name))
 
 
 def validate_behavior_intent(value: dict[str, Any]) -> None:
@@ -68,4 +80,4 @@ def validate_action_plan(value: dict[str, Any]) -> None:
 def load_fixture(name: str) -> dict[str, Any]:
     if not name or Path(name).name != name or name in {".", ".."}:
         raise ValueError("fixture name must be a basename")
-    return _decode_json_object(_contract_text("fixtures", name))
+    return decode_json_object(_contract_text("fixtures", name))
