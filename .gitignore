@@ -2,3 +2,14 @@
 .worktrees/
 work/
 outputs/
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+artifacts/*
+!artifacts/.gitkeep
+clients/unity/PetCompanion/Library/
+clients/unity/PetCompanion/Logs/
+clients/unity/PetCompanion/Temp/
+clients/unity/PetCompanion/TestResults/
