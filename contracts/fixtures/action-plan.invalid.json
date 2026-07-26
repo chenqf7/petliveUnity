@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "plan_id": "plan_invalid_01",
+  "source": "interactive",
+  "steps": [{"action": "execute_arbitrary_code", "speed": 12.0}],
+  "interrupt_policy": "immediate",
+  "fallback_action": "none"
+}

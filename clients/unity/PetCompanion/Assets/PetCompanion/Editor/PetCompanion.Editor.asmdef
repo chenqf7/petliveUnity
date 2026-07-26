@@ -1,0 +1,11 @@
+{
+  "name": "PetCompanion.Editor",
+  "rootNamespace": "PetCompanion.EditorTools",
+  "references": [
+    "PetCompanion.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false
+}

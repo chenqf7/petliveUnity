@@ -1,0 +1,597 @@
+using System.Collections;
+using System.Text;
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+using PetCompanion.Contracts;
+using PetCompanion.Runtime;
+using UnityEngine;
+using UnityEngine.TestTools;
+
+namespace PetCompanion.Tests
+{
+    public sealed class ActionRuntimeTests
+    {
+        private const string TwoStepPlanJson =
+            "{\"schema_version\":\"1.0\","
+            + "\"plan_id\":\"playback-order\","
+            + "\"source\":\"interactive\","
+            + "\"steps\":["
+            + "{\"action\":\"look_at\"},"
+            + "{\"action\":\"settle\",\"duration_ms\":250}"
+            + "],"
+            + "\"interrupt_policy\":\"at_safe_transition\","
+            + "\"fallback_action\":\"idle_observe\"}";
+
+        private const string LongActionPlanJson =
+            "{\"schema_version\":\"1.0\","
+            + "\"plan_id\":\"long-active-action\","
+            + "\"source\":\"interactive\","
+            + "\"steps\":["
+            + "{\"action\":\"look_at\",\"duration_ms\":10000}"
+            + "],"
+            + "\"interrupt_policy\":\"at_safe_transition\","
+            + "\"fallback_action\":\"idle_observe\"}";
+
+        [TestCase("\"quoted\"")]
+        [TestCase(@"C:\pet\favorite_bed")]
+        [TestCase("line one\nline two")]
+        [TestCase("猫🐾")]
+        public void DirectRequestJsonRoundTripsSpecialUserInput(
+            string userInput
+        )
+        {
+            var requestJson = BackendProtocol.BuildDirectRequestJson(
+                userInput
+            );
+
+            var request = JObject.Parse(requestJson);
+            Assert.That(
+                request.Value<string>("user_input"),
+                Is.EqualTo(userInput)
+            );
+            Assert.That(request.Count, Is.EqualTo(3));
+            Assert.That(
+                request["available_props"],
+                Has.Count.EqualTo(1)
+            );
+            Assert.That(
+                request["available_props"][0].Value<string>(),
+                Is.EqualTo("favorite_bed")
+            );
+            Assert.That(request["memories"], Has.Count.Zero);
+        }
+
+        [Test]
+        public void DirectRequestJsonEscapesEveryControlCharacter()
+        {
+            var userInput = new StringBuilder();
+            for (var value = 0; value < 0x20; value++)
+            {
+                userInput.Append((char)value);
+            }
+            userInput.Append("\"\\猫🐾");
+
+            var requestJson = BackendProtocol.BuildDirectRequestJson(
+                userInput.ToString()
+            );
+
+            var request = JObject.Parse(requestJson);
+            Assert.That(
+                request.Value<string>("user_input"),
+                Is.EqualTo(userInput.ToString())
+            );
+        }
+
+        [Test]
+        public void DirectRequestJsonSerializesNullAsJsonNull()
+        {
+            var requestJson =
+                BackendProtocol.BuildDirectRequestJson(null);
+
+            var request = JObject.Parse(requestJson);
+            Assert.That(
+                request["user_input"].Type,
+                Is.EqualTo(JTokenType.Null)
+            );
+        }
+
+        [TestCase(null, false)]
+        [TestCase("", false)]
+        [TestCase(" ", true)]
+        [TestCase("\t", true)]
+        [TestCase("hello", true)]
+        public void DirectUserInputMatchesApiPresenceBounds(
+            string userInput,
+            bool expected
+        )
+        {
+            Assert.That(
+                BackendProtocol.IsValidUserInput(userInput),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [Test]
+        public void DirectUserInputLengthCountsUnicodeCodePoints()
+        {
+            var userInput = new StringBuilder();
+            for (var index = 0; index < 500; index++)
+            {
+                userInput.Append("🐾");
+            }
+
+            Assert.That(
+                BackendProtocol.IsValidUserInput(
+                    userInput.ToString()
+                ),
+                Is.True
+            );
+            userInput.Append("🐾");
+            Assert.That(
+                BackendProtocol.IsValidUserInput(
+                    userInput.ToString()
+                ),
+                Is.False
+            );
+        }
+
+        [TestCase(
+            "https://director.example",
+            "https://director.example/v1/direct"
+        )]
+        [TestCase(
+            "https://director.example/",
+            "https://director.example/v1/direct"
+        )]
+        [TestCase(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/v1/direct"
+        )]
+        [TestCase(
+            "http://localhost:8080/api/",
+            "http://localhost:8080/api/v1/direct"
+        )]
+        public void DirectEndpointAcceptsHttpsOrLoopbackHttp(
+            string baseUrl,
+            string expected
+        )
+        {
+            var accepted = BackendProtocol.TryCreateDirectEndpoint(
+                baseUrl,
+                out var endpoint
+            );
+
+            Assert.That(accepted, Is.True);
+            Assert.That(endpoint, Is.EqualTo(expected));
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase(" \t")]
+        [TestCase("/relative")]
+        [TestCase("ftp://127.0.0.1")]
+        [TestCase("http://director.example")]
+        [TestCase("https://director.example?token=secret")]
+        [TestCase("https://user@director.example")]
+        [TestCase("https://director.example#fragment")]
+        [TestCase("not a URL")]
+        public void DirectEndpointRejectsUnsafeOrInvalidBaseUrl(
+            string baseUrl
+        )
+        {
+            var accepted = BackendProtocol.TryCreateDirectEndpoint(
+                baseUrl,
+                out var endpoint
+            );
+
+            Assert.That(accepted, Is.False);
+            Assert.That(endpoint, Is.EqualTo(string.Empty));
+        }
+
+        [Test]
+        public void SuccessfulEnvelopeSelectsValidatedPlan()
+        {
+            var envelope = new JObject
+            {
+                ["plan"] = JObject.Parse(TwoStepPlanJson),
+                ["degraded"] = false,
+                ["context"] = new JObject(),
+            }.ToString();
+
+            var selected =
+                BackendProtocol.SelectPlanOrOffline(envelope);
+
+            Assert.That(
+                selected,
+                Is.Not.EqualTo(BackendProtocol.OfflinePlanJson)
+            );
+            Assert.That(
+                ActionPlanValidator.TryParse(
+                    selected,
+                    out var plan,
+                    out _
+                ),
+                Is.True
+            );
+            Assert.That(plan.PlanId, Is.EqualTo("playback-order"));
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase(" \t")]
+        [TestCase("{")]
+        [TestCase("null")]
+        [TestCase("[]")]
+        [TestCase("\"not an object\"")]
+        [TestCase("{}")]
+        [TestCase("{\"degraded\":false}")]
+        [TestCase("{\"plan\":null}")]
+        [TestCase("{\"plan\":[]}")]
+        [TestCase("{\"plan\":\"{}\"}")]
+        [TestCase("{\"plan\":{}}")]
+        public void InvalidResponseSelectsStrictOfflineIdlePlan(
+            string responseJson
+        )
+        {
+            var selected =
+                BackendProtocol.SelectPlanOrOffline(responseJson);
+
+            Assert.That(
+                selected,
+                Is.EqualTo(BackendProtocol.OfflinePlanJson)
+            );
+            Assert.That(
+                ActionPlanValidator.TryParse(
+                    selected,
+                    out var plan,
+                    out _
+                ),
+                Is.True
+            );
+            Assert.That(plan.Source, Is.EqualTo("simulation"));
+            Assert.That(plan.Steps, Has.Count.EqualTo(1));
+            Assert.That(
+                plan.Steps[0].Action,
+                Is.EqualTo("idle_observe")
+            );
+        }
+
+        [Test]
+        public void InvalidPlanInSuccessEnvelopeSelectsOfflineIdlePlan()
+        {
+            var invalidPlan = JObject.Parse(TwoStepPlanJson);
+            invalidPlan["steps"][0]["action"] =
+                "execute_arbitrary_code";
+            var envelope = new JObject
+            {
+                ["plan"] = invalidPlan,
+                ["degraded"] = false,
+                ["context"] = new JObject(),
+            }.ToString();
+
+            var selected =
+                BackendProtocol.SelectPlanOrOffline(envelope);
+
+            Assert.That(
+                selected,
+                Is.EqualTo(BackendProtocol.OfflinePlanJson)
+            );
+        }
+
+        [Test]
+        public void InvalidEnvelopeShapeSelectsOfflineIdlePlan()
+        {
+            var plan = JObject.Parse(TwoStepPlanJson);
+            var invalidEnvelopes = new[]
+            {
+                new JObject
+                {
+                    ["plan"] = plan.DeepClone(),
+                    ["context"] = new JObject(),
+                },
+                new JObject
+                {
+                    ["plan"] = plan.DeepClone(),
+                    ["degraded"] = false,
+                },
+                new JObject
+                {
+                    ["plan"] = plan.DeepClone(),
+                    ["degraded"] = "false",
+                    ["context"] = new JObject(),
+                },
+                new JObject
+                {
+                    ["plan"] = plan.DeepClone(),
+                    ["degraded"] = false,
+                    ["context"] = new JArray(),
+                },
+                new JObject
+                {
+                    ["plan"] = plan.DeepClone(),
+                    ["degraded"] = false,
+                    ["context"] = new JObject(),
+                    ["unexpected"] = true,
+                },
+            };
+
+            foreach (var envelope in invalidEnvelopes)
+            {
+                var selected =
+                    BackendProtocol.SelectPlanOrOffline(
+                        envelope.ToString()
+                    );
+
+                Assert.That(
+                    selected,
+                    Is.EqualTo(BackendProtocol.OfflinePlanJson)
+                );
+            }
+        }
+
+        [Test]
+        public void DuplicatePlanPropertiesSelectOfflineIdlePlan()
+        {
+            var envelope =
+                "{\"plan\":" + TwoStepPlanJson
+                + ",\"plan\":" + TwoStepPlanJson
+                + ",\"degraded\":false,\"context\":{}}";
+
+            var selected =
+                BackendProtocol.SelectPlanOrOffline(envelope);
+
+            Assert.That(
+                selected,
+                Is.EqualTo(BackendProtocol.OfflinePlanJson)
+            );
+        }
+
+        [Test]
+        public void NonRfc8259EnvelopeSelectsOfflineIdlePlan()
+        {
+            var invalidEnvelopes = new[]
+            {
+                "{\"plan\":" + TwoStepPlanJson
+                    + ",\"degraded\":false,\"context\":{}} trailing",
+                "{\"plan\":" + TwoStepPlanJson
+                    + ",\"degraded\":false,\"context\":{},}",
+                "{/*comment*/\"plan\":" + TwoStepPlanJson
+                    + ",\"degraded\":false,\"context\":{}}",
+            };
+
+            foreach (var envelope in invalidEnvelopes)
+            {
+                var selected =
+                    BackendProtocol.SelectPlanOrOffline(envelope);
+
+                Assert.That(
+                    selected,
+                    Is.EqualTo(BackendProtocol.OfflinePlanJson)
+                );
+            }
+        }
+
+        [Test]
+        public void OversizedResponseSelectsOfflineIdlePlan()
+        {
+            var response = new string(
+                ' ',
+                BackendProtocol.MaximumResponseCharacters + 1
+            );
+
+            var selected =
+                BackendProtocol.SelectPlanOrOffline(response);
+
+            Assert.That(
+                selected,
+                Is.EqualTo(BackendProtocol.OfflinePlanJson)
+            );
+        }
+
+        [Test]
+        public void PlaybackPlanPreservesStepThenFallbackOrder()
+        {
+            var playback = ActionPlaybackPlan.FromJson(
+                TwoStepPlanJson
+            );
+
+            Assert.That(playback.IsFallbackOnly, Is.False);
+            Assert.That(playback.Frames, Has.Count.EqualTo(3));
+            Assert.That(
+                playback.Frames[0].Action,
+                Is.EqualTo("look_at")
+            );
+            Assert.That(
+                playback.Frames[0].DurationSeconds,
+                Is.EqualTo(0.1f).Within(0.0001f)
+            );
+            Assert.That(
+                playback.Frames[1].Action,
+                Is.EqualTo("settle")
+            );
+            Assert.That(
+                playback.Frames[1].DurationSeconds,
+                Is.EqualTo(0.25f).Within(0.0001f)
+            );
+            Assert.That(
+                playback.Frames[2].Action,
+                Is.EqualTo("idle_observe")
+            );
+            Assert.That(
+                playback.Frames[2].DurationSeconds,
+                Is.Zero
+            );
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("{")]
+        [TestCase(
+            "{\"schema_version\":\"1.0\","
+                + "\"steps\":[{\"action\":\"bad\"}]}"
+        )]
+        public void InvalidJsonCreatesIdleOnlyFallback(string json)
+        {
+            var playback = ActionPlaybackPlan.FromJson(json);
+
+            Assert.That(playback.IsFallbackOnly, Is.True);
+            Assert.That(playback.Frames, Has.Count.EqualTo(1));
+            Assert.That(
+                playback.Frames[0].Action,
+                Is.EqualTo("idle_observe")
+            );
+            Assert.That(
+                playback.Frames[0].DurationSeconds,
+                Is.Zero
+            );
+        }
+
+        [UnityTest]
+        public IEnumerator InvalidPlanFallsBackToIdle()
+        {
+            var gameObject = new GameObject("runtime");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+
+            runtime.PlayJson(
+                "{\"schema_version\":\"1.0\","
+                    + "\"steps\":[{\"action\":\"bad\"}]}"
+            );
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator ValidPlanAdvancesThroughStepsThenFallback()
+        {
+            var gameObject = new GameObject("runtime-order");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+
+            yield return new WaitForSeconds(0.15f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("settle")
+            );
+
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator InvalidPlanStopsPriorPlayback()
+        {
+            var gameObject = new GameObject("runtime-interruption");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+
+            runtime.PlayJson(null);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator AutonomousLoopEmitsAValidActionWithoutServer()
+        {
+            var gameObject = new GameObject("life-loop");
+            var lifeLoop = gameObject.AddComponent<AutonomousLifeLoop>();
+            lifeLoop.ConfigureDecisionIntervalForTest(0f);
+            string selected = null;
+            lifeLoop.ActionSelected += action => selected = action;
+
+            yield return null;
+
+            Assert.That(
+                selected == "idle_observe"
+                    || selected == "play_ball"
+                    || selected == "settle",
+                Is.True
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator MissingServerReplacesActiveActionWithOfflineIdle()
+        {
+            var gameObject = new GameObject("missing-server-client");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var client = gameObject.AddComponent<BackendClient>();
+            runtime.PlayJson(LongActionPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+            client.Configure("http://127.0.0.1:1", runtime);
+
+            yield return client.DirectForTest("hello");
+
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator InvalidServerConfigurationUsesOfflineIdle()
+        {
+            var gameObject = new GameObject("invalid-server-client");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var client = gameObject.AddComponent<BackendClient>();
+
+            foreach (var baseUrl in new string[] { null, "", " \t" })
+            {
+                runtime.PlayJson(LongActionPlanJson);
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("look_at")
+                );
+                client.Configure(baseUrl, runtime);
+
+                yield return client.DirectForTest("hello");
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+            }
+
+            Object.Destroy(gameObject);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "PetCompanion.EditModeTests",
+  "rootNamespace": "PetCompanion.Tests",
+  "references": [
+    "PetCompanion.Runtime",
+    "Unity.Newtonsoft.Json"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false
+}

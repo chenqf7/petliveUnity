@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0",
+  "intent_id": "intent_fixture_01",
+  "intent": "approach_and_settle",
+  "emotion": "cautious_affection",
+  "intensity": 0.64,
+  "target": {"kind": "prop", "id": "favorite_bed"},
+  "reason_refs": ["habit:observe_first"],
+  "caption_mode": "optional"
+}

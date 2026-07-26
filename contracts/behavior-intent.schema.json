@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pet-companion.local/contracts/behavior-intent.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "intent_id", "intent", "emotion", "intensity", "target", "reason_refs", "caption_mode"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "intent_id": {"type": "string", "minLength": 1, "maxLength": 80},
+    "intent": {
+      "type": "string",
+      "enum": ["observe", "approach_and_greet", "approach_and_settle", "play", "withdraw", "rest"]
+    },
+    "emotion": {
+      "type": "string",
+      "enum": ["calm", "curious", "cautious_affection", "excited", "annoyed", "sleepy"]
+    },
+    "intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["user", "prop", "location", "none"]},
+        "id": {"type": "string", "maxLength": 80}
+      }
+    },
+    "reason_refs": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {"type": "string", "maxLength": 120}
+    },
+    "caption_mode": {"type": "string", "enum": ["off", "optional"]}
+  }
+}
