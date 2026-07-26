@@ -3472,151 +3472,175 @@ git commit -m "feat: add three-angle action runtime foundation"
 ### Task 11: Connect Unity to the director API
 
 **Files:**
+- Create: `clients/unity/PetCompanion/Assets/PetCompanion/AssemblyInfo.cs`
+- Create: `clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BackendProtocol.cs`
 - Create: `clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BackendClient.cs`
+- Create:
+  `clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BoundedDownloadHandler.cs`
+- Create:
+  `clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BoundedResponseBuffer.cs`
+- Create:
+  `clients/unity/PetCompanion/Assets/PetCompanion/Runtime/RequestGenerationGate.cs`
 - Create: `clients/unity/PetCompanion/Assets/PetCompanion/Editor/BuildValidationScene.cs`
-- Create: `clients/unity/PetCompanion/Assets/Scenes/Validation.unity`
+- Create with a trusted native Unity Editor:
+  `clients/unity/PetCompanion/Assets/Scenes/Validation.unity`
+- Modify:
+  `clients/unity/PetCompanion/Assets/PetCompanion/Contracts/ActionPlanValidator.cs`
+- Modify:
+  `clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs`
+- Create:
+  `clients/unity/PetCompanion/Assets/Tests/PlayMode/BackendTransportTests.cs`
+- Modify:
+  `clients/unity/PetCompanion/Assets/Tests/PlayMode/PetCompanion.PlayModeTests.asmdef`
+- Modify: `tests/test_unity_project.py`
+- Extend locally, but do not commit: ignored `work/dotnet-tests/` C# 9
+  compatibility harness
 
-- [ ] **Step 1: Add a Play Mode test for network fallback**
+`Validation.unity` is a native Unity serialization artifact. Do not hand-author
+Unity YAML or invent `.meta` GUID references. Until a trusted, correctly signed
+Unity 6000.3.20f1 Editor is available, keep the auditable
+`BuildValidationScene.cs` generator and report the scene file, import, and
+hierarchy verification as blocked.
 
-Add this test to `ActionRuntimeTests.cs`:
+- [ ] **Step 1: Add protocol and fallback tests before implementation**
 
-```csharp
-[UnityTest]
-public IEnumerator MissingServerLeavesRuntimeAlive()
-{
-    var gameObject = new GameObject("client");
-    var runtime = gameObject.AddComponent<ActionRuntime>();
-    var client = gameObject.AddComponent<BackendClient>();
-    client.Configure("http://127.0.0.1:1", runtime);
+Add ordinary NUnit tests in `ActionRuntimeTests.cs` for the pure
+`BackendProtocol` seam:
 
-    yield return client.DirectForTest("hello");
+- `BuildDirectRequestJson` round-trips quotes, backslashes, newlines, Chinese,
+  emoji, every U+0000 through U+001F control character, and a JSON null without
+  producing malformed JSON.
+- The request has exactly `user_input`, `available_props`, and `memories`;
+  props are exactly `["favorite_bed"]` and memories are empty.
+- `IsValidUserInput` matches the API's 1 through 500 Unicode-code-point bounds.
+  Null, empty, and 501 code points are rejected locally; whitespace is not
+  stripped because the FastAPI contract does not strip it.
+- Endpoint construction accepts HTTPS and loopback HTTP only. It rejects null,
+  empty, relative, non-loopback HTTP, non-HTTP schemes, userinfo, query,
+  fragment, and malformed inputs without throwing.
+- A plan is selected only from an exact response envelope containing an object
+  `plan`, boolean `degraded`, and object `context`, and only when
+  `ActionPlanValidator` accepts the plan.
+- Null, empty, oversized, malformed, non-object, non-RFC-8259, duplicate-key,
+  wrong-shape, missing-plan, and invalid-plan responses all select one strictly
+  valid simulation-source offline idle plan.
 
-    Assert.That(runtime.CurrentAction, Is.EqualTo("idle_observe"));
-    Object.Destroy(gameObject);
-}
-```
+Use only APIs supported by Unity Test Framework 1.4.6 / NUnit 3.5. Do not use
+`Assert.Multiple` or `Is.AnyOf`. Because the Play Mode tests directly use
+Json.NET tokens, add `Unity.Newtonsoft.Json` directly to the Play Mode test
+asmdef; asmdef references are not transitive.
 
-- [ ] **Step 2: Run Play Mode tests to verify failure**
+Add native-only `[UnityTest]` coverage:
+
+- Start a valid 10-second `look_at` action, direct to
+  `http://127.0.0.1:1`, and assert that the client actively replaces it with
+  offline idle. A short plan is invalid test setup because it could naturally
+  return to idle during the three-second network timeout.
+- Configure null and empty base URLs from a non-idle state and assert immediate
+  safe fallback without constructing a malformed request.
+
+The ignored .NET harness compiles `[UnityTest]` methods but does not execute
+them.
+
+- Add ordinary NUnit tests in `BackendTransportTests.cs` for the pure bounded
+  byte buffer and request-generation gate. Cover chunked multi-byte UTF-8,
+  the exact 64 KiB boundary, one-byte overflow, declared-length overflow,
+  bytes beyond a declared length, invalid UTF-8, first-generation currency,
+  replacement invalidation, and explicit lifecycle invalidation.
+- Add static adapter checks in `tests/test_unity_project.py` for redirect
+  blocking, bounded-handler wiring, size-before-whitespace guard ordering,
+  internals visibility, latest-request lifecycle wiring, and the absence of
+  broad `catch (Exception)` swallowing in `BackendClient`.
+
+- [ ] **Step 2: Capture RED in the C# 9 harness**
 
 Run:
 
 ```bash
-./scripts/unity.sh test playmode
+PET_COMPANION_REPO_ROOT="$PWD" \
+DOTNET_CLI_HOME="$PWD/work/dotnet-home" \
+./work/dotnet/dotnet test \
+  work/dotnet-tests/PetCompanion.Contracts.Tests.csproj \
+  --no-restore --nologo --verbosity minimal
 ```
 
-Expected: compilation fails because `BackendClient` does not exist.
+Expected before implementation: `CS0103` for missing `BackendProtocol` and
+`CS0246` for missing `BackendClient`. The 2026-07-26 Task 11 execution observed
+those exact failures after a clean 134-test baseline.
 
-- [ ] **Step 3: Implement the backend client**
+- [ ] **Step 3: Implement the pure protocol seam**
 
-```csharp
-// clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BackendClient.cs
-using System.Collections;
-using System.Text;
-using UnityEngine;
-using UnityEngine.Networking;
+`BackendProtocol.cs` must not depend on `UnityEngine.Networking`.
 
-namespace PetCompanion.Runtime
-{
-    public sealed class BackendClient : MonoBehaviour
-    {
-        private string _baseUrl = "http://127.0.0.1:8080";
-        private ActionRuntime _runtime;
+- Serialize the request with the project Json.NET `JObject` / `JArray`
+  serializer. Do not concatenate JSON or add a hand-written escape function.
+- Build the endpoint with `Uri.TryCreate`; normalize trailing slashes, permit
+  HTTPS or loopback HTTP, and return failure for unsafe or invalid base URLs.
+- Reject response text above the explicit size limit before parsing.
+- Check null, empty, and size limits before scanning for whitespace, so an
+  oversized whitespace response is rejected in constant time before the
+  linear whitespace check.
+- Check strict RFC 8259 transport, reject duplicate properties, require the
+  exact response envelope shape, serialize its `plan` token, and pass that text
+  through `ActionPlanValidator.TryParse`.
+- Construct the single offline simulation idle plan with Json.NET and validate
+  it once with `ActionPlanValidator`; every failure path returns that plan.
+- Keep the strict-transport helper internal to the runtime assembly rather than
+  expanding the public contracts API.
 
-        private void Awake()
-        {
-            _runtime ??= GetComponent<ActionRuntime>();
-        }
+- [ ] **Step 4: Implement the UnityWebRequest adapter**
 
-        public void Configure(string baseUrl, ActionRuntime runtime)
-        {
-            _baseUrl = baseUrl.TrimEnd('/');
-            _runtime = runtime;
-        }
+`BackendClient` must require an `ActionRuntime`, accept configuration without
+calling `TrimEnd` on a possibly null value, and short-circuit before networking
+when the runtime, input, or endpoint is invalid.
 
-        public IEnumerator DirectForTest(string userInput)
-        {
-            var body =
-                "{\"user_input\":\"" + Escape(userInput) +
-                "\",\"available_props\":[\"favorite_bed\"],\"memories\":[]}";
-            using var request = new UnityWebRequest(
-                _baseUrl + "/v1/direct",
-                UnityWebRequest.kHttpVerbPOST
-            );
-            request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
-            request.downloadHandler = new DownloadHandlerBuffer();
-            request.SetRequestHeader("Content-Type", "application/json");
-            request.timeout = 3;
-            yield return request.SendWebRequest();
+- Disable redirects with `redirectLimit = 0`; a validated origin must not be
+  able to redirect the client to an unvalidated destination.
+- Replace `DownloadHandlerBuffer` with `BoundedDownloadHandler`, a
+  `DownloadHandlerScript` backed by a fixed-capacity
+  `BoundedResponseBuffer`. The handler must reject a declared or streamed body
+  above 64 KiB before retaining excess bytes, reassemble chunked UTF-8, and
+  decode with strict invalid-byte rejection. The post-download character check
+  remains defense in depth, not the hard transport boundary.
+- Use a latest-request-wins generation gate. On the first `MoveNext`,
+  `DirectForTest` must begin a generation and abort the prior active request
+  before resolving the runtime or validating the new input/endpoint. Every
+  remote and offline result applies only to the captured runtime when that
+  generation is still current.
+- `Configure`, `OnDisable`, and `OnDestroy` must invalidate the current
+  generation and abort the active request. An old coroutine may dispose only
+  its own request and must not clear a newer request from `_activeRequest`.
+- Connection failure, timeout, and protocol error flow through
+  `UnityWebRequest.result` to the strict offline plan. Malformed success
+  responses and invalid plans also select that plan. Do not broadly swallow
+  construction, `SendWebRequest`, `Abort`, or `ActionRuntime.PlayJson`
+  exceptions; programming and lifecycle errors must remain observable.
 
-            if (request.result != UnityWebRequest.Result.Success || _runtime == null)
-            {
-                _runtime?.PlayJson(
-                    "{\"schema_version\":\"1.0\",\"plan_id\":\"offline\",\"source\":\"simulation\"," +
-                    "\"steps\":[{\"action\":\"idle_observe\",\"duration_ms\":1200}]," +
-                    "\"interrupt_policy\":\"at_safe_transition\",\"fallback_action\":\"idle_observe\"}"
-                );
-                yield break;
-            }
+The adapter must remain compatible with Unity 6 and C# 9.
 
-            var envelope = Newtonsoft.Json.Linq.JObject.Parse(request.downloadHandler.text);
-            _runtime.PlayJson(envelope["plan"].ToString());
-        }
+- [ ] **Step 5: Add the auditable validation-scene generator**
 
-        private static string Escape(string value)
-        {
-            return value.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        }
-    }
-}
-```
+`BuildValidationScene.Create` must create:
 
-```csharp
-// clients/unity/PetCompanion/Assets/PetCompanion/Editor/BuildValidationScene.cs
-using System.IO;
-using PetCompanion.Runtime;
-using UnityEditor.SceneManagement;
-using UnityEngine;
-using UnityEngine.SceneManagement;
+- orthographic `Main Camera` at `(0, 0, -10)`;
+- `Pet` with `ActionRuntime`, `BackendClient`, and `AutonomousLifeLoop`; and
+- `Front`, `ThreeQuarter`, and `Side` children, each with a `SpriteRenderer`.
 
-namespace PetCompanion.EditorTools
-{
-    public static class BuildValidationScene
-    {
-        public static void Create()
-        {
-            Directory.CreateDirectory("Assets/Scenes");
-            var scene = EditorSceneManager.NewScene(
-                NewSceneSetup.EmptyScene,
-                NewSceneMode.Single
-            );
+It saves only through `EditorSceneManager.SaveScene` to
+`Assets/Scenes/Validation.unity`. `tests/test_unity_project.py` statically
+audits the generator source, but that test is not scene import or hierarchy
+proof.
 
-            var cameraObject = new GameObject("Main Camera");
-            cameraObject.tag = "MainCamera";
-            cameraObject.AddComponent<Camera>().orthographic = true;
-            cameraObject.transform.position = new Vector3(0f, 0f, -10f);
+The ignored harness may add minimal UnityEngine, UnityWebRequest,
+`DownloadHandlerScript`, and EditorSceneManager stubs to compile the runtime
+and Editor adapters with `LangVersion=9.0`. Its network, abort, native download
+callback, and scene methods must throw `NotSupportedException`; it must not fake
+transport, coroutine scheduling, cancellation, native response callbacks,
+scene serialization, or Editor success.
 
-            var pet = new GameObject("Pet");
-            pet.AddComponent<ActionRuntime>();
-            pet.AddComponent<BackendClient>();
-            pet.AddComponent<AutonomousLifeLoop>();
+- [ ] **Step 6: Generate and verify the scene only with a trusted Editor**
 
-            foreach (var name in new[] { "Front", "ThreeQuarter", "Side" })
-            {
-                var view = new GameObject(name);
-                view.transform.SetParent(pet.transform, false);
-                view.AddComponent<SpriteRenderer>();
-            }
-
-            if (!EditorSceneManager.SaveScene(scene, "Assets/Scenes/Validation.unity"))
-            {
-                throw new IOException("failed to save Validation.unity");
-            }
-        }
-    }
-}
-```
-
-Create the scene through the stable batch-mode fallback:
+When a trusted Unity 6000.3.20f1 Editor is available:
 
 ```bash
 UNITY_EDITOR_BINARY="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
@@ -3627,9 +3651,22 @@ UNITY_EDITOR_BINARY="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.
   -projectPath clients/unity/PetCompanion \
   -executeMethod PetCompanion.EditorTools.BuildValidationScene.Create \
   -logFile clients/unity/PetCompanion/Logs/build-validation-scene.log
+./scripts/unity.sh test editmode
+./scripts/unity.sh test playmode
 ```
 
-- [ ] **Step 4: Run the local end-to-end check**
+Require a zero exit status, a saved `Validation.unity`, successful import, the
+expected hierarchy/components, and passing native Edit/Play Mode tests. Do not
+claim these checks from source inspection or the .NET harness.
+
+Current 2026-07-26 boundary: no trusted native Editor is installed. Redirected
+China-distribution packages had mismatched contents and invalid signatures and
+were not executed. Therefore `-executeMethod`, native Unity tests,
+UnityWebRequest/coroutine behavior, native `DownloadHandlerScript` callbacks,
+request abort/cancellation timing, scene serialization, and scene import have
+not run; `Validation.unity` remains intentionally absent rather than fabricated.
+
+- [ ] **Step 7: Run a layered API smoke, not a Unity end-to-end claim**
 
 Terminal A:
 
@@ -3642,18 +3679,87 @@ Terminal B:
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/direct \
   -H 'Content-Type: application/json' \
-  -d '{"user_input":"去窝里休息","available_props":["favorite_bed"],"memories":[]}'
-./scripts/unity.sh test playmode
+  -d '{
+    "user_input":"去窝里休息",
+    "available_props":["favorite_bed"],
+    "memories":[{
+      "id":"habit:observe_first",
+      "status":"confirmed",
+      "source_kind":"user",
+      "confidence":1.0
+    }]
+  }'
 ```
 
-Expected: API response contains a valid plan, and all Play Mode tests pass. Stop the API with `Ctrl-C`.
+Validate the exact envelope and its non-idle plan separately from the C# tests.
+The production Task 11 client currently sends `memories=[]`, so its normal API
+success plan is also idle. Curl plus isolated Unity tests is a layered smoke;
+it does not prove Unity-to-API end-to-end transport. Stop the API with
+`Ctrl-C`.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 8: Verify the non-native scope and record boundaries**
+
+Run the full C# 9 harness, `pytest`, Ruff, JSON/asmdef parsing, static scene
+generator checks, forbidden-NUnit-API scan, and `git diff --check`. Record the
+RED and GREEN counts. The ordinary C# harness executes the pure protocol,
+buffer, and generation-gate NUnit tests and provides C# 9 compile coverage for
+the adapters; it does not execute `[UnityTest]` coroutines or stubbed native
+APIs. Report native Unity Edit/Play Mode, UnityWebRequest/coroutines,
+`DownloadHandlerScript` callbacks, abort timing, `-executeMethod`,
+`Validation.unity` generation, scene import, and hierarchy inspection as not
+run until Step 6 is possible.
+
+2026-07-26 review RED evidence:
+
+- the redirect source contract failed before `redirectLimit = 0`;
+- bounded-handler source contracts failed and the C# harness reported
+  `CS0246` before `BoundedResponseBuffer` existed;
+- the guard-order contract failed before the explicit null/empty/size guards;
+- latest-request source contracts failed and the C# harness reported `CS0246`
+  before `RequestGenerationGate` existed; and
+- the no-swallow contract failed while `BackendClient` still contained broad
+  `catch (Exception)` blocks.
+
+2026-07-26 non-native GREEN evidence after review fixes:
+
+- C# 9 compatibility harness: 189 passed, 0 failed;
+- Python suite: 109 passed;
+- Ruff check, JSON/asmdef parsing, static adapter/scene checks,
+  forbidden-NUnit-API scan, and `git diff --check`: passed; and
+- in-process FastAPI `TestClient` smoke: exact three-field response envelope
+  with a first `look_at` step passed.
+
+These results do not change the native boundary above. The in-process API smoke
+is not a Unity-to-API transport test, and the ignored compile harness does not
+turn its throwing native stubs into runtime evidence.
+
+- [ ] **Step 9: Commit only the verified non-native scope**
+
+After independent review, stage the protocol, adapter, generator, tests,
+asmdef, validator compatibility change, and canonical plan explicitly:
 
 ```bash
-git add clients/unity/PetCompanion/Assets
+git add \
+  clients/unity/PetCompanion/Assets/PetCompanion/AssemblyInfo.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Contracts/ActionPlanValidator.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BackendProtocol.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BackendClient.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BoundedDownloadHandler.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Runtime/BoundedResponseBuffer.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Runtime/RequestGenerationGate.cs \
+  clients/unity/PetCompanion/Assets/PetCompanion/Editor/BuildValidationScene.cs \
+  clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs \
+  clients/unity/PetCompanion/Assets/Tests/PlayMode/BackendTransportTests.cs \
+  clients/unity/PetCompanion/Assets/Tests/PlayMode/PetCompanion.PlayModeTests.asmdef \
+  tests/test_unity_project.py \
+  docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md
 git commit -m "feat: connect Unity runtime to behavior director"
 ```
+
+Do not include `Validation.unity`: it does not exist until the trusted native
+Editor work in Step 6 succeeds. Do not commit the ignored `work/dotnet-tests/`
+harness. During Task 11 implementation, leave this commit step unexecuted until
+the requested independent review is complete.
 
 ### Task 12: Harden the Unity CLI adapter and fallback
 

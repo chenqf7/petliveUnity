@@ -2,7 +2,8 @@
   "name": "PetCompanion.PlayModeTests",
   "rootNamespace": "PetCompanion.Tests",
   "references": [
-    "PetCompanion.Runtime"
+    "PetCompanion.Runtime",
+    "Unity.Newtonsoft.Json"
   ],
   "optionalUnityReferences": [
     "TestAssemblies"

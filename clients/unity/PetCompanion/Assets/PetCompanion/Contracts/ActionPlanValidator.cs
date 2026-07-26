@@ -139,11 +139,17 @@ namespace PetCompanion.Contracts
             }
         }
 
-        private static bool IsStrictJsonTransport(
+        internal static bool IsStrictJsonTransport(
             string json,
             out string error
         )
         {
+            if (json == null)
+            {
+                error = "$: JSON input must not be null";
+                return false;
+            }
+
             var reader = new Rfc8259SyntaxReader(json);
             if (!reader.TryReadDocument())
             {
