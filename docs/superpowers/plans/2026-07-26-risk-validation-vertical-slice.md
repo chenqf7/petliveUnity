@@ -6,7 +6,7 @@
 
 **Architecture:** A Python FastAPI prototype owns identity-generation jobs, behavior context, model adapters, policy validation, and deterministic action compilation. JSON Schema files are the protocol source of truth; Python and Unity validate the same fixtures. A Unity 6 mobile-oriented scene loads a three-angle avatar bundle, executes action plans, and runs a local utility-based life loop when the server is idle or unavailable.
 
-**Tech Stack:** Python 3.12, uv, FastAPI, Pydantic v2, JSON Schema Draft 2020-12, pytest, Google Gen AI SDK, Pillow, Unity 6000.3.7f1, C#, Unity Test Framework, Newtonsoft.Json, Unity CLI with Unity batch-mode fallback.
+**Tech Stack:** Python 3.12, uv, FastAPI, Pydantic v2, JSON Schema Draft 2020-12, pytest, Google Gen AI SDK, Pillow, Unity 6000.3.20f1, C#, Unity Test Framework, Newtonsoft.Json, Unity CLI with Unity batch-mode fallback.
 
 ---
 
@@ -59,6 +59,7 @@ Do not start a successor plan until this plan's go/no-go report passes all three
 │   ├── test_director.py
 │   ├── test_identity_pipeline.py
 │   ├── test_settings.py
+│   ├── test_unity_project.py
 │   ├── test_unity_script.py
 │   └── fixtures/
 │       └── identity/
@@ -83,7 +84,9 @@ Do not start a successor plan until this plan's go/no-go report passes all three
 │   │   │   │   ├── BackendClient.cs
 │   │   │   │   └── UtilityActionSelector.cs
 │   │   │   └── Editor/
-│   │   │       └── BuildValidationScene.cs
+│   │   │       ├── BuildValidationScene.cs
+│   │   │       └── PetCompanion.Editor.asmdef
+│   │   ├── PetCompanion.Runtime.asmdef
 │   │   ├── Scenes/
 │   │   │   └── Validation.unity
 │   │   └── Tests/
@@ -329,7 +332,7 @@ if [[ "${platform}" != "editmode" && "${platform}" != "playmode" ]]; then
   usage
 fi
 
-editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.7f1/Unity.app/Contents/MacOS/Unity}"
+editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
 if [[ ! -x "${editor_binary}" ]]; then
   printf 'Unity editor not found: %s\n' "${editor_binary}" >&2
   exit 69
@@ -2516,21 +2519,23 @@ git commit -m "feat: add sparse-media identity bakeoff harness"
 - Create: `clients/unity/PetCompanion/Assets/PetCompanion/Contracts/ActionPlanValidator.cs`
 - Create: `clients/unity/PetCompanion/Assets/Tests/EditMode/ActionPlanValidatorTests.cs`
 - Create: `clients/unity/PetCompanion/Assets/PetCompanion.Runtime.asmdef`
+- Create: `clients/unity/PetCompanion/Assets/PetCompanion/Editor/PetCompanion.Editor.asmdef`
 - Create: `clients/unity/PetCompanion/Assets/Tests/EditMode/PetCompanion.EditModeTests.asmdef`
+- Create: `tests/test_unity_project.py`
 
 - [ ] **Step 1: Create the project manifests**
 
 ```text
 # clients/unity/PetCompanion/ProjectSettings/ProjectVersion.txt
-m_EditorVersion: 6000.3.7f1
-m_EditorVersionWithRevision: 6000.3.7f1
+m_EditorVersion: 6000.3.20f1
+m_EditorVersionWithRevision: 6000.3.20f1 (c9ba695d4f07)
 ```
 
 ```json
 // clients/unity/PetCompanion/Packages/manifest.json
 {
   "dependencies": {
-    "com.unity.2d.animation": "10.2.2",
+    "com.unity.2d.animation": "13.0.4",
     "com.unity.nuget.newtonsoft-json": "3.2.1",
     "com.unity.test-framework": "1.4.6",
     "com.unity.ugui": "2.0.0"
@@ -2545,6 +2550,17 @@ m_EditorVersionWithRevision: 6000.3.7f1
   "rootNamespace": "PetCompanion",
   "references": ["Unity.Newtonsoft.Json"],
   "autoReferenced": true
+}
+```
+
+```json
+// clients/unity/PetCompanion/Assets/PetCompanion/Editor/PetCompanion.Editor.asmdef
+{
+  "name": "PetCompanion.Editor",
+  "rootNamespace": "PetCompanion.EditorTools",
+  "references": ["PetCompanion.Runtime"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false
 }
 ```
 
@@ -2603,7 +2619,7 @@ namespace PetCompanion.Tests
 Run:
 
 ```bash
-unity install 6000.3.7f1 -m android ios webgl
+unity install 6000.3.20f1 -m android ios webgl
 ./scripts/unity.sh test editmode
 ```
 
@@ -2677,7 +2693,8 @@ namespace PetCompanion.Contracts
             if (
                 plan == null
                 || plan.SchemaVersion != "1.0"
-                || string.IsNullOrWhiteSpace(plan.PlanId)
+                || plan.PlanId.Length < 1
+                || plan.PlanId.Length > 80
                 || (plan.Source != "interactive" && plan.Source != "simulation")
                 || plan.InterruptPolicy != "at_safe_transition"
                 || plan.FallbackAction != "idle_observe"
@@ -3255,7 +3272,7 @@ namespace PetCompanion.EditorTools
 Create the scene through the stable batch-mode fallback:
 
 ```bash
-UNITY_EDITOR_BINARY="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.7f1/Unity.app/Contents/MacOS/Unity}"
+UNITY_EDITOR_BINARY="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
 "${UNITY_EDITOR_BINARY}" \
   -batchmode \
   -nographics \
@@ -3401,7 +3418,7 @@ if [[ "${platform}" != "editmode" && "${platform}" != "playmode" ]]; then
   usage
 fi
 
-editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.7f1/Unity.app/Contents/MacOS/Unity}"
+editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
 
 if [[ "${UNITY_DRY_RUN:-0}" == "1" ]]; then
   printf '%s\n' \

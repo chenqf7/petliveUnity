@@ -19,7 +19,7 @@ if [[ "${platform}" != "editmode" && "${platform}" != "playmode" ]]; then
   usage
 fi
 
-editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.7f1/Unity.app/Contents/MacOS/Unity}"
+editor_binary="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
 if [[ ! -x "${editor_binary}" ]]; then
   printf 'Unity editor not found: %s\n' "${editor_binary}" >&2
   exit 69

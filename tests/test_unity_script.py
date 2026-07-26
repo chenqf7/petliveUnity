@@ -3,6 +3,14 @@ import subprocess
 from pathlib import Path
 
 
+def test_unity_script_defaults_to_project_editor_version() -> None:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "unity.sh"
+    script = script_path.read_text(encoding="utf-8")
+
+    assert "6000.3.20f1/Unity.app/Contents/MacOS/Unity" in script
+    assert "6000.3.7f1" not in script
+
+
 def test_unity_test_command_waits_for_editmode_results(tmp_path: Path) -> None:
     fake_editor = tmp_path / "fake-unity"
     fake_editor.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
