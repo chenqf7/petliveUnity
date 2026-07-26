@@ -1004,8 +1004,33 @@ git commit -m "fix: enforce portable contract validation"
 - Create: `src/pet_companion/behavior/__init__.py`
 - Create: `src/pet_companion/behavior/compiler.py`
 - Create: `tests/test_compiler.py`
+- Modify in Phase B: `src/pet_companion/behavior/compiler.py`
+- Modify in Phase B: `tests/test_compiler.py`
+- Modify in Phase B: `docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md`
 
-- [ ] **Step 1: Write failing compiler tests**
+#### Phase A: Basic mapping
+
+- [x] **Step A1: Add the original two compiler tests**
+
+The first delivery tested the `approach_and_settle` action names for an available target and
+the exact idle fallback for a missing target. The initial RED was the expected
+`ModuleNotFoundError: No module named 'pet_companion.behavior'`.
+
+- [x] **Step A2: Add the basic compiler**
+
+The first compiler validated both contracts, emitted UUID-backed plan IDs, mapped
+`approach_and_settle` plus an available target ID to the five-step bed sequence, and routed
+everything else to `_idle_plan()`.
+
+- [x] **Step A3: Verify and commit the initial feature**
+
+Observed Phase A counts were two focused compiler tests, 27 compiler-plus-contract tests, and
+30 tests in the full suite. The initial feature commit was
+`c95823a` (`feat: compile behavior intents into safe action plans`).
+
+#### Phase B: Constrain the supported bed mapping
+
+- [x] **Step B1: Strengthen the compiler regression tests**
 
 ```python
 # tests/test_compiler.py
@@ -1017,22 +1042,43 @@ def test_approach_and_settle_compiles_to_bed_sequence() -> None:
     plan = compile_intent(load_fixture("behavior-intent.valid.json"), available_props={"favorite_bed"})
 
     validate_action_plan(plan)
-    assert [step["action"] for step in plan["steps"]] == [
-        "look_at",
-        "walk_to",
-        "enter_bed",
-        "turn_in_bed",
-        "settle",
+    assert plan["steps"] == [
+        {"action": "look_at", "duration_ms": 800},
+        {"action": "walk_to", "speed": 0.58, "target": "favorite_bed"},
+        {"action": "enter_bed", "variant": "open"},
+        {"action": "turn_in_bed", "loops": 1},
+        {"action": "settle", "tail_speed": 0.22},
     ]
 
 
 def test_missing_bed_degrades_to_observe() -> None:
     plan = compile_intent(load_fixture("behavior-intent.valid.json"), available_props=set())
 
+    validate_action_plan(plan)
+    assert plan["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
+
+
+def test_user_target_with_bed_id_degrades_to_observe() -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["target"]["kind"] = "user"
+
+    plan = compile_intent(intent, available_props={"favorite_bed"})
+
+    validate_action_plan(plan)
+    assert plan["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
+
+
+def test_available_non_bed_prop_degrades_to_observe() -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["target"] = {"kind": "prop", "id": "toy_ball"}
+
+    plan = compile_intent(intent, available_props={"toy_ball"})
+
+    validate_action_plan(plan)
     assert plan["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step B2: Verify the semantic regression tests fail against the Phase A gate**
 
 Run:
 
@@ -1040,9 +1086,11 @@ Run:
 uv run pytest tests/test_compiler.py -q
 ```
 
-Expected: FAIL because `compile_intent` does not exist.
+Expected against the Phase A compiler: the two original/strengthened cases pass, while the
+`user` target and available non-bed prop cases fail because the broad gate emits the bed
+sequence. Observed RED: two failed and two passed.
 
-- [ ] **Step 3: Implement the compiler**
+- [x] **Step B3: Require the explicit supported bed mapping**
 
 ```python
 # src/pet_companion/behavior/__init__.py
@@ -1051,7 +1099,7 @@ __all__: list[str] = []
 
 ```python
 # src/pet_companion/behavior/compiler.py
-from collections.abc import Set
+from collections.abc import Set as AbstractSet
 from typing import Any
 from uuid import uuid4
 
@@ -1069,11 +1117,16 @@ def _idle_plan() -> dict[str, Any]:
     }
 
 
-def compile_intent(intent: dict[str, Any], available_props: Set[str]) -> dict[str, Any]:
+def compile_intent(intent: dict[str, Any], available_props: AbstractSet[str]) -> dict[str, Any]:
     validate_behavior_intent(intent)
     target_id = intent["target"]["id"]
 
-    if intent["intent"] == "approach_and_settle" and target_id in available_props:
+    if (
+        intent["intent"] == "approach_and_settle"
+        and intent["target"]["kind"] == "prop"
+        and target_id == "favorite_bed"
+        and "favorite_bed" in available_props
+    ):
         plan = {
             "schema_version": "1.0",
             "plan_id": f"plan_{uuid4().hex}",
@@ -1095,21 +1148,29 @@ def compile_intent(intent: dict[str, Any], available_props: Set[str]) -> dict[st
     return plan
 ```
 
-- [ ] **Step 4: Run compiler and contract tests**
+- [x] **Step B4: Run focused, contract, full-suite, and static verification**
 
 Run:
 
 ```bash
+uv run pytest tests/test_compiler.py -q
 uv run pytest tests/test_compiler.py tests/test_contracts.py -q
+uv run pytest -q
+uv run ruff check .
+git diff --check
 ```
 
-Expected: five passing tests.
+Observed Phase B counts: four focused compiler tests, 29 compiler-plus-contract tests, and
+32 tests in the full suite. Validate all four generated plans against the shared action-plan
+schema. Probe two identical calls to confirm their `steps` match while their valid UUID-backed
+`plan_id` values differ.
 
-- [ ] **Step 5: Commit**
+- [x] **Step B5: Commit the constrained mapping separately**
 
 ```bash
-git add src/pet_companion/behavior tests/test_compiler.py
-git commit -m "feat: compile behavior intents into safe action plans"
+git add src/pet_companion/behavior/compiler.py tests/test_compiler.py \
+  docs/superpowers/plans/2026-07-26-risk-validation-vertical-slice.md
+git commit -m "fix: constrain bed action compilation"
 ```
 
 ### Task 4: Build context without simulation-memory pollution

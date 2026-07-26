@@ -20,7 +20,12 @@ def compile_intent(intent: dict[str, Any], available_props: AbstractSet[str]) ->
     validate_behavior_intent(intent)
     target_id = intent["target"]["id"]
 
-    if intent["intent"] == "approach_and_settle" and target_id in available_props:
+    if (
+        intent["intent"] == "approach_and_settle"
+        and intent["target"]["kind"] == "prop"
+        and target_id == "favorite_bed"
+        and "favorite_bed" in available_props
+    ):
         plan = {
             "schema_version": "1.0",
             "plan_id": f"plan_{uuid4().hex}",
