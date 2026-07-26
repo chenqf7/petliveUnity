@@ -95,13 +95,10 @@ namespace PetCompanion.Tests
 
             var selected = UtilityActionSelector.Select(state, actions);
 
-            Assert.Multiple(() =>
-            {
-                Assert.That(selected, Is.EqualTo(play));
-                Assert.That(actions, Has.Count.EqualTo(2));
-                Assert.That(actions[0], Is.EqualTo(idle));
-                Assert.That(actions[1], Is.EqualTo(play));
-            });
+            Assert.That(selected, Is.EqualTo(play));
+            Assert.That(actions, Has.Count.EqualTo(2));
+            Assert.That(actions[0], Is.EqualTo(idle));
+            Assert.That(actions[1], Is.EqualTo(play));
         }
     }
 }

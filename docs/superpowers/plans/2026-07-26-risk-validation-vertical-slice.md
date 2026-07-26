@@ -2995,9 +2995,65 @@ namespace PetCompanion.Tests
         [TestCase(0f, AvatarAngle.Front)]
         [TestCase(35f, AvatarAngle.ThreeQuarter)]
         [TestCase(90f, AvatarAngle.Side)]
-        public void SelectsExpectedAngle(float heading, AvatarAngle expected)
+        public void SelectsExpectedAngle(
+            float heading,
+            AvatarAngle expected
+        )
         {
-            Assert.That(AngleSelector.Select(heading), Is.EqualTo(expected));
+            Assert.That(
+                AngleSelector.Select(heading),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [TestCase(24.999f, AvatarAngle.Front)]
+        [TestCase(25f, AvatarAngle.ThreeQuarter)]
+        [TestCase(64.999f, AvatarAngle.ThreeQuarter)]
+        [TestCase(65f, AvatarAngle.Side)]
+        [TestCase(-24.999f, AvatarAngle.Front)]
+        [TestCase(-25f, AvatarAngle.ThreeQuarter)]
+        [TestCase(-65f, AvatarAngle.Side)]
+        public void UsesAbsoluteHeadingWithInclusiveBandTransitions(
+            float heading,
+            AvatarAngle expected
+        )
+        {
+            Assert.That(
+                AngleSelector.Select(heading),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [TestCase(360f, AvatarAngle.Front)]
+        [TestCase(325f, AvatarAngle.ThreeQuarter)]
+        [TestCase(295f, AvatarAngle.Side)]
+        [TestCase(385f, AvatarAngle.ThreeQuarter)]
+        [TestCase(-360f, AvatarAngle.Front)]
+        [TestCase(-325f, AvatarAngle.ThreeQuarter)]
+        [TestCase(180f, AvatarAngle.Side)]
+        [TestCase(384.999f, AvatarAngle.Front)]
+        [TestCase(424.999f, AvatarAngle.ThreeQuarter)]
+        [TestCase(425f, AvatarAngle.Side)]
+        public void NormalizesToShortestCircularHeading(
+            float heading,
+            AvatarAngle expected
+        )
+        {
+            Assert.That(
+                AngleSelector.Select(heading),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [TestCase(float.NaN)]
+        [TestCase(float.PositiveInfinity)]
+        [TestCase(float.NegativeInfinity)]
+        public void NonFiniteHeadingFallsBackToFront(float heading)
+        {
+            Assert.That(
+                AngleSelector.Select(heading),
+                Is.EqualTo(AvatarAngle.Front)
+            );
         }
     }
 }
@@ -3007,7 +3063,6 @@ namespace PetCompanion.Tests
 // clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs
 using System.Collections;
 using NUnit.Framework;
-using PetCompanion.Contracts;
 using PetCompanion.Runtime;
 using UnityEngine;
 using UnityEngine.TestTools;
@@ -3016,16 +3071,151 @@ namespace PetCompanion.Tests
 {
     public sealed class ActionRuntimeTests
     {
+        private const string TwoStepPlanJson =
+            "{\"schema_version\":\"1.0\","
+            + "\"plan_id\":\"playback-order\","
+            + "\"source\":\"interactive\","
+            + "\"steps\":["
+            + "{\"action\":\"look_at\"},"
+            + "{\"action\":\"settle\",\"duration_ms\":250}"
+            + "],"
+            + "\"interrupt_policy\":\"at_safe_transition\","
+            + "\"fallback_action\":\"idle_observe\"}";
+
+        [Test]
+        public void PlaybackPlanPreservesStepThenFallbackOrder()
+        {
+            var playback = ActionPlaybackPlan.FromJson(
+                TwoStepPlanJson
+            );
+
+            Assert.That(playback.IsFallbackOnly, Is.False);
+            Assert.That(playback.Frames, Has.Count.EqualTo(3));
+            Assert.That(
+                playback.Frames[0].Action,
+                Is.EqualTo("look_at")
+            );
+            Assert.That(
+                playback.Frames[0].DurationSeconds,
+                Is.EqualTo(0.1f).Within(0.0001f)
+            );
+            Assert.That(
+                playback.Frames[1].Action,
+                Is.EqualTo("settle")
+            );
+            Assert.That(
+                playback.Frames[1].DurationSeconds,
+                Is.EqualTo(0.25f).Within(0.0001f)
+            );
+            Assert.That(
+                playback.Frames[2].Action,
+                Is.EqualTo("idle_observe")
+            );
+            Assert.That(
+                playback.Frames[2].DurationSeconds,
+                Is.Zero
+            );
+        }
+
+        [TestCase(null)]
+        [TestCase("")]
+        [TestCase("{")]
+        [TestCase(
+            "{\"schema_version\":\"1.0\","
+                + "\"steps\":[{\"action\":\"bad\"}]}"
+        )]
+        public void InvalidJsonCreatesIdleOnlyFallback(string json)
+        {
+            var playback = ActionPlaybackPlan.FromJson(json);
+
+            Assert.That(playback.IsFallbackOnly, Is.True);
+            Assert.That(playback.Frames, Has.Count.EqualTo(1));
+            Assert.That(
+                playback.Frames[0].Action,
+                Is.EqualTo("idle_observe")
+            );
+            Assert.That(
+                playback.Frames[0].DurationSeconds,
+                Is.Zero
+            );
+        }
+
         [UnityTest]
         public IEnumerator InvalidPlanFallsBackToIdle()
         {
             var gameObject = new GameObject("runtime");
             var runtime = gameObject.AddComponent<ActionRuntime>();
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
 
-            runtime.PlayJson("{\"schema_version\":\"1.0\",\"steps\":[{\"action\":\"bad\"}]}");
-            yield return null;
+            runtime.PlayJson(
+                "{\"schema_version\":\"1.0\","
+                    + "\"steps\":[{\"action\":\"bad\"}]}"
+            );
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
 
-            Assert.That(runtime.CurrentAction, Is.EqualTo("idle_observe"));
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator ValidPlanAdvancesThroughStepsThenFallback()
+        {
+            var gameObject = new GameObject("runtime-order");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+
+            yield return new WaitForSeconds(0.15f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("settle")
+            );
+
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator InvalidPlanStopsPriorPlayback()
+        {
+            var gameObject = new GameObject("runtime-interruption");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            runtime.PlayJson(TwoStepPlanJson);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("look_at")
+            );
+
+            runtime.PlayJson(null);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
+
+            yield return new WaitForSeconds(0.3f);
+            Assert.That(
+                runtime.CurrentAction,
+                Is.EqualTo("idle_observe")
+            );
             Object.Destroy(gameObject);
         }
 
@@ -3040,7 +3230,12 @@ namespace PetCompanion.Tests
 
             yield return null;
 
-            Assert.That(selected, Is.AnyOf("idle_observe", "play_ball", "settle"));
+            Assert.That(
+                selected == "idle_observe"
+                    || selected == "play_ball"
+                    || selected == "settle",
+                Is.True
+            );
             Object.Destroy(gameObject);
         }
     }
@@ -3058,6 +3253,16 @@ namespace PetCompanion.Tests
 }
 ```
 
+`PetCompanion.Contracts` is a namespace compiled into the
+`PetCompanion.Runtime` assembly by the root asmdef; there is no separate
+`PetCompanion.Contracts` assembly reference to add. If the contracts are split
+into their own asmdef later, both runtime and test asmdefs must reference it
+explicitly because asmdef references are not transitive.
+
+Unity Test Framework 1.4.6 ships a customized NUnit 3.5 surface. Keep these
+tests to compatible assertions such as sequential `Assert.That` calls; do not
+use newer aggregate-assertion or multi-value constraint helpers.
+
 - [ ] **Step 2: Run tests to verify failure**
 
 Run:
@@ -3073,7 +3278,7 @@ Expected: compilation fails because angle and runtime types do not exist.
 
 ```csharp
 // clients/unity/PetCompanion/Assets/PetCompanion/Runtime/AngleSelector.cs
-using UnityEngine;
+using System;
 
 namespace PetCompanion.Runtime
 {
@@ -3086,11 +3291,35 @@ namespace PetCompanion.Runtime
 
     public static class AngleSelector
     {
-        public static AvatarAngle Select(float absoluteHeadingDegrees)
+        public static AvatarAngle Select(float headingDegrees)
         {
-            var heading = Mathf.Abs(absoluteHeadingDegrees);
-            if (heading < 25f) return AvatarAngle.Front;
-            if (heading < 65f) return AvatarAngle.ThreeQuarter;
+            if (
+                float.IsNaN(headingDegrees)
+                || float.IsInfinity(headingDegrees)
+            )
+            {
+                return AvatarAngle.Front;
+            }
+
+            var normalizedHeading = headingDegrees % 360f;
+            if (normalizedHeading > 180f)
+            {
+                normalizedHeading -= 360f;
+            }
+            else if (normalizedHeading < -180f)
+            {
+                normalizedHeading += 360f;
+            }
+
+            var heading = Math.Abs(normalizedHeading);
+            if (heading < 25f)
+            {
+                return AvatarAngle.Front;
+            }
+            if (heading < 65f)
+            {
+                return AvatarAngle.ThreeQuarter;
+            }
             return AvatarAngle.Side;
         }
     }
@@ -3100,11 +3329,94 @@ namespace PetCompanion.Runtime
 ```csharp
 // clients/unity/PetCompanion/Assets/PetCompanion/Runtime/ActionRuntime.cs
 using System.Collections;
+using System.Collections.Generic;
 using PetCompanion.Contracts;
 using UnityEngine;
 
 namespace PetCompanion.Runtime
 {
+    public readonly struct ActionPlaybackFrame
+    {
+        internal ActionPlaybackFrame(
+            string action,
+            float durationSeconds
+        )
+        {
+            Action = action;
+            DurationSeconds = durationSeconds;
+        }
+
+        public string Action { get; }
+
+        public float DurationSeconds { get; }
+    }
+
+    public sealed class ActionPlaybackPlan
+    {
+        private const string IdleAction = "idle_observe";
+        private const int DefaultDurationMilliseconds = 100;
+
+        private ActionPlaybackPlan(
+            IReadOnlyList<ActionPlaybackFrame> frames,
+            bool isFallbackOnly
+        )
+        {
+            Frames = frames;
+            IsFallbackOnly = isFallbackOnly;
+        }
+
+        public IReadOnlyList<ActionPlaybackFrame> Frames { get; }
+
+        public bool IsFallbackOnly { get; }
+
+        public static ActionPlaybackPlan FromJson(string json)
+        {
+            if (
+                !ActionPlanValidator.TryParse(
+                    json,
+                    out var plan,
+                    out _
+                )
+            )
+            {
+                return CreateFallback();
+            }
+
+            var frames = new List<ActionPlaybackFrame>(
+                plan.Steps.Count + 1
+            );
+            foreach (var step in plan.Steps)
+            {
+                frames.Add(
+                    new ActionPlaybackFrame(
+                        step.Action,
+                        (step.DurationMs
+                            ?? DefaultDurationMilliseconds) / 1000f
+                    )
+                );
+            }
+            frames.Add(
+                new ActionPlaybackFrame(plan.FallbackAction, 0f)
+            );
+            return new ActionPlaybackPlan(
+                frames.AsReadOnly(),
+                isFallbackOnly: false
+            );
+        }
+
+        private static ActionPlaybackPlan CreateFallback()
+        {
+            var frames = new List<ActionPlaybackFrame>
+            {
+                new ActionPlaybackFrame(IdleAction, 0f)
+            };
+            return new ActionPlaybackPlan(
+                frames.AsReadOnly(),
+                isFallbackOnly: true
+            );
+        }
+    }
+
     public sealed class ActionRuntime : MonoBehaviour
     {
         public string CurrentAction { get; private set; } = "idle_observe";
@@ -3112,23 +3424,28 @@ namespace PetCompanion.Runtime
         public void PlayJson(string json)
         {
             StopAllCoroutines();
-            if (!ActionPlanValidator.TryParse(json, out var plan, out _))
+            var playback = ActionPlaybackPlan.FromJson(json);
+            if (playback.IsFallbackOnly)
             {
-                CurrentAction = "idle_observe";
+                CurrentAction = playback.Frames[0].Action;
                 return;
             }
-            StartCoroutine(Play(plan));
+
+            StartCoroutine(Play(playback));
         }
 
-        private IEnumerator Play(ActionPlanDto plan)
+        private IEnumerator Play(ActionPlaybackPlan playback)
         {
-            foreach (var step in plan.Steps)
+            foreach (var frame in playback.Frames)
             {
-                CurrentAction = step.Action;
-                var seconds = (step.DurationMs ?? 100) / 1000f;
-                yield return new WaitForSeconds(seconds);
+                CurrentAction = frame.Action;
+                if (frame.DurationSeconds > 0f)
+                {
+                    yield return new WaitForSeconds(
+                        frame.DurationSeconds
+                    );
+                }
             }
-            CurrentAction = plan.FallbackAction;
         }
     }
 }

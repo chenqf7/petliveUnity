@@ -20,16 +20,19 @@ namespace PetCompanion.Tests
                 out var error
             );
 
-            Assert.Multiple(() =>
-            {
-                Assert.That(accepted, Is.True, error);
-                Assert.That(error, Is.Empty);
-                Assert.That(plan, Is.Not.Null);
-                Assert.That(plan.Steps, Has.Count.EqualTo(5));
-                Assert.That(plan.Steps[1].Action, Is.EqualTo("walk_to"));
-                Assert.That(plan.Steps[1].Speed, Is.EqualTo(0.58f).Within(0.0001f));
-                Assert.That(plan.Steps[1].Target, Is.EqualTo("favorite_bed"));
-            });
+            Assert.That(accepted, Is.True, error);
+            Assert.That(error, Is.Empty);
+            Assert.That(plan, Is.Not.Null);
+            Assert.That(plan.Steps, Has.Count.EqualTo(5));
+            Assert.That(plan.Steps[1].Action, Is.EqualTo("walk_to"));
+            Assert.That(
+                plan.Steps[1].Speed,
+                Is.EqualTo(0.58f).Within(0.0001f)
+            );
+            Assert.That(
+                plan.Steps[1].Target,
+                Is.EqualTo("favorite_bed")
+            );
         }
 
         [Test]
@@ -201,12 +204,9 @@ namespace PetCompanion.Tests
 
             Assert.That(accepted, Is.True, error);
             Assert.That(plan, Is.Not.Null);
-            Assert.Multiple(() =>
-            {
-                Assert.That(plan.Steps[0].DurationMs, Is.EqualTo(100));
-                Assert.That(plan.Steps[0].Loops, Is.EqualTo(1));
-                Assert.That(error, Is.Empty);
-            });
+            Assert.That(plan.Steps[0].DurationMs, Is.EqualTo(100));
+            Assert.That(plan.Steps[0].Loops, Is.EqualTo(1));
+            Assert.That(error, Is.Empty);
         }
 
         [Test]
@@ -632,12 +632,9 @@ namespace PetCompanion.Tests
                 out var error
             );
 
-            Assert.Multiple(() =>
-            {
-                Assert.That(accepted, Is.True, error);
-                Assert.That(plan, Is.Not.Null);
-                Assert.That(error, Is.Empty);
-            });
+            Assert.That(accepted, Is.True, error);
+            Assert.That(plan, Is.Not.Null);
+            Assert.That(error, Is.Empty);
         }
 
         private static void AssertRejected(JObject value, string expectedPath)
@@ -653,13 +650,10 @@ namespace PetCompanion.Tests
                 out var error
             );
 
-            Assert.Multiple(() =>
-            {
-                Assert.That(accepted, Is.False);
-                Assert.That(plan, Is.Null);
-                Assert.That(error, Is.Not.Empty);
-                Assert.That(error, Does.Contain(expectedPath));
-            });
+            Assert.That(accepted, Is.False);
+            Assert.That(plan, Is.Null);
+            Assert.That(error, Is.Not.Empty);
+            Assert.That(error, Does.Contain(expectedPath));
         }
     }
 }

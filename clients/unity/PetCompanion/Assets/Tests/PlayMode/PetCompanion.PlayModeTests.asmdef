@@ -1,0 +1,11 @@
+{
+  "name": "PetCompanion.PlayModeTests",
+  "rootNamespace": "PetCompanion.Tests",
+  "references": [
+    "PetCompanion.Runtime"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "autoReferenced": false
+}
