@@ -1,9 +1,12 @@
 import json
+import shutil
+from importlib import resources
 from pathlib import Path
 
 import pytest
 from jsonschema import ValidationError
 
+from pet_companion import contracts
 from pet_companion.contracts import load_fixture, validate_action_plan, validate_behavior_intent
 
 
@@ -20,3 +23,145 @@ def test_invalid_action_plan_is_rejected() -> None:
 def test_fixture_files_are_json() -> None:
     for path in Path("contracts/fixtures").glob("*.json"):
         assert isinstance(json.loads(path.read_text()), dict)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_action_plan_rejects_non_finite_numbers(value: float) -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_action_plan(plan)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf")],
+    ids=["nan", "positive-infinity", "negative-infinity"],
+)
+def test_behavior_intent_rejects_non_finite_numbers(value: float) -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["intensity"] = value
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_behavior_intent(intent)
+
+
+def test_action_plan_rejects_non_finite_mapping_keys() -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][0][float("nan")] = "unexpected"
+
+    with pytest.raises(ValidationError, match="non-finite"):
+        validate_action_plan(plan)
+
+
+@pytest.mark.parametrize("value", [0.1, 1.0])
+def test_action_plan_accepts_finite_speed_boundaries(value: float) -> None:
+    plan = load_fixture("action-plan.valid.json")
+    plan["steps"][1]["speed"] = value
+
+    validate_action_plan(plan)
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_behavior_intent_accepts_finite_intensity_boundaries(value: float) -> None:
+    intent = load_fixture("behavior-intent.valid.json")
+    intent["intensity"] = value
+
+    validate_behavior_intent(intent)
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e400"])
+def test_load_fixture_rejects_non_finite_json_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    fixture_dir = tmp_path / "fixtures"
+    fixture_dir.mkdir()
+    (fixture_dir / "non-finite.json").write_text(f'{{"value": {token}}}')
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+
+    with pytest.raises(ValueError, match="non-finite"):
+        load_fixture("non-finite.json")
+
+
+def test_schema_loader_rejects_non_finite_json_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "behavior-intent.schema.json").write_text(
+        '{"type": "object", "maximum": NaN}'
+    )
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+    contracts._validator.cache_clear()
+
+    try:
+        with pytest.raises(ValueError, match="non-finite"):
+            validate_behavior_intent({})
+    finally:
+        contracts._validator.cache_clear()
+
+
+def test_load_fixture_requires_object_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture_dir = tmp_path / "fixtures"
+    fixture_dir.mkdir()
+    (fixture_dir / "array.json").write_text("[]")
+    monkeypatch.setattr(contracts, "CONTRACTS", tmp_path)
+
+    with pytest.raises(TypeError, match="object"):
+        load_fixture("array.json")
+
+
+@pytest.mark.parametrize("path_kind", ["parent", "nested", "absolute"])
+def test_load_fixture_requires_basename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
+) -> None:
+    contracts_dir = tmp_path / "contracts"
+    fixture_dir = contracts_dir / "fixtures"
+    fixture_dir.mkdir(parents=True)
+    outside = contracts_dir / "outside.json"
+    outside.write_text("{}")
+    nested = fixture_dir / "nested"
+    nested.mkdir()
+    (nested / "fixture.json").write_text("{}")
+    absolute = tmp_path / "absolute.json"
+    absolute.write_text("{}")
+    names = {
+        "parent": "../outside.json",
+        "nested": "nested/fixture.json",
+        "absolute": str(absolute),
+    }
+    monkeypatch.setattr(contracts, "CONTRACTS", contracts_dir)
+
+    with pytest.raises(ValueError, match="basename"):
+        load_fixture(names[path_kind])
+
+
+def test_contracts_fall_back_to_package_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package_root = tmp_path / "package"
+    shutil.copytree(Path("contracts"), package_root / "_contracts")
+    source_contracts = tmp_path / "missing-source-contracts"
+    real_files = resources.files
+
+    def package_files(anchor: str) -> resources.abc.Traversable:
+        if anchor == "pet_companion":
+            return package_root
+        return real_files(anchor)
+
+    monkeypatch.setattr(contracts, "CONTRACTS", source_contracts)
+    monkeypatch.setattr(resources, "files", package_files)
+    contracts._validator.cache_clear()
+
+    try:
+        validate_behavior_intent(load_fixture("behavior-intent.valid.json"))
+        validate_action_plan(load_fixture("action-plan.valid.json"))
+        with pytest.raises(ValidationError):
+            validate_action_plan(load_fixture("action-plan.invalid.json"))
+    finally:
+        contracts._validator.cache_clear()

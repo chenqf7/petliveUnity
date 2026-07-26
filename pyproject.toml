@@ -29,6 +29,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/pet_companion"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"contracts" = "pet_companion/_contracts"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
