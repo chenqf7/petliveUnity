@@ -31,7 +31,21 @@ namespace PetCompanion.Runtime
             {
                 throw new ArgumentNullException(nameof(sideRenderer));
             }
+            if (HasDuplicateRenderers(
+                frontRenderer,
+                threeQuarterRenderer,
+                sideRenderer
+            ))
+            {
+                throw new ArgumentException(
+                    "Avatar view renderers must be distinct."
+                );
+            }
 
+            if (IsConfigured())
+            {
+                DisableCurrentRenderers();
+            }
             front = frontRenderer;
             threeQuarter = threeQuarterRenderer;
             side = sideRenderer;
@@ -64,6 +78,24 @@ namespace PetCompanion.Runtime
             {
                 Show(CurrentAngle);
             }
+        }
+
+        private static bool HasDuplicateRenderers(
+            SpriteRenderer frontRenderer,
+            SpriteRenderer threeQuarterRenderer,
+            SpriteRenderer sideRenderer
+        )
+        {
+            return ReferenceEquals(frontRenderer, threeQuarterRenderer)
+                || ReferenceEquals(frontRenderer, sideRenderer)
+                || ReferenceEquals(threeQuarterRenderer, sideRenderer);
+        }
+
+        private void DisableCurrentRenderers()
+        {
+            front.enabled = false;
+            threeQuarter.enabled = false;
+            side.enabled = false;
         }
 
         private bool IsConfigured()

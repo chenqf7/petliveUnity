@@ -141,13 +141,43 @@ def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
         )
         assert declaration in source
     assert "Show(AngleSelector.Select(headingDegrees));" in source
-    assert source.count(".enabled =") == 3
     for assignment in (
         "front.enabled = angle == AvatarAngle.Front;",
         "threeQuarter.enabled = angle == AvatarAngle.ThreeQuarter;",
         "side.enabled = angle == AvatarAngle.Side;",
     ):
         assert assignment in source
+
+
+def test_avatar_view_reconfiguration_is_atomic() -> None:
+    path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AvatarView.cs"
+    )
+
+    source = path.read_text(encoding="utf-8")
+    assert "private static bool HasDuplicateRenderers(" in source
+    for comparison in (
+        "ReferenceEquals(frontRenderer, threeQuarterRenderer)",
+        "ReferenceEquals(frontRenderer, sideRenderer)",
+        "ReferenceEquals(threeQuarterRenderer, sideRenderer)",
+    ):
+        assert comparison in source
+    assert "private void DisableCurrentRenderers()" in source
+    for assignment in (
+        "front.enabled = false;",
+        "threeQuarter.enabled = false;",
+        "side.enabled = false;",
+    ):
+        assert assignment in source
+
+    duplicate_check = source.index("if (HasDuplicateRenderers(")
+    disable_call = source.index("DisableCurrentRenderers();")
+    first_reassignment = source.index("front = frontRenderer;")
+    assert duplicate_check < disable_call < first_reassignment
 
 
 def test_backend_protocol_checks_size_before_whitespace_scan() -> None:

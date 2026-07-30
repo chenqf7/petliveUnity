@@ -96,6 +96,125 @@ namespace PetCompanion.Tests
             }
         }
 
+        [Test]
+        public void AvatarViewReconfigurationDisablesOldRenderers()
+        {
+            var gameObject = new GameObject("reconfigured-avatar-view");
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var newFront = CreateChildRenderer(
+                    gameObject,
+                    "new-front"
+                );
+                var newThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "new-three-quarter"
+                );
+                var newSide = CreateChildRenderer(
+                    gameObject,
+                    "new-side"
+                );
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+                view.Configure(newFront, newThreeQuarter, newSide);
+
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(newFront.enabled, Is.True);
+                Assert.That(newThreeQuarter.enabled, Is.False);
+                Assert.That(newSide.enabled, Is.False);
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Front)
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewRejectsDuplicateRenderersAtomically()
+        {
+            var gameObject = new GameObject("duplicate-avatar-view");
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var duplicate = CreateChildRenderer(
+                    gameObject,
+                    "duplicate"
+                );
+                var candidateSide = CreateChildRenderer(
+                    gameObject,
+                    "candidate-side"
+                );
+                duplicate.enabled = false;
+                candidateSide.enabled = false;
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+
+                Assert.Throws<System.ArgumentException>(
+                    () => view.Configure(
+                        duplicate,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.True);
+                Assert.That(duplicate.enabled, Is.False);
+                Assert.That(candidateSide.enabled, Is.False);
+
+                view.Show(AvatarAngle.Front);
+
+                Assert.That(oldFront.enabled, Is.True);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(duplicate.enabled, Is.False);
+                Assert.That(candidateSide.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
         [TestCase("\"quoted\"")]
         [TestCase(@"C:\pet\favorite_bed")]
         [TestCase("line one\nline two")]
