@@ -268,6 +268,248 @@ namespace PetCompanion.Tests
             }
         }
 
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderCreatesThreeAngleSprites()
+        {
+            var gameObject = new GameObject(
+                "validation-placeholder"
+            );
+            gameObject.SetActive(false);
+
+            try
+            {
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+
+                view.Configure(front, threeQuarter, side);
+                placeholder.Configure(
+                    front,
+                    threeQuarter,
+                    side
+                );
+                gameObject.SetActive(true);
+
+                yield return null;
+
+                Assert.That(front.sprite, Is.Not.Null);
+                Assert.That(threeQuarter.sprite, Is.Not.Null);
+                Assert.That(side.sprite, Is.Not.Null);
+                Assert.That(front.enabled, Is.True);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderReconfigurationIsAtomic()
+        {
+            var gameObject = new GameObject(
+                "atomic-validation-placeholder"
+            );
+            gameObject.SetActive(false);
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var duplicate = CreateChildRenderer(
+                    gameObject,
+                    "duplicate"
+                );
+                var candidateSide = CreateChildRenderer(
+                    gameObject,
+                    "candidate-side"
+                );
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+                placeholder.Configure(
+                    oldFront,
+                    oldThreeQuarter,
+                    oldSide
+                );
+
+                Assert.Throws<System.ArgumentNullException>(
+                    () => placeholder.Configure(
+                        null,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+                Assert.Throws<System.ArgumentException>(
+                    () => placeholder.Configure(
+                        duplicate,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+
+                gameObject.SetActive(true);
+                yield return null;
+
+                Assert.That(oldFront.sprite, Is.Not.Null);
+                Assert.That(oldThreeQuarter.sprite, Is.Not.Null);
+                Assert.That(oldSide.sprite, Is.Not.Null);
+                Assert.That(duplicate.sprite, Is.Null);
+                Assert.That(candidateSide.sprite, Is.Null);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderPreservesExistingSprite()
+        {
+            var gameObject = new GameObject(
+                "preserving-validation-placeholder"
+            );
+            gameObject.SetActive(false);
+            var texture = new Texture2D(1, 1);
+            var existingSprite = Sprite.Create(
+                texture,
+                new Rect(0f, 0f, 1f, 1f),
+                new Vector2(0.5f, 0.5f),
+                1f
+            );
+
+            try
+            {
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                front.sprite = existingSprite;
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+                placeholder.Configure(
+                    front,
+                    threeQuarter,
+                    side
+                );
+
+                gameObject.SetActive(true);
+                yield return null;
+
+                Assert.That(front.sprite, Is.SameAs(existingSprite));
+                Assert.That(threeQuarter.sprite, Is.Not.Null);
+                Assert.That(side.sprite, Is.Not.Null);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+                Object.Destroy(existingSprite);
+                Object.Destroy(texture);
+            }
+        }
+
+        [Test]
+        public void ValidationDemoStartsWithValidatedLookAtAction()
+        {
+            var gameObject = new GameObject("validation-demo");
+            gameObject.SetActive(false);
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+                var client =
+                    gameObject.AddComponent<BackendClient>();
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                var controller =
+                    gameObject
+                        .AddComponent<ValidationSceneController>();
+                controller.Configure(runtime, client, view);
+                gameObject.SetActive(true);
+
+                controller.PlayDemo();
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("look_at")
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator DirectWithNullInputQuicklyUsesSafeIdle()
+        {
+            var gameObject = new GameObject(
+                "invalid-input-direct-client"
+            );
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+                var client =
+                    gameObject.AddComponent<BackendClient>();
+                runtime.PlayJson(LongActionPlanJson);
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("look_at")
+                );
+
+                Assert.DoesNotThrow(() => client.Direct(null));
+                yield return null;
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
+
         [TestCase("\"quoted\"")]
         [TestCase(@"C:\pet\favorite_bed")]
         [TestCase("line one\nline two")]

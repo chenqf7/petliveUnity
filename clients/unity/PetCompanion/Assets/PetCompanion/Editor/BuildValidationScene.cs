@@ -21,27 +21,44 @@ namespace PetCompanion.EditorTools
             cameraObject.tag = "MainCamera";
             var camera = cameraObject.AddComponent<Camera>();
             camera.orthographic = true;
+            camera.orthographicSize = 3.5f;
+            camera.backgroundColor =
+                new Color(0.16f, 0.13f, 0.12f, 1f);
             cameraObject.transform.position =
                 new Vector3(0f, 0f, -10f);
 
             var pet = new GameObject("Pet");
-            pet.AddComponent<ActionRuntime>();
-            pet.AddComponent<BackendClient>();
+            var runtime = pet.AddComponent<ActionRuntime>();
+            var client = pet.AddComponent<BackendClient>();
             pet.AddComponent<AutonomousLifeLoop>();
+            var avatarView = pet.AddComponent<AvatarView>();
 
-            foreach (
-                var viewName in new[]
-                {
-                    "Front",
-                    "ThreeQuarter",
-                    "Side",
-                }
-            )
-            {
-                var view = new GameObject(viewName);
-                view.transform.SetParent(pet.transform, false);
-                view.AddComponent<SpriteRenderer>();
-            }
+            var frontObject = new GameObject("Front");
+            frontObject.transform.SetParent(pet.transform, false);
+            var front =
+                frontObject.AddComponent<SpriteRenderer>();
+
+            var threeQuarterObject =
+                new GameObject("ThreeQuarter");
+            threeQuarterObject.transform.SetParent(
+                pet.transform,
+                false
+            );
+            var threeQuarter =
+                threeQuarterObject.AddComponent<SpriteRenderer>();
+
+            var sideObject = new GameObject("Side");
+            sideObject.transform.SetParent(pet.transform, false);
+            var side = sideObject.AddComponent<SpriteRenderer>();
+
+            avatarView.Configure(front, threeQuarter, side);
+            pet.AddComponent<AvatarActionPresenter>();
+            var placeholder =
+                pet.AddComponent<ValidationAvatarPlaceholder>();
+            placeholder.Configure(front, threeQuarter, side);
+            var controller =
+                pet.AddComponent<ValidationSceneController>();
+            controller.Configure(runtime, client, avatarView);
 
             if (
                 !EditorSceneManager.SaveScene(

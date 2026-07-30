@@ -53,18 +53,116 @@ def test_validation_scene_generator_declares_required_hierarchy() -> None:
     )
 
     source = path.read_text(encoding="utf-8")
+    compact_source = "".join(source.split())
     assert 'new GameObject("Main Camera")' in source
     assert "AddComponent<Camera>()" in source
     assert 'new GameObject("Pet")' in source
-    assert "AddComponent<ActionRuntime>()" in source
-    assert "AddComponent<BackendClient>()" in source
+    assert "var runtime = pet.AddComponent<ActionRuntime>();" in source
+    assert "var client = pet.AddComponent<BackendClient>();" in source
     assert "AddComponent<AutonomousLifeLoop>()" in source
+    assert "var avatarView = pet.AddComponent<AvatarView>();" in source
     for view_name in ("Front", "ThreeQuarter", "Side"):
         assert f'"{view_name}"' in source
     assert "SetParent(pet.transform, false)" in source
     assert "AddComponent<SpriteRenderer>()" in source
+
+    view_configuration = source.index(
+        "avatarView.Configure(front, threeQuarter, side);"
+    )
+    presenter_creation = source.index(
+        "pet.AddComponent<AvatarActionPresenter>();"
+    )
+    assert view_configuration < presenter_creation
+
+    assert (
+        "varplaceholder="
+        "pet.AddComponent<ValidationAvatarPlaceholder>();"
+    ) in compact_source
+    assert "placeholder.Configure(front, threeQuarter, side);" in source
+    assert (
+        "varcontroller="
+        "pet.AddComponent<ValidationSceneController>();"
+    ) in compact_source
+    assert "controller.Configure(runtime, client, avatarView);" in source
     assert "EditorSceneManager.SaveScene(" in source
     assert '"Assets/Scenes/Validation.unity"' in source
+
+
+def test_backend_client_exposes_direct_runtime_trigger() -> None:
+    path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "BackendClient.cs"
+    )
+
+    source = path.read_text(encoding="utf-8")
+    assert "public void Direct(string userInput)" in source
+    assert "StartCoroutine(DirectForTest(userInput));" in source
+
+
+def test_validation_placeholder_declares_owned_runtime_art() -> None:
+    path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "ValidationAvatarPlaceholder.cs"
+    )
+
+    assert path.is_file()
+    source = path.read_text(encoding="utf-8")
+    assert (
+        "public sealed class ValidationAvatarPlaceholder : MonoBehaviour"
+        in source
+    )
+    assert "public void Configure(" in source
+    assert "private void Awake()" in source
+    assert "new Texture2D(" in source
+    assert "Sprite.Create(" in source
+    assert "HideFlags.DontSave" in source
+    assert "private void OnDestroy()" in source
+
+
+def test_validation_controller_declares_demo_and_keyboard_controls() -> None:
+    path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "ValidationSceneController.cs"
+    )
+
+    assert path.is_file()
+    source = path.read_text(encoding="utf-8")
+    for required_component in (
+        "typeof(ActionRuntime)",
+        "typeof(BackendClient)",
+        "typeof(AvatarView)",
+    ):
+        assert required_component in source
+    assert "public void Configure(" in source
+    assert "public void PlayDemo()" in source
+    assert "public void RequestDirector()" in source
+    assert "client.Direct(" in source
+    assert '"go to your favorite bed and settle"' in source
+    for action in (
+        "look_at",
+        "walk_to",
+        "enter_bed",
+        "turn_in_bed",
+        "settle",
+    ):
+        assert f'\\"action\\":\\"{action}\\"' in source
+    for key_code in (
+        "KeyCode.Alpha1",
+        "KeyCode.Alpha2",
+        "KeyCode.Alpha3",
+        "KeyCode.Space",
+        "KeyCode.R",
+    ):
+        assert key_code in source
 
 
 def test_backend_client_requires_action_runtime_component() -> None:
