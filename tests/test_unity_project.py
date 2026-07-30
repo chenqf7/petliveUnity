@@ -412,3 +412,65 @@ def test_avatar_presenter_uses_non_throwing_view_transition() -> None:
     assert "if (!TryShow(angle))" in view
     assert "_view.TryShow(ResolveAngle(action));" in presenter
     assert "_view.Show(ResolveAngle(action));" not in presenter
+
+
+def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
+    tests_directory = PROJECT / "Assets" / "Tests" / "PlayMode"
+    server_path = tests_directory / "LoopbackHttpTestServer.cs"
+    suite_path = tests_directory / "BackendClientLoopbackTests.cs"
+
+    assert server_path.is_file()
+    assert suite_path.is_file()
+
+    server = server_path.read_text(encoding="utf-8")
+    suite = suite_path.read_text(encoding="utf-8")
+
+    assert "new TcpListener(IPAddress.Loopback, 0)" in server
+    assert "new Thread(AcceptLoop)" in server
+    assert "new Thread(() => HandleClient(client))" in server
+    assert "Content-Length" in server
+    assert "Transfer-Encoding: chunked" in server
+    assert "307 Temporary Redirect" in server
+    assert "Disconnect" in server
+    assert "Gate" in server
+    assert "Requests" in server
+    assert "ThrowIfFaulted" in server
+    assert "public void Dispose()" in server
+    assert ".Join(" in server
+    assert "Thread.Sleep" not in server
+
+    expected_tests = (
+        "ValidChunkedUtf8ResponsePlaysPlan",
+        "InvalidAndMalformedResponsesUseOfflineFallback",
+        "OversizedDeclaredAndChunkedResponsesUseOfflineFallback",
+        "DisconnectAndTimeoutUseOfflineFallback",
+        "RedirectDoesNotReachTrapEndpoint",
+        "OverlappingRequestsUseLatestResponseAndFinishesFirstCoroutine",
+    )
+    assert suite.count("[UnityTest]") == len(expected_tests)
+    for test_name in expected_tests:
+        assert f"public IEnumerator {test_name}()" in suite
+
+    for response_factory in (
+        "LoopbackHttpResponse.DeclaredLength(",
+        "LoopbackHttpResponse.Chunked(",
+        "LoopbackHttpResponse.Disconnect()",
+        "LoopbackHttpResponse.Stall()",
+        "LoopbackHttpResponse.Redirect(",
+        "LoopbackHttpResponse.Gate(",
+    ):
+        assert response_factory in suite
+
+    assert 'Is.EqualTo("settle")' in suite
+    assert 'Is.EqualTo("idle_observe")' in suite
+    assert "oversizedEnvelope.Length" in suite
+    assert "Is.LessThan(MaximumResponseBytes)" in suite
+    assert "oversizedBytes.Length" in suite
+    assert "Is.GreaterThan(MaximumResponseBytes)" in suite
+    assert 'request.Path == "/trap"' in suite
+    assert "Assert.That(trapRequest, Is.Null)" in suite
+    assert "firstFinished, Is.True" in suite
+    assert "Time.realtimeSinceStartup" in suite
+    assert "Thread.Sleep" not in suite
+    assert suite.count("try") >= len(expected_tests)
+    assert suite.count("finally") >= len(expected_tests)
