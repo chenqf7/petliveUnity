@@ -1,8 +1,10 @@
 import csv
 import hashlib
 import json
+import struct
 import subprocess
 import sys
+import zlib
 from io import BytesIO
 from pathlib import Path
 
@@ -39,6 +41,33 @@ def _jpeg_bytes(width: int = 4, height: int = 3) -> bytes:
         output = BytesIO()
         image.save(output, format="JPEG")
     return output.getvalue()
+
+
+def _png_header_bytes(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", checksum)
+        )
+
+    header = struct.pack(
+        ">IIBBBBB",
+        width,
+        height,
+        8,
+        2,
+        0,
+        0,
+        0,
+    )
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IEND", b"")
+    )
 
 
 def _write_run(
@@ -273,6 +302,25 @@ def test_cli_help_describes_only_machine_checkable_evidence() -> None:
     assert "complete Gate 1" not in result.stdout
 
 
+def test_cli_supports_module_invocation() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.verify_identity_bakeoff",
+            "--help",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "machine-checkable identity bake-off evidence" in result.stdout
+    assert result.stderr == ""
+
+
 @pytest.mark.parametrize("run_count", [4, 6])
 def test_cli_requires_exactly_five_artifact_runs(
     tmp_path: Path,
@@ -431,6 +479,38 @@ def test_cli_rejects_jpeg_source_disguised_as_png(tmp_path: Path) -> None:
         result,
         f"source fixture {source} must be a PNG; detected JPEG",
     )
+
+
+def test_cli_rejects_source_above_project_pixel_limit(
+    tmp_path: Path,
+) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    source = tmp_path / "source.png"
+    _replace_source(
+        artifacts,
+        source,
+        _png_header_bytes(5000, 5000),
+    )
+
+    result = _run_verify(artifacts, scores, source=source)
+
+    _assert_invalid(result, "exceeds maximum pixel count")
+
+
+def test_cli_maps_pillow_decompression_bomb_to_invalid_evidence(
+    tmp_path: Path,
+) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    source = tmp_path / "source.png"
+    _replace_source(
+        artifacts,
+        source,
+        _png_header_bytes(20000, 20000),
+    )
+
+    result = _run_verify(artifacts, scores, source=source)
+
+    _assert_invalid(result, "exceeds safe image limits")
 
 
 @pytest.mark.parametrize(

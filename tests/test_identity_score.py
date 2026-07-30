@@ -2,13 +2,23 @@ import csv
 import importlib.util
 import subprocess
 import sys
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
+from pet_companion.identity import evidence as identity_evidence
+
 REPO_ROOT = Path(__file__).parents[1]
 SCORE_SCRIPT = REPO_ROOT / "scripts" / "score_identity_bakeoff.py"
+EVIDENCE_MODULE = (
+    REPO_ROOT
+    / "src"
+    / "pet_companion"
+    / "identity"
+    / "evidence.py"
+)
 FIELDS = [
     "run_id",
     "reviewer",
@@ -40,6 +50,26 @@ def _load_score_script() -> ModuleType:
 
 
 score_identity_bakeoff = _load_score_script()
+
+
+def test_public_identity_evidence_module_exists() -> None:
+    assert EVIDENCE_MODULE.is_file()
+
+
+def test_score_cli_reexports_public_evidence_api() -> None:
+    assert (
+        score_identity_bakeoff.EvidenceError
+        is identity_evidence.EvidenceError
+    )
+    assert score_identity_bakeoff.score_row is identity_evidence.score_row
+    assert (
+        score_identity_bakeoff.ScoreEvidence
+        is identity_evidence.ScoreEvidence
+    )
+    assert (
+        score_identity_bakeoff.read_score_evidence
+        is identity_evidence.read_score_evidence
+    )
 
 
 def test_score_row_requires_both_identity_anchors() -> None:
@@ -119,6 +149,48 @@ def _write_scores(
         writer = csv.DictWriter(output, fieldnames=selected_fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def test_read_score_evidence_returns_one_frozen_file_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "scores.csv"
+    _write_scores(path, _review_rows(pass_count=12))
+    original_open = Path.open
+    open_count = 0
+
+    def counted_open(
+        selected_path: Path,
+        *args: object,
+        **kwargs: object,
+    ):
+        nonlocal open_count
+        if selected_path == path:
+            open_count += 1
+        return original_open(selected_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    read_score_evidence = getattr(
+        identity_evidence,
+        "read_score_evidence",
+        None,
+    )
+    assert callable(read_score_evidence)
+
+    evidence = read_score_evidence(path)
+
+    assert open_count == 1
+    assert evidence.passes == 12
+    assert evidence.row_count == 15
+    assert evidence.run_ids == frozenset(
+        f"run-{number}" for number in range(1, 6)
+    )
+    assert evidence.reviewers == frozenset(
+        {"reviewer-a", "reviewer-b", "reviewer-c"}
+    )
+    with pytest.raises(FrozenInstanceError):
+        evidence.passes = 0
 
 
 def _run_score(path: Path) -> subprocess.CompletedProcess[str]:

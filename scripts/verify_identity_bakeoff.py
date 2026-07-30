@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import re
 import sys
+import warnings
 from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
-from score_identity_bakeoff import EvidenceError as ScoreEvidenceError
-from score_identity_bakeoff import _score_file
+
+from pet_companion.identity.evidence import (
+    EvidenceError,
+    read_score_evidence,
+)
 
 DEFAULT_SOURCE_PATH = Path("tests/fixtures/identity/synthetic-cat-source.png")
 DEFAULT_ARTIFACTS_PATH = Path("artifacts/identity-bakeoff")
@@ -27,10 +30,7 @@ MANIFEST_FIELDS = {
 }
 VIEW_FIELDS = {"name", "file", "sha256", "width", "height"}
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
-
-
-class EvidenceError(ValueError):
-    pass
+MAXIMUM_IMAGE_PIXELS = 16 * 1024 * 1024
 
 
 class GateFailure(EvidenceError):
@@ -87,13 +87,37 @@ def _read_png_size(
     description: str,
 ) -> tuple[int, int]:
     try:
-        with Image.open(BytesIO(image_bytes)) as opened:
-            size = opened.size
-            detected_format = opened.format
-            opened.verify()
-        with Image.open(BytesIO(image_bytes)) as decoded:
-            decoded.load()
-    except (UnidentifiedImageError, OSError, ValueError) as error:
+        with warnings.catch_warnings():
+            warnings.simplefilter(
+                "error",
+                Image.DecompressionBombWarning,
+            )
+            with Image.open(BytesIO(image_bytes)) as opened:
+                size = opened.size
+                detected_format = opened.format
+                if size[0] * size[1] > MAXIMUM_IMAGE_PIXELS:
+                    raise EvidenceError(
+                        f"{description} exceeds maximum pixel count "
+                        f"of {MAXIMUM_IMAGE_PIXELS}"
+                    )
+                opened.verify()
+            with Image.open(BytesIO(image_bytes)) as decoded:
+                decoded.load()
+    except EvidenceError:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as error:
+        raise EvidenceError(
+            f"{description} exceeds safe image limits"
+        ) from error
+    except (
+        UnidentifiedImageError,
+        IndexError,
+        OSError,
+        ValueError,
+    ) as error:
         raise EvidenceError(f"{description} is not a readable image") from error
     if detected_format != "PNG":
         raise EvidenceError(
@@ -232,18 +256,6 @@ def _validate_artifacts(artifacts_path: Path) -> tuple[set[str], str]:
     return run_ids, next(iter(source_hashes.values()))
 
 
-def _score_membership(scores_path: Path) -> tuple[set[str], set[str]]:
-    try:
-        with scores_path.open(encoding="utf-8", newline="") as input_file:
-            rows = list(csv.DictReader(input_file, strict=True))
-    except (OSError, UnicodeError, csv.Error) as error:
-        raise EvidenceError(f"cannot reread scores file {scores_path}: {error}") from error
-
-    run_ids = {(row.get("run_id") or "").strip() for row in rows}
-    reviewers = {(row.get("reviewer") or "").strip() for row in rows}
-    return run_ids, reviewers
-
-
 def _format_run_id_mismatch(
     artifact_run_ids: set[str],
     score_run_ids: set[str],
@@ -274,26 +286,26 @@ def verify(
             + manifest_source_sha256
         )
 
-    try:
-        passes, row_count = _score_file(scores_path)
-    except ScoreEvidenceError as error:
-        raise EvidenceError(str(error)) from error
-    score_run_ids, reviewers = _score_membership(scores_path)
-    if score_run_ids != artifact_run_ids:
+    score_evidence = read_score_evidence(scores_path)
+    if score_evidence.run_ids != artifact_run_ids:
         raise EvidenceError(
-            _format_run_id_mismatch(artifact_run_ids, score_run_ids)
+            _format_run_id_mismatch(
+                artifact_run_ids,
+                set(score_evidence.run_ids),
+            )
         )
-    if passes < 12:
+    if score_evidence.passes < 12:
         raise GateFailure(
             "machine-checkable identity evidence requires at least "
             "12 passing reviews; "
-            f"found {passes} of {row_count}"
+            f"found {score_evidence.passes} of "
+            f"{score_evidence.row_count}"
         )
     return (
         len(artifact_run_ids),
-        len(reviewers),
-        row_count,
-        passes,
+        len(score_evidence.reviewers),
+        score_evidence.row_count,
+        score_evidence.passes,
         manifest_source_sha256,
     )
 
