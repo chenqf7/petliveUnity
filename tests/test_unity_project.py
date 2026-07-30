@@ -122,6 +122,34 @@ def test_runtime_exposes_internals_to_playmode_tests() -> None:
     )
 
 
+def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
+    path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AvatarView.cs"
+    )
+
+    assert path.is_file()
+    source = path.read_text(encoding="utf-8")
+    assert "public sealed class AvatarView : MonoBehaviour" in source
+    assert source.count("[SerializeField]") == 3
+    for field_name in ("front", "threeQuarter", "side"):
+        declaration = (
+            f"[SerializeField] private SpriteRenderer {field_name};"
+        )
+        assert declaration in source
+    assert "Show(AngleSelector.Select(headingDegrees));" in source
+    assert source.count(".enabled =") == 3
+    for assignment in (
+        "front.enabled = angle == AvatarAngle.Front;",
+        "threeQuarter.enabled = angle == AvatarAngle.ThreeQuarter;",
+        "side.enabled = angle == AvatarAngle.Side;",
+    ):
+        assert assignment in source
+
+
 def test_backend_protocol_checks_size_before_whitespace_scan() -> None:
     path = (
         PROJECT

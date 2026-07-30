@@ -1,0 +1,76 @@
+using System;
+using UnityEngine;
+
+namespace PetCompanion.Runtime
+{
+    public sealed class AvatarView : MonoBehaviour
+    {
+        [SerializeField] private SpriteRenderer front;
+        [SerializeField] private SpriteRenderer threeQuarter;
+        [SerializeField] private SpriteRenderer side;
+
+        public AvatarAngle CurrentAngle { get; private set; }
+
+        public void Configure(
+            SpriteRenderer frontRenderer,
+            SpriteRenderer threeQuarterRenderer,
+            SpriteRenderer sideRenderer
+        )
+        {
+            if (frontRenderer == null)
+            {
+                throw new ArgumentNullException(nameof(frontRenderer));
+            }
+            if (threeQuarterRenderer == null)
+            {
+                throw new ArgumentNullException(
+                    nameof(threeQuarterRenderer)
+                );
+            }
+            if (sideRenderer == null)
+            {
+                throw new ArgumentNullException(nameof(sideRenderer));
+            }
+
+            front = frontRenderer;
+            threeQuarter = threeQuarterRenderer;
+            side = sideRenderer;
+            Show(AvatarAngle.Front);
+        }
+
+        public void SetHeading(float headingDegrees)
+        {
+            Show(AngleSelector.Select(headingDegrees));
+        }
+
+        public void Show(AvatarAngle angle)
+        {
+            if (!IsConfigured())
+            {
+                throw new InvalidOperationException(
+                    "Avatar view renderers are not configured."
+                );
+            }
+
+            front.enabled = angle == AvatarAngle.Front;
+            threeQuarter.enabled = angle == AvatarAngle.ThreeQuarter;
+            side.enabled = angle == AvatarAngle.Side;
+            CurrentAngle = angle;
+        }
+
+        private void Awake()
+        {
+            if (IsConfigured())
+            {
+                Show(CurrentAngle);
+            }
+        }
+
+        private bool IsConfigured()
+        {
+            return front != null
+                && threeQuarter != null
+                && side != null;
+        }
+    }
+}

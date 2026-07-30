@@ -32,6 +32,70 @@ namespace PetCompanion.Tests
             + "\"interrupt_policy\":\"at_safe_transition\","
             + "\"fallback_action\":\"idle_observe\"}";
 
+        [Test]
+        public void AvatarViewShowsOnlyRequestedThreeQuarterRenderer()
+        {
+            var gameObject = new GameObject("avatar-view");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(front, threeQuarter, side);
+                view.Show(AvatarAngle.ThreeQuarter);
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.ThreeQuarter)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.True);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewSelectsSideRendererForNinetyDegreeHeading()
+        {
+            var gameObject = new GameObject("heading-avatar-view");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(front, threeQuarter, side);
+                view.SetHeading(90f);
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
         [TestCase("\"quoted\"")]
         [TestCase(@"C:\pet\favorite_bed")]
         [TestCase("line one\nline two")]
@@ -592,6 +656,16 @@ namespace PetCompanion.Tests
             }
 
             Object.Destroy(gameObject);
+        }
+
+        private static SpriteRenderer CreateChildRenderer(
+            GameObject parent,
+            string name
+        )
+        {
+            var child = new GameObject(name);
+            child.transform.SetParent(parent.transform, false);
+            return child.AddComponent<SpriteRenderer>();
         }
     }
 }
