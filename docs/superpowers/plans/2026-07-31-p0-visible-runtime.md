@@ -46,7 +46,7 @@ tests/
 - Modify: `clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs`
 - Modify: `tests/test_unity_project.py`
 
-- [ ] **Step 1: Write the failing Python structure test**
+- [x] **Step 1: Write the failing Python structure test**
 
 Append:
 
@@ -70,7 +70,7 @@ def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
     assert "side.enabled = angle == AvatarAngle.Side" in source
 ```
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run:
 
@@ -80,11 +80,11 @@ Run:
 
 Expected: FAIL because `AvatarView.cs` does not exist.
 
-- [ ] **Step 3: Add native behavioral tests before implementation**
+- [x] **Step 3: Add native behavioral tests before implementation**
 
 Add a PlayMode test which creates three child `SpriteRenderer` objects, calls `AvatarView.Configure`, then verifies `Show(AvatarAngle.ThreeQuarter)` enables only the three-quarter renderer. Add a second test which calls `SetHeading(90f)` and verifies `CurrentAngle == AvatarAngle.Side`.
 
-- [ ] **Step 4: Implement `AvatarView`**
+- [x] **Step 4: Implement `AvatarView`**
 
 Create:
 
@@ -156,7 +156,7 @@ namespace PetCompanion.Runtime
 }
 ```
 
-- [ ] **Step 5: Verify GREEN in the available environment**
+- [x] **Step 5: Verify GREEN in the available environment**
 
 Run:
 
@@ -169,7 +169,7 @@ git diff --check
 
 Expected: 143 Python cases pass and Ruff reports no errors. Record native Unity tests as pending until a trusted Editor is available.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add clients/unity/PetCompanion/Assets/PetCompanion/Runtime/AvatarView.cs \
@@ -187,7 +187,7 @@ git commit -m "feat: add three-angle avatar view"
 - Modify: `clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs`
 - Modify: `tests/test_unity_project.py`
 
-- [ ] **Step 1: Write the failing structure test**
+- [x] **Step 1: Write the failing structure test**
 
 Append a test that requires:
 
@@ -224,11 +224,11 @@ def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
     assert "_runtime.ActionChanged -= Present;" in presenter
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run the focused pytest node and require failure because the event, local action route, and presenter do not exist.
 
-- [ ] **Step 3: Add native behavioral tests**
+- [x] **Step 3: Add native behavioral tests**
 
 Add tests that:
 
@@ -236,7 +236,7 @@ Add tests that:
 2. Add `ActionRuntime` and `AutonomousLifeLoop` to one `GameObject`, force a zero test interval, wait one frame, and verify `runtime.CurrentAction` equals the emitted autonomous action.
 3. Configure an `AvatarView`, add `AvatarActionPresenter`, call `runtime.PlayLocalAction("walk_to")`, and verify the side renderer is active.
 
-- [ ] **Step 4: Implement the action event and local route**
+- [x] **Step 4: Implement the action event and local route**
 
 In `ActionRuntime`, add:
 
@@ -265,7 +265,7 @@ Replace every direct `CurrentAction = ...` assignment during playback with `SetC
 
 In `AutonomousLifeLoop`, add `[RequireComponent(typeof(ActionRuntime))]`, cache the component in `Awake`, and call `_runtime.PlayLocalAction(selected.Id)` before raising `ActionSelected`.
 
-- [ ] **Step 5: Implement `AvatarActionPresenter`**
+- [x] **Step 5: Implement `AvatarActionPresenter`**
 
 Create a component requiring both `ActionRuntime` and `AvatarView`. Subscribe in `OnEnable`, unsubscribe in `OnDisable`, and map actions as follows:
 
@@ -277,11 +277,11 @@ Front: all remaining allowed actions
 
 The presenter must immediately present the runtime's current action when enabled.
 
-- [ ] **Step 6: Verify GREEN**
+- [x] **Step 6: Verify GREEN**
 
 Run the focused pytest test, the complete Python suite, Ruff, and `git diff --check`. Native tests remain pending until Unity is installed.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add clients/unity/PetCompanion/Assets/PetCompanion/Runtime \
@@ -300,15 +300,15 @@ git commit -m "feat: connect autonomous actions to avatar presentation"
 - Modify: `clients/unity/PetCompanion/Assets/Tests/PlayMode/ActionRuntimeTests.cs`
 - Modify: `tests/test_unity_project.py`
 
-- [ ] **Step 1: Write the failing structure test**
+- [x] **Step 1: Write the failing structure test**
 
 Require the scene generator to add and configure `AvatarView`, `AvatarActionPresenter`, `ValidationAvatarPlaceholder`, and `ValidationSceneController`. Require `BackendClient` to expose `public void Direct(string userInput)` which starts `DirectForTest`.
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run the focused pytest node and require failure against the current scene generator.
 
-- [ ] **Step 3: Add native tests**
+- [x] **Step 3: Add native tests**
 
 Add tests which:
 
@@ -316,11 +316,11 @@ Add tests which:
 2. Call `ValidationSceneController.PlayDemo()` and verify the runtime starts at `look_at`.
 3. Call `BackendClient.Direct` only through a disabled object or an invalid local base URL, then verify the public method exists without creating duplicate request coroutines.
 
-- [ ] **Step 4: Implement the disposable placeholder**
+- [x] **Step 4: Implement the disposable placeholder**
 
 `ValidationAvatarPlaceholder` must accept the three renderers through `Configure`. In `Awake`, create one small RGBA texture and `Sprite` per renderer, draw a simple opaque cat-like silhouette on a transparent background, assign distinct warm-neutral colors, and retain ownership of the generated textures/sprites. In `OnDestroy`, destroy only the resources it created.
 
-- [ ] **Step 5: Add validation controls**
+- [x] **Step 5: Add validation controls**
 
 `ValidationSceneController` must:
 
@@ -330,7 +330,7 @@ Add tests which:
 - expose `RequestDirector()` calling `BackendClient.Direct("go to your favorite bed and settle")`;
 - map keys `1`, `2`, `3` to the three angles, `Space` to `PlayDemo`, and `R` to `RequestDirector`.
 
-- [ ] **Step 6: Expose the production request trigger**
+- [x] **Step 6: Expose the production request trigger**
 
 Add:
 
@@ -343,7 +343,7 @@ public void Direct(string userInput)
 
 Keep `DirectForTest` for deterministic PlayMode coroutine tests.
 
-- [ ] **Step 7: Wire the scene generator**
+- [x] **Step 7: Wire the scene generator**
 
 Build the component graph:
 
@@ -363,7 +363,7 @@ Pet
 
 Set the camera background and orthographic size, configure the three-renderer components, and configure the validation controller.
 
-- [ ] **Step 8: Verify GREEN**
+- [x] **Step 8: Verify GREEN**
 
 Run:
 
@@ -377,7 +377,7 @@ UNITY_DRY_RUN=1 scripts/unity.sh test playmode
 
 Expected: all Python tests and lint pass; both Unity commands render valid dry-run invocations. Native Unity XML and the generated scene remain required before changing the NO-GO decision.
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add clients/unity/PetCompanion/Assets tests/test_unity_project.py
