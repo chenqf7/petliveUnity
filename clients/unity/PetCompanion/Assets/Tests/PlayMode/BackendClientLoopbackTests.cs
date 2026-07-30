@@ -141,7 +141,7 @@ namespace PetCompanion.Tests
                         Is.EqualTo("idle_observe")
                     );
                     Assert.That(
-                        runtime.LastInputWasRejected,
+                        runtime.LastJsonInputWasRejected,
                         Is.False,
                         "BackendClient must pass a validated offline "
                             + "plan to the playback boundary."

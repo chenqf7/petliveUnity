@@ -1111,7 +1111,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
-            Assert.That(runtime.LastInputWasRejected, Is.False);
+            Assert.That(runtime.LastJsonInputWasRejected, Is.False);
 
             runtime.PlayJson(
                 "{\"schema_version\":\"1.0\","
@@ -1121,7 +1121,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
-            Assert.That(runtime.LastInputWasRejected, Is.True);
+            Assert.That(runtime.LastJsonInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(
@@ -1142,7 +1142,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
-            Assert.That(runtime.LastInputWasRejected, Is.False);
+            Assert.That(runtime.LastJsonInputWasRejected, Is.False);
 
             yield return new WaitForSeconds(0.15f);
             Assert.That(
@@ -1174,7 +1174,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
-            Assert.That(runtime.LastInputWasRejected, Is.True);
+            Assert.That(runtime.LastJsonInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(
@@ -1182,6 +1182,56 @@ namespace PetCompanion.Tests
                 Is.EqualTo("idle_observe")
             );
             Object.Destroy(gameObject);
+        }
+
+        [Test]
+        public void LocalActionPreservesLastJsonRejectionState()
+        {
+            var gameObject = new GameObject(
+                "runtime-json-rejection-state"
+            );
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+
+                runtime.PlayJson("{");
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.True
+                );
+
+                runtime.PlayLocalAction("settle");
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("settle")
+                );
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.True
+                );
+
+                runtime.PlayJson(TwoStepPlanJson);
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.False
+                );
+
+                runtime.PlayLocalAction("not-allowed");
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.False
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
         }
 
         [UnityTest]

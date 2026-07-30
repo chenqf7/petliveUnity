@@ -92,7 +92,7 @@ namespace PetCompanion.Runtime
     {
         public string CurrentAction { get; private set; } = "idle_observe";
 
-        internal bool LastInputWasRejected { get; private set; }
+        internal bool LastJsonInputWasRejected { get; private set; }
 
         public event Action<string> ActionChanged;
 
@@ -100,7 +100,7 @@ namespace PetCompanion.Runtime
         {
             StopAllCoroutines();
             var playback = ActionPlaybackPlan.FromJson(json);
-            LastInputWasRejected = playback.IsFallbackOnly;
+            LastJsonInputWasRejected = playback.IsFallbackOnly;
             if (playback.IsFallbackOnly)
             {
                 SetCurrentAction(playback.Frames[0].Action);

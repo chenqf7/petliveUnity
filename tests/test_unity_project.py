@@ -363,14 +363,30 @@ def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
         / "Runtime"
         / "AvatarActionPresenter.cs"
     )
+    runtime_tests = (
+        PROJECT
+        / "Assets"
+        / "Tests"
+        / "PlayMode"
+        / "ActionRuntimeTests.cs"
+    ).read_text(encoding="utf-8")
 
     assert "public event Action<string> ActionChanged;" in runtime
     assert (
-        "internal bool LastInputWasRejected { get; private set; }"
+        "internal bool LastJsonInputWasRejected { get; private set; }"
         in runtime
     )
-    assert "public bool LastInputWasRejected" not in runtime
-    assert "LastInputWasRejected = playback.IsFallbackOnly;" in runtime
+    assert "LastInputWasRejected" not in runtime
+    assert "public bool LastJsonInputWasRejected" not in runtime
+    assert (
+        "LastJsonInputWasRejected = playback.IsFallbackOnly;"
+        in runtime
+    )
+    assert (
+        "LocalActionPreservesLastJsonRejectionState" in runtime_tests
+    )
+    assert 'runtime.PlayLocalAction("settle");' in runtime_tests
+    assert 'runtime.PlayLocalAction("not-allowed");' in runtime_tests
     assert "internal void PlayLocalAction(string action)" in runtime
     assert "private void SetCurrentAction(string action)" in runtime
     assert runtime.count("CurrentAction =") == 1
