@@ -99,7 +99,12 @@ def test_backend_client_exposes_direct_runtime_trigger() -> None:
 
     source = path.read_text(encoding="utf-8")
     assert "public void Direct(string userInput)" in source
-    assert "StartCoroutine(DirectForTest(userInput));" in source
+    assert (
+        source.count(
+            "StartCoroutine(DirectForTest(userInput));"
+        )
+        == 1
+    )
 
 
 def test_validation_placeholder_declares_owned_runtime_art() -> None:

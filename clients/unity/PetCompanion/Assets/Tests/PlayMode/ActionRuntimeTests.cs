@@ -495,6 +495,14 @@ namespace PetCompanion.Tests
                     runtime.CurrentAction,
                     Is.EqualTo("look_at")
                 );
+                var idleTransitions = 0;
+                runtime.ActionChanged += action =>
+                {
+                    if (action == "idle_observe")
+                    {
+                        idleTransitions++;
+                    }
+                };
 
                 Assert.DoesNotThrow(() => client.Direct(null));
                 yield return null;
@@ -503,6 +511,7 @@ namespace PetCompanion.Tests
                     runtime.CurrentAction,
                     Is.EqualTo("idle_observe")
                 );
+                Assert.That(idleTransitions, Is.EqualTo(1));
             }
             finally
             {
