@@ -1,6 +1,6 @@
 # Risk Validation Report
 
-**Snapshot:** 2026-07-27
+**Snapshot:** 2026-07-31
 
 **Decision:** **NO-GO — do not proceed to production UI or action-library expansion.**
 
@@ -36,15 +36,32 @@ passed.**
 
 Available evidence:
 
-- The Python suite passed **142 tests** on 2026-07-27, including contract,
-  compiler, fallback, API, identity-harness, and adapter coverage.
+- The Python suite passed **182 tests** with **92% total coverage** on
+  2026-07-31, including contract, compiler, fallback, API, identity-harness,
+  evidence-verifier, Unity-project-structure, and adapter coverage.
+- Schema-boundary checks, an isolated wheel installation and resource smoke
+  test, and a loopback API smoke test all passed.
 - The recorded C# 9 compatibility harness result from 2026-07-26 is
   **189 passed, 0 failed**. It exercises pure contract, protocol, buffer,
   generation-gate, selector, and runtime logic using non-Unity stubs.
+- The current Unity runtime and Play Mode test sources compile under C# 9
+  against the installed Unity 6000.3.20f1 managed assemblies. This is a
+  supplementary compatibility check, not a native Unity test run.
+- Unity 6000.3.20f1 revision `c9ba695d4f07` is installed. Its bundle passes
+  strict `codesign` verification and is signed by Unity Technologies'
+  Developer ID team `9QW8UQUTAA`.
+- Native loopback test sources now cover valid UTF-8/chunked responses,
+  invalid and malformed JSON, declared and streaming oversize responses,
+  disconnects, real timeouts, redirects, and overlapping latest-wins
+  requests.
 
 Missing evidence:
 
-- No trusted Unity 6000.3.20f1 Editor was available.
+- The installed Editor has no active Unity license. A batch-mode license probe
+  exits `198` before project import or test execution.
+- macOS `spctl --assess` reports `Unnotarized Developer ID` for the installed
+  bundle. The passing strict code-signature verification is recorded above,
+  but this independent platform-assessment caveat remains visible.
 - Native Unity Edit Mode XML is absent.
 - Native Unity import, `UnityWebRequest`, coroutine, cancellation, and playback
   behavior have not been validated.
@@ -100,8 +117,9 @@ production UI or the action library until all three gates pass.
 
 ### Gate 2
 
-1. Install and signature-verify a trusted Unity 6000.3.20f1 Editor with the
-   project's required packages.
+1. Activate a valid license for the installed, signature-verified Unity
+   6000.3.20f1 Editor, import the project with its required packages, and
+   record or resolve the `spctl` notarization caveat.
 2. Generate the validation scene through the Editor:
 
    ```bash
