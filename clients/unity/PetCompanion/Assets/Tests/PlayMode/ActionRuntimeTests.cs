@@ -705,6 +705,56 @@ namespace PetCompanion.Tests
         }
 
         [Test]
+        public void PresenterToleratesUnconfiguredAvatarView()
+        {
+            var gameObject = new GameObject("unconfigured-presenter");
+
+            try
+            {
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+
+                Assert.DoesNotThrow(
+                    () =>
+                        gameObject
+                            .AddComponent<AvatarActionPresenter>()
+                );
+                var view = gameObject.GetComponent<AvatarView>();
+                Assert.That(view, Is.Not.Null);
+
+                Assert.DoesNotThrow(
+                    () => runtime.PlayLocalAction("play_ball")
+                );
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("play_ball")
+                );
+
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                view.Configure(front, threeQuarter, side);
+
+                Assert.DoesNotThrow(
+                    () => runtime.PlayLocalAction("play_ball")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
         public void PresenterShowsOnlySideRendererForLocalPlayBall()
         {
             var gameObject = new GameObject("presented-avatar");

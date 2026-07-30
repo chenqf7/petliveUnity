@@ -287,3 +287,25 @@ def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
     )
     assert "_runtime.ActionChanged += Present;" in presenter
     assert "_runtime.ActionChanged -= Present;" in presenter
+
+
+def test_avatar_presenter_uses_non_throwing_view_transition() -> None:
+    view = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AvatarView.cs"
+    ).read_text(encoding="utf-8")
+    presenter = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AvatarActionPresenter.cs"
+    ).read_text(encoding="utf-8")
+
+    assert "public bool TryShow(AvatarAngle angle)" in view
+    assert "if (!TryShow(angle))" in view
+    assert "_view.TryShow(ResolveAngle(action));" in presenter
+    assert "_view.Show(ResolveAngle(action));" not in presenter

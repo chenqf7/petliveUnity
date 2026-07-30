@@ -56,25 +56,31 @@ namespace PetCompanion.Runtime
 
         public void Show(AvatarAngle angle)
         {
-            if (!IsConfigured())
+            if (!TryShow(angle))
             {
                 throw new InvalidOperationException(
                     "Avatar view renderers are not configured."
                 );
+            }
+        }
+
+        public bool TryShow(AvatarAngle angle)
+        {
+            if (!IsConfigured())
+            {
+                return false;
             }
 
             front.enabled = angle == AvatarAngle.Front;
             threeQuarter.enabled = angle == AvatarAngle.ThreeQuarter;
             side.enabled = angle == AvatarAngle.Side;
             CurrentAngle = angle;
+            return true;
         }
 
         private void Awake()
         {
-            if (IsConfigured())
-            {
-                Show(CurrentAngle);
-            }
+            TryShow(CurrentAngle);
         }
 
         private static bool HasDuplicateRenderers(

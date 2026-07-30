@@ -44,7 +44,7 @@ namespace PetCompanion.Runtime
 
         private void Present(string action)
         {
-            _view.Show(ResolveAngle(action));
+            _view.TryShow(ResolveAngle(action));
         }
     }
 }
