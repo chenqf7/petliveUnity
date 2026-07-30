@@ -151,6 +151,58 @@ namespace PetCompanion.Tests
         }
 
         [Test]
+        public void AvatarViewReconfigurationDisablesSurvivingOldRenderers()
+        {
+            var gameObject = new GameObject(
+                "destroyed-renderer-avatar-view"
+            );
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var newFront = CreateChildRenderer(
+                    gameObject,
+                    "new-front"
+                );
+                var newThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "new-three-quarter"
+                );
+                var newSide = CreateChildRenderer(
+                    gameObject,
+                    "new-side"
+                );
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+
+                Object.DestroyImmediate(oldThreeQuarter.gameObject);
+                view.Configure(newFront, newThreeQuarter, newSide);
+
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(newFront.enabled, Is.True);
+                Assert.That(newThreeQuarter.enabled, Is.False);
+                Assert.That(newSide.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
         public void AvatarViewRejectsDuplicateRenderersAtomically()
         {
             var gameObject = new GameObject("duplicate-avatar-view");

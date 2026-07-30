@@ -167,17 +167,21 @@ def test_avatar_view_reconfiguration_is_atomic() -> None:
     ):
         assert comparison in source
     assert "private void DisableCurrentRenderers()" in source
-    for assignment in (
-        "front.enabled = false;",
-        "threeQuarter.enabled = false;",
-        "side.enabled = false;",
-    ):
-        assert assignment in source
+    for field_name in ("front", "threeQuarter", "side"):
+        guarded_assignment = (
+            f"if ({field_name} != null)\n"
+            "            {\n"
+            f"                {field_name}.enabled = false;\n"
+            "            }"
+        )
+        assert guarded_assignment in source
 
     duplicate_check = source.index("if (HasDuplicateRenderers(")
-    disable_call = source.index("DisableCurrentRenderers();")
-    first_reassignment = source.index("front = frontRenderer;")
-    assert duplicate_check < disable_call < first_reassignment
+    unconditional_cleanup = source.index(
+        "            DisableCurrentRenderers();\n"
+        "            front = frontRenderer;"
+    )
+    assert duplicate_check < unconditional_cleanup
 
 
 def test_backend_protocol_checks_size_before_whitespace_scan() -> None:

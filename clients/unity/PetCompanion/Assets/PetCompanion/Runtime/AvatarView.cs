@@ -42,10 +42,7 @@ namespace PetCompanion.Runtime
                 );
             }
 
-            if (IsConfigured())
-            {
-                DisableCurrentRenderers();
-            }
+            DisableCurrentRenderers();
             front = frontRenderer;
             threeQuarter = threeQuarterRenderer;
             side = sideRenderer;
@@ -93,9 +90,18 @@ namespace PetCompanion.Runtime
 
         private void DisableCurrentRenderers()
         {
-            front.enabled = false;
-            threeQuarter.enabled = false;
-            side.enabled = false;
+            if (front != null)
+            {
+                front.enabled = false;
+            }
+            if (threeQuarter != null)
+            {
+                threeQuarter.enabled = false;
+            }
+            if (side != null)
+            {
+                side.enabled = false;
+            }
         }
 
         private bool IsConfigured()
