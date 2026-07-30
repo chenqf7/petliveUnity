@@ -34,6 +34,13 @@ def _png_bytes(width: int = 4, height: int = 3) -> bytes:
     return output.getvalue()
 
 
+def _jpeg_bytes(width: int = 4, height: int = 3) -> bytes:
+    with Image.new("RGB", (width, height), color=(120, 90, 60)) as image:
+        output = BytesIO()
+        image.save(output, format="JPEG")
+    return output.getvalue()
+
+
 def _write_run(
     artifacts: Path,
     run_id: str,
@@ -105,10 +112,29 @@ def _review_rows(
 
 
 def _write_scores(path: Path, rows: list[dict[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=FIELDS)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _replace_source(
+    artifacts: Path,
+    source: Path,
+    image_bytes: bytes,
+) -> str:
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(image_bytes)
+    source_sha256 = hashlib.sha256(image_bytes).hexdigest()
+    for run_dir in artifacts.iterdir():
+        if not run_dir.is_dir():
+            continue
+        manifest_path = run_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_sha256"] = source_sha256
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return source_sha256
 
 
 def _complete_evidence(
@@ -171,8 +197,9 @@ def test_cli_accepts_complete_matching_evidence(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert result.stdout == (
-        "verified runs=5 reviewers=3 rows=15 passes=12 "
-        f"source_sha256={source_sha256}\n"
+        "machine_checkable_evidence=passed runs=5 reviewers=3 rows=15 "
+        f"passes=12 source_sha256={source_sha256} "
+        "human_review_provenance=unverified\n"
     )
     assert result.stderr == ""
 
@@ -187,10 +214,63 @@ def test_cli_reports_actual_pass_count_above_threshold(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert result.stdout == (
-        "verified runs=5 reviewers=3 rows=15 passes=15 "
-        f"source_sha256={source_sha256}\n"
+        "machine_checkable_evidence=passed runs=5 reviewers=3 rows=15 "
+        f"passes=15 source_sha256={source_sha256} "
+        "human_review_provenance=unverified\n"
     )
     assert result.stderr == ""
+
+
+def test_cli_uses_default_paths_without_arguments(tmp_path: Path) -> None:
+    source = (
+        tmp_path
+        / "tests"
+        / "fixtures"
+        / "identity"
+        / "synthetic-cat-source.png"
+    )
+    source_bytes = _png_bytes(width=6, height=4)
+    source.parent.mkdir(parents=True)
+    source.write_bytes(source_bytes)
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+
+    artifacts = tmp_path / "artifacts" / "identity-bakeoff"
+    artifacts.mkdir(parents=True)
+    run_ids = [f"run-{number}" for number in range(1, 6)]
+    for run_id in run_ids:
+        _write_run(artifacts, run_id, source_sha256)
+    scores = tmp_path / "docs" / "validation" / "identity-scores.csv"
+    _write_scores(scores, _review_rows(run_ids))
+
+    result = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT)],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == (
+        "machine_checkable_evidence=passed runs=5 reviewers=3 rows=15 "
+        f"passes=12 source_sha256={source_sha256} "
+        "human_review_provenance=unverified\n"
+    )
+    assert result.stderr == ""
+
+
+def test_cli_help_describes_only_machine_checkable_evidence() -> None:
+    result = subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), "--help"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "machine-checkable identity bake-off evidence" in result.stdout
+    assert "complete Gate 1" not in result.stdout
 
 
 @pytest.mark.parametrize("run_count", [4, 6])
@@ -258,6 +338,24 @@ def test_cli_rejects_unreadable_view_image(tmp_path: Path) -> None:
     _assert_invalid(result, "run run-2: side.png is not a readable image")
 
 
+def test_cli_rejects_jpeg_view_disguised_as_png(tmp_path: Path) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    image_path = artifacts / "run-2" / "side.png"
+    jpeg = _jpeg_bytes()
+    image_path.write_bytes(jpeg)
+    manifest_path = artifacts / "run-2" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["views"][2]["sha256"] = hashlib.sha256(jpeg).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = _run_verify(artifacts, scores)
+
+    _assert_invalid(
+        result,
+        "run run-2: side.png must be a PNG; detected JPEG",
+    )
+
+
 def test_cli_rejects_view_hash_mismatch(tmp_path: Path) -> None:
     artifacts, scores, _, _ = _complete_evidence(tmp_path)
     image_path = artifacts / "run-4" / "front.png"
@@ -306,6 +404,32 @@ def test_cli_rejects_source_fixture_hash_mismatch(tmp_path: Path) -> None:
         result,
         "source fixture sha256 does not match manifest source_sha256 "
         f"{source_sha256}",
+    )
+
+
+def test_cli_rejects_unreadable_source_fixture(tmp_path: Path) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    source = tmp_path / "source.png"
+    _replace_source(artifacts, source, b"not a readable image")
+
+    result = _run_verify(artifacts, scores, source=source)
+
+    _assert_invalid(
+        result,
+        f"source fixture {source} is not a readable image",
+    )
+
+
+def test_cli_rejects_jpeg_source_disguised_as_png(tmp_path: Path) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    source = tmp_path / "source.png"
+    _replace_source(artifacts, source, _jpeg_bytes(width=6, height=4))
+
+    result = _run_verify(artifacts, scores, source=source)
+
+    _assert_invalid(
+        result,
+        f"source fixture {source} must be a PNG; detected JPEG",
     )
 
 
@@ -414,6 +538,7 @@ def test_cli_returns_one_below_twelve_passes(tmp_path: Path) -> None:
     assert result.stdout == ""
     assert (
         result.stderr
-        == "error: identity gate requires at least 12 passing reviews; "
+        == "error: machine-checkable identity evidence requires at least "
+        "12 passing reviews; "
         "found 11 of 15\n"
     )

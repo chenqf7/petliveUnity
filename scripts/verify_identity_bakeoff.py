@@ -37,15 +37,11 @@ class GateFailure(EvidenceError):
     pass
 
 
-def _sha256_file(path: Path, description: str) -> str:
-    digest = hashlib.sha256()
+def _read_file_bytes(path: Path, description: str) -> bytes:
     try:
-        with path.open("rb") as input_file:
-            for chunk in iter(lambda: input_file.read(64 * 1024), b""):
-                digest.update(chunk)
+        return path.read_bytes()
     except OSError as error:
         raise EvidenceError(f"cannot read {description} {path}: {error}") from error
-    return digest.hexdigest()
 
 
 def _require_sha256(value: object, run_id: str, field: str) -> str:
@@ -86,21 +82,24 @@ def _load_manifest(run_dir: Path) -> dict[str, object]:
     return value
 
 
-def _read_image_size(
+def _read_png_size(
     image_bytes: bytes,
-    run_id: str,
-    file_name: str,
+    description: str,
 ) -> tuple[int, int]:
     try:
         with Image.open(BytesIO(image_bytes)) as opened:
             size = opened.size
+            detected_format = opened.format
             opened.verify()
         with Image.open(BytesIO(image_bytes)) as decoded:
             decoded.load()
     except (UnidentifiedImageError, OSError, ValueError) as error:
+        raise EvidenceError(f"{description} is not a readable image") from error
+    if detected_format != "PNG":
         raise EvidenceError(
-            f"run {run_id}: {file_name} is not a readable image"
-        ) from error
+            f"{description} must be a PNG; detected "
+            f"{detected_format or 'unknown format'}"
+        )
     return size
 
 
@@ -155,10 +154,9 @@ def _validate_view(
         raise EvidenceError(
             f"run {run_id}: {file_name} sha256 does not match manifest"
         )
-    actual_width, actual_height = _read_image_size(
+    actual_width, actual_height = _read_png_size(
         image_bytes,
-        run_id,
-        file_name,
+        f"run {run_id}: {file_name}",
     )
     if (actual_width, actual_height) != (width, height):
         raise EvidenceError(
@@ -267,7 +265,9 @@ def verify(
     artifact_run_ids, manifest_source_sha256 = _validate_artifacts(
         artifacts_path
     )
-    fixture_source_sha256 = _sha256_file(source_path, "source fixture")
+    source_bytes = _read_file_bytes(source_path, "source fixture")
+    _read_png_size(source_bytes, f"source fixture {source_path}")
+    fixture_source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     if fixture_source_sha256 != manifest_source_sha256:
         raise EvidenceError(
             "source fixture sha256 does not match manifest source_sha256 "
@@ -285,7 +285,8 @@ def verify(
         )
     if passes < 12:
         raise GateFailure(
-            "identity gate requires at least 12 passing reviews; "
+            "machine-checkable identity evidence requires at least "
+            "12 passing reviews; "
             f"found {passes} of {row_count}"
         )
     return (
@@ -299,7 +300,10 @@ def verify(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify complete Gate 1 identity bake-off evidence"
+        description=(
+            "Validate machine-checkable identity bake-off evidence; "
+            "human-review provenance remains unverified"
+        )
     )
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE_PATH)
     parser.add_argument(
@@ -324,8 +328,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     print(
-        f"verified runs={run_count} reviewers={reviewer_count} "
-        f"rows={row_count} passes={passes} source_sha256={source_sha256}"
+        f"machine_checkable_evidence=passed runs={run_count} "
+        f"reviewers={reviewer_count} rows={row_count} passes={passes} "
+        f"source_sha256={source_sha256} "
+        "human_review_provenance=unverified"
     )
     return 0
 

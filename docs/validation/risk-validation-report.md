@@ -19,9 +19,15 @@ missing validation work.
   **0/15 independent reviews**.
 - The score CLI exits non-zero on this header-only file, so no pass ratio
   exists.
+- The final machine verifier, `scripts/verify_identity_bakeoff.py`, exits
+  non-zero because the required source and five artifact runs are absent.
 
 No conclusion about likeness, coat-anchor preservation, or cross-view identity
 can be drawn. Gate 1 is not a failure of the model; it has not been run.
+Even a future exit code 0 from the verifier will mean only that the
+machine-checkable artifact, manifest, score-matrix, and threshold checks passed.
+It cannot establish that the reviewer names belong to real people or that their
+reviews were independent and blind.
 
 ## Gate 2: Constrained behavior execution
 
@@ -74,12 +80,23 @@ production UI or the action library until all three gates pass.
    `tests/fixtures/identity/synthetic-cat-source.png` is a valid source image.
 3. Run `uv run python scripts/run_identity_bakeoff.py` exactly five times and
    retain each complete front/three-quarter/side artifact bundle and manifest.
-4. Assign the same three people to all five runs. Have them review every run
-   independently and blind, using `docs/validation/identity-rubric.md`.
+4. Assign the same three real people to all five runs. Have them review every
+   run independently and blind, using
+   `docs/validation/identity-rubric.md`.
 5. Record exactly 15 rows in `docs/validation/identity-scores.csv`, with no
    repeated run/reviewer pair.
-6. Run `uv run python scripts/score_identity_bakeoff.py`. Require exit code 0
-   and at least `passes=12 rows=15 ratio=0.800`.
+6. Optionally run `uv run python scripts/score_identity_bakeoff.py` for
+   row-level score diagnostics. Its exit code cannot bypass or replace the
+   final verifier.
+7. Run `uv run python scripts/verify_identity_bakeoff.py` as the final machine
+   check. Require exit code 0,
+   `machine_checkable_evidence=passed`, at least `passes=12 rows=15`, and
+   `human_review_provenance=unverified`.
+8. Have the project owner record an external confirmation outside the CLI that
+   the reviewer identifiers represent the same three real people for every run
+   and that all reviews were independent and blind. The CLI cannot technically
+   prove this provenance. Do not mark Gate 1 PASS without both this explicit
+   confirmation and a successful final verifier run.
 
 ### Gate 2
 
