@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
@@ -681,6 +682,124 @@ namespace PetCompanion.Tests
             );
         }
 
+        [TestCase("walk_to", AvatarAngle.Side)]
+        [TestCase("withdraw", AvatarAngle.Side)]
+        [TestCase("play_ball", AvatarAngle.Side)]
+        [TestCase("look_at", AvatarAngle.ThreeQuarter)]
+        [TestCase("enter_bed", AvatarAngle.ThreeQuarter)]
+        [TestCase("turn_in_bed", AvatarAngle.ThreeQuarter)]
+        [TestCase("idle_observe", AvatarAngle.Front)]
+        [TestCase("greet", AvatarAngle.Front)]
+        [TestCase("settle", AvatarAngle.Front)]
+        [TestCase("unexpected", AvatarAngle.Front)]
+        [TestCase(null, AvatarAngle.Front)]
+        public void AvatarActionPresenterResolvesExpectedAngle(
+            string action,
+            AvatarAngle expected
+        )
+        {
+            Assert.That(
+                AvatarActionPresenter.ResolveAngle(action),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [Test]
+        public void PresenterShowsOnlySideRendererForLocalPlayBall()
+        {
+            var gameObject = new GameObject("presented-avatar");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                gameObject.AddComponent<AvatarActionPresenter>();
+
+                runtime.PlayLocalAction("play_ball");
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("play_ball")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void UnknownLocalActionFallsBackToIdleAndFront()
+        {
+            var gameObject = new GameObject("fallback-avatar");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                gameObject.AddComponent<AvatarActionPresenter>();
+                runtime.PlayLocalAction("play_ball");
+
+                runtime.PlayLocalAction("walk_to");
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Front)
+                );
+                Assert.That(front.enabled, Is.True);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator PlaybackPublishesEveryActionInOrder()
+        {
+            var gameObject = new GameObject("runtime-events");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var actions = new List<string>();
+            runtime.ActionChanged += actions.Add;
+
+            runtime.PlayJson(TwoStepPlanJson);
+            yield return new WaitForSeconds(0.15f);
+            yield return new WaitForSeconds(0.3f);
+
+            CollectionAssert.AreEqual(
+                new[] { "look_at", "settle", "idle_observe" },
+                actions
+            );
+            Object.Destroy(gameObject);
+        }
+
         [UnityTest]
         public IEnumerator InvalidPlanFallsBackToIdle()
         {
@@ -777,6 +896,23 @@ namespace PetCompanion.Tests
                     || selected == "settle",
                 Is.True
             );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator AutonomousLoopRoutesSelectionThroughRuntime()
+        {
+            var gameObject = new GameObject("routed-life-loop");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var lifeLoop = gameObject.AddComponent<AutonomousLifeLoop>();
+            lifeLoop.ConfigureDecisionIntervalForTest(0f);
+            string selected = null;
+            lifeLoop.ActionSelected += action => selected = action;
+
+            yield return null;
+
+            Assert.That(selected, Is.Not.Null);
+            Assert.That(runtime.CurrentAction, Is.EqualTo(selected));
             Object.Destroy(gameObject);
         }
 

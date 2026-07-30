@@ -236,3 +236,54 @@ def test_backend_client_does_not_swallow_broad_exceptions() -> None:
 
     source = path.read_text(encoding="utf-8")
     assert "catch (Exception)" not in source
+
+
+def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
+    runtime = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "ActionRuntime.cs"
+    ).read_text(encoding="utf-8")
+    life_loop = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AutonomousLifeLoop.cs"
+    ).read_text(encoding="utf-8")
+    presenter_path = (
+        PROJECT
+        / "Assets"
+        / "PetCompanion"
+        / "Runtime"
+        / "AvatarActionPresenter.cs"
+    )
+
+    assert "public event Action<string> ActionChanged;" in runtime
+    assert "internal void PlayLocalAction(string action)" in runtime
+    assert "private void SetCurrentAction(string action)" in runtime
+    assert runtime.count("CurrentAction =") == 1
+    assert "SetCurrentAction(playback.Frames[0].Action);" in runtime
+    assert "SetCurrentAction(frame.Action);" in runtime
+
+    assert "[RequireComponent(typeof(ActionRuntime))]" in life_loop
+    assert "private ActionRuntime _runtime;" in life_loop
+    assert "_runtime = GetComponent<ActionRuntime>();" in life_loop
+    playback = life_loop.index(
+        "_runtime.PlayLocalAction(selected.Id);"
+    )
+    notification = life_loop.index(
+        "ActionSelected?.Invoke(selected.Id);"
+    )
+    assert playback < notification
+
+    assert presenter_path.is_file()
+    presenter = presenter_path.read_text(encoding="utf-8")
+    assert (
+        "[RequireComponent(typeof(ActionRuntime), typeof(AvatarView))]"
+        in presenter
+    )
+    assert "_runtime.ActionChanged += Present;" in presenter
+    assert "_runtime.ActionChanged -= Present;" in presenter

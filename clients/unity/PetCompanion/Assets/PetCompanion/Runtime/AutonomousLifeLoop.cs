@@ -4,6 +4,7 @@ using UnityEngine;
 
 namespace PetCompanion.Runtime
 {
+    [RequireComponent(typeof(ActionRuntime))]
     public sealed class AutonomousLifeLoop : MonoBehaviour
     {
         [SerializeField]
@@ -18,12 +19,18 @@ namespace PetCompanion.Runtime
             };
 
         private float _elapsed;
+        private ActionRuntime _runtime;
 
         public event Action<string> ActionSelected;
 
         public void ConfigureDecisionIntervalForTest(float seconds)
         {
             decisionIntervalSeconds = seconds;
+        }
+
+        private void Awake()
+        {
+            _runtime = GetComponent<ActionRuntime>();
         }
 
         private void Update()
@@ -41,6 +48,7 @@ namespace PetCompanion.Runtime
                 comfort: 0.5f
             );
             var selected = UtilityActionSelector.Select(state, _actions);
+            _runtime.PlayLocalAction(selected.Id);
             ActionSelected?.Invoke(selected.Id);
         }
     }
