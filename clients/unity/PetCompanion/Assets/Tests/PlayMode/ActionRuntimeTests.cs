@@ -1111,6 +1111,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
+            Assert.That(runtime.LastInputWasRejected, Is.False);
 
             runtime.PlayJson(
                 "{\"schema_version\":\"1.0\","
@@ -1120,6 +1121,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
+            Assert.That(runtime.LastInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(
@@ -1140,6 +1142,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
+            Assert.That(runtime.LastInputWasRejected, Is.False);
 
             yield return new WaitForSeconds(0.15f);
             Assert.That(
@@ -1171,6 +1174,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
+            Assert.That(runtime.LastInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(

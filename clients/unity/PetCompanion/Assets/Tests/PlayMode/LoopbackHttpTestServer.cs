@@ -48,6 +48,7 @@ namespace PetCompanion.Tests
     {
         private LoopbackHttpResponse(
             LoopbackHttpResponseKind kind,
+            bool allowsClientDisconnect,
             byte[] body = null,
             IReadOnlyList<byte[]> chunks = null,
             long declaredLength = 0,
@@ -57,6 +58,7 @@ namespace PetCompanion.Tests
         )
         {
             Kind = kind;
+            AllowsClientDisconnect = allowsClientDisconnect;
             Body = body;
             Chunks = chunks;
             DeclaredContentLength = declaredLength;
@@ -66,6 +68,8 @@ namespace PetCompanion.Tests
         }
 
         internal LoopbackHttpResponseKind Kind { get; }
+
+        internal bool AllowsClientDisconnect { get; }
 
         internal byte[] Body { get; }
 
@@ -88,12 +92,35 @@ namespace PetCompanion.Tests
 
             return new LoopbackHttpResponse(
                 LoopbackHttpResponseKind.ContentLength,
+                allowsClientDisconnect: false,
                 body: Encoding.UTF8.GetBytes(body)
             );
         }
 
         public static LoopbackHttpResponse Chunked(
             params byte[][] chunks
+        )
+        {
+            return CreateChunked(
+                chunks,
+                allowsClientDisconnect: false
+            );
+        }
+
+        public static LoopbackHttpResponse
+            ChunkedAllowingClientDisconnect(
+                params byte[][] chunks
+            )
+        {
+            return CreateChunked(
+                chunks,
+                allowsClientDisconnect: true
+            );
+        }
+
+        private static LoopbackHttpResponse CreateChunked(
+            byte[][] chunks,
+            bool allowsClientDisconnect
         )
         {
             if (chunks == null || chunks.Length == 0)
@@ -122,13 +149,13 @@ namespace PetCompanion.Tests
 
             return new LoopbackHttpResponse(
                 LoopbackHttpResponseKind.Chunked,
+                allowsClientDisconnect,
                 chunks: copies.AsReadOnly()
             );
         }
 
-        public static LoopbackHttpResponse DeclaredLength(
-            string body
-        )
+        public static LoopbackHttpResponse
+            DeclaredLengthAllowingClientDisconnect(string body)
         {
             if (body == null)
             {
@@ -139,6 +166,7 @@ namespace PetCompanion.Tests
 
             return new LoopbackHttpResponse(
                 LoopbackHttpResponseKind.DeclaredLength,
+                allowsClientDisconnect: true,
                 body: bodyBytes,
                 declaredLength: bodyBytes.LongLength
             );
@@ -156,6 +184,7 @@ namespace PetCompanion.Tests
 
             return new LoopbackHttpResponse(
                 LoopbackHttpResponseKind.Redirect,
+                allowsClientDisconnect: false,
                 location: location
             );
         }
@@ -163,14 +192,16 @@ namespace PetCompanion.Tests
         public static LoopbackHttpResponse Disconnect()
         {
             return new LoopbackHttpResponse(
-                LoopbackHttpResponseKind.Disconnect
+                LoopbackHttpResponseKind.Disconnect,
+                allowsClientDisconnect: false
             );
         }
 
-        public static LoopbackHttpResponse Gate(
-            ManualResetEventSlim gate,
-            LoopbackHttpResponse response
-        )
+        public static LoopbackHttpResponse
+            GateAllowingClientDisconnect(
+                ManualResetEventSlim gate,
+                LoopbackHttpResponse response
+            )
         {
             if (gate == null)
             {
@@ -183,6 +214,7 @@ namespace PetCompanion.Tests
 
             return new LoopbackHttpResponse(
                 LoopbackHttpResponseKind.Gate,
+                allowsClientDisconnect: true,
                 gate: gate,
                 gatedResponse: response
             );
@@ -191,7 +223,8 @@ namespace PetCompanion.Tests
         public static LoopbackHttpResponse Stall()
         {
             return new LoopbackHttpResponse(
-                LoopbackHttpResponseKind.Stall
+                LoopbackHttpResponseKind.Stall,
+                allowsClientDisconnect: false
             );
         }
     }
@@ -381,7 +414,7 @@ namespace PetCompanion.Tests
 
         private void HandleClient(TcpClient client)
         {
-            var requestWasRecorded = false;
+            LoopbackHttpResponse response = null;
             try
             {
                 client.NoDelay = true;
@@ -392,11 +425,9 @@ namespace PetCompanion.Tests
                     stream.WriteTimeout = NetworkTimeoutMilliseconds;
 
                     var request = ReadRequest(stream);
-                    LoopbackHttpResponse response;
                     lock (_sync)
                     {
                         _requests.Add(request);
-                        requestWasRecorded = true;
                         if (_responses.Count == 0)
                         {
                             throw new InvalidOperationException(
@@ -415,7 +446,7 @@ namespace PetCompanion.Tests
                 when (
                     IsExpectedNetworkTermination(
                         exception,
-                        requestWasRecorded
+                        response
                     )
                 )
             {
@@ -766,14 +797,20 @@ namespace PetCompanion.Tests
 
         private bool IsExpectedNetworkTermination(
             Exception exception,
-            bool requestWasRecorded
+            LoopbackHttpResponse response
         )
         {
             var isNetworkException = exception is IOException
                 || exception is SocketException
                 || exception is ObjectDisposedException;
             return isNetworkException
-                && (requestWasRecorded || _shutdown.IsSet);
+                && (
+                    _shutdown.IsSet
+                    || (
+                        response != null
+                        && response.AllowsClientDisconnect
+                    )
+                );
         }
 
         private void JoinOrRecordFault(

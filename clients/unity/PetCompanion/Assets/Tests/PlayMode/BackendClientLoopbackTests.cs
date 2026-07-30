@@ -140,6 +140,12 @@ namespace PetCompanion.Tests
                         runtime.CurrentAction,
                         Is.EqualTo("idle_observe")
                     );
+                    Assert.That(
+                        runtime.LastInputWasRejected,
+                        Is.False,
+                        "BackendClient must pass a validated offline "
+                            + "plan to the playback boundary."
+                    );
                 }
 
                 Assert.That(
@@ -183,12 +189,14 @@ namespace PetCompanion.Tests
                     Is.GreaterThan(MaximumResponseBytes)
                 );
                 server.Enqueue(
-                    LoopbackHttpResponse.DeclaredLength(
+                    LoopbackHttpResponse
+                        .DeclaredLengthAllowingClientDisconnect(
                         oversizedEnvelope
                     )
                 );
                 server.Enqueue(
-                    LoopbackHttpResponse.Chunked(
+                    LoopbackHttpResponse
+                        .ChunkedAllowingClientDisconnect(
                         oversizedBytes
                     )
                 );
@@ -358,7 +366,8 @@ namespace PetCompanion.Tests
                 server = new LoopbackHttpTestServer();
                 firstResponseGate = new ManualResetEventSlim(false);
                 server.Enqueue(
-                    LoopbackHttpResponse.Gate(
+                    LoopbackHttpResponse
+                        .GateAllowingClientDisconnect(
                         firstResponseGate,
                         LoopbackHttpResponse.ContentLength(
                             CreateEnvelope(
@@ -387,10 +396,16 @@ namespace PetCompanion.Tests
                 var observedActions = new List<string>();
                 runtime.ActionChanged += observedActions.Add;
                 var firstFinished = false;
+                var firstFinishedAt = 0f;
                 client.StartCoroutine(
                     RunAndMark(
                         client.DirectForTest("first"),
-                        () => firstFinished = true
+                        () =>
+                        {
+                            firstFinishedAt =
+                                Time.realtimeSinceStartup;
+                            firstFinished = true;
+                        }
                     )
                 );
 
@@ -414,7 +429,7 @@ namespace PetCompanion.Tests
 
                 Assert.That(firstFinished, Is.True);
                 Assert.That(
-                    Time.realtimeSinceStartup - supersededAt,
+                    firstFinishedAt - supersededAt,
                     Is.LessThan(SupersededRequestDeadlineSeconds)
                 );
                 Assert.That(

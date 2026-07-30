@@ -365,6 +365,12 @@ def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
     )
 
     assert "public event Action<string> ActionChanged;" in runtime
+    assert (
+        "internal bool LastInputWasRejected { get; private set; }"
+        in runtime
+    )
+    assert "public bool LastInputWasRejected" not in runtime
+    assert "LastInputWasRejected = playback.IsFallbackOnly;" in runtime
     assert "internal void PlayLocalAction(string action)" in runtime
     assert "private void SetCurrentAction(string action)" in runtime
     assert runtime.count("CurrentAction =") == 1
@@ -424,6 +430,8 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
 
     server = server_path.read_text(encoding="utf-8")
     suite = suite_path.read_text(encoding="utf-8")
+    compact_server = "".join(server.split())
+    compact_suite = "".join(suite.split())
 
     assert "new TcpListener(IPAddress.Loopback, 0)" in server
     assert "new Thread(AcceptLoop)" in server
@@ -438,6 +446,17 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
     assert "public void Dispose()" in server
     assert ".Join(" in server
     assert "Thread.Sleep" not in server
+    assert "internal bool AllowsClientDisconnect { get; }" in server
+    assert (
+        "AllowsClientDisconnect = allowsClientDisconnect;" in server
+    )
+    assert "requestWasRecorded" not in server
+    assert "requestWasRecorded ||" not in server
+    assert (
+        "response!=null&&response.AllowsClientDisconnect"
+        in compact_server
+    )
+    assert "_shutdown.IsSet" in server
 
     expected_tests = (
         "ValidChunkedUtf8ResponsePlaysPlan",
@@ -452,14 +471,15 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
         assert f"public IEnumerator {test_name}()" in suite
 
     for response_factory in (
-        "LoopbackHttpResponse.DeclaredLength(",
+        "LoopbackHttpResponse.DeclaredLengthAllowingClientDisconnect(",
         "LoopbackHttpResponse.Chunked(",
+        "LoopbackHttpResponse.ChunkedAllowingClientDisconnect(",
         "LoopbackHttpResponse.Disconnect()",
         "LoopbackHttpResponse.Stall()",
         "LoopbackHttpResponse.Redirect(",
-        "LoopbackHttpResponse.Gate(",
+        "LoopbackHttpResponse.GateAllowingClientDisconnect(",
     ):
-        assert response_factory in suite
+        assert response_factory in compact_suite
 
     assert 'Is.EqualTo("settle")' in suite
     assert 'Is.EqualTo("idle_observe")' in suite
@@ -470,6 +490,16 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
     assert 'request.Path == "/trap"' in suite
     assert "Assert.That(trapRequest, Is.Null)" in suite
     assert "firstFinished, Is.True" in suite
+    assert "varfirstFinishedAt=0f;" in compact_suite
+    assert (
+        "firstFinishedAt=Time.realtimeSinceStartup;"
+        in compact_suite
+    )
+    assert "firstFinishedAt-supersededAt" in compact_suite
+    assert (
+        "Time.realtimeSinceStartup-supersededAt"
+        not in compact_suite
+    )
     assert "Time.realtimeSinceStartup" in suite
     assert "Thread.Sleep" not in suite
     assert suite.count("try") >= len(expected_tests)
