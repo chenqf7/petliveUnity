@@ -1,7 +1,7 @@
 # PetLive 本机 Codex App Server 模型基座设计
 
 - 日期：2026-08-01
-- 状态：对话式设计已确认，等待书面规格复核
+- 状态：书面规格已确认，进入实施计划阶段
 - 目标：用本机 Codex 同时承担行为意图与身份图片生成，解除 P0 的 Google Key 阻塞
 - 运行范围：单机开发与 P0 验证，不覆盖生产部署
 - 已验证环境：Codex CLI `0.146.0-alpha.3.1`，ChatGPT 登录态有效
@@ -12,7 +12,7 @@ PetLive 当前已经具备受约束的行为协议、确定性动作编译器、
 
 本设计用一个由 Python 后端监管的常驻 `codex app-server` 进程替代 Gemini。行为请求与图片请求共用该进程和本机 `codex login` 的认证状态，但每个业务任务使用独立临时 Codex thread，以避免不同宠物、不同请求之间共享对话上下文。
 
-行为路径使用现有 `behavior-intent.schema.json` 约束最终模型消息，随后继续执行应用侧 JSON 解析、业务校验和 `compile_intent`。图片路径通过普通 `turn/start` 调用 Codex 内置 `$imagegen`；底层使用 `gpt-image-2`，应用只读取通过任务目录安全校验的 `savedPath`，其他情况解码 `imageGeneration.result`。Unity 仍只调用 PetLive HTTP 后端，不直接依赖 Codex。
+行为路径使用现有 `behavior-intent.schema.json` 约束最终模型消息，随后继续执行应用侧 JSON 解析、业务校验和 `compile_intent`。图片路径通过普通 `turn/start` 调用启动时发现的 Codex 内置 imagegen skill；底层使用 `gpt-image-2`，应用只读取通过任务目录安全校验的 `savedPath`，其他情况解码 `imageGeneration.result`。Unity 仍只调用 PetLive HTTP 后端，不直接依赖 Codex。
 
 本设计参考 [Codex App Server](https://developers.openai.com/codex/app-server)、[Codex 图片生成](https://developers.openai.com/codex/image-generation)和 [Hermes Codex runtime](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/codex-app-server-runtime.md)。只借鉴 Hermes 的进程监管和事件路由，不复制其完整插件系统或私有图片桥接。
 
@@ -102,6 +102,7 @@ flowchart LR
 
 - 负责 stdio JSONL 协议、递增 request ID 和并发安全写入。
 - 持续排空 stdout 与 stderr。
+- stdout 单条 JSONL 默认上限为 48 MiB，并把 asyncio reader limit 设为同一边界以上，以容纳受限的图片 Base64；超限在 JSON 解码前失败。
 - 把 RPC response、notification 和 server request 分流。
 - 按 request ID 完成等待中的 RPC。
 - 按 `threadId + turnId` 把事件路由到对应任务。
@@ -128,7 +129,7 @@ flowchart LR
 
 - 提供通用的文本生图和参考图生图能力。
 - 把源 bytes 写入任务隔离目录，使用绝对 `localImage` 路径。
-- 明确要求使用 `$imagegen`，等待 `imageGeneration` 完成项。
+- 使用 runtime 启动时由 `skills/list` 返回的已启用 imagegen name/path，向 turn 同时发送精确 `skill` 输入与文本指令，并等待 `imageGeneration` 完成项。
 - 返回经格式检查和大小限制后的图片 bytes。
 
 `CodexIdentityProvider`
@@ -144,15 +145,18 @@ flowchart LR
 FastAPI 启动阶段执行：
 
 1. 定位配置的 `codex` 可执行文件。
-2. 以 `codex app-server --listen stdio://` 启动子进程。
-3. 在 10 秒内发送一次 `initialize` 并等待对应 response。
-4. 发送 `initialized` notification。
-5. 读取账户状态，确认本机 Codex 已登录。
-6. 调用 `modelProvider/capabilities/read`，要求 `imageGeneration=true`。
-7. 启动有界 stderr 收集和健康状态记录。
-8. 成功进入 `READY`；失败进入 `DEGRADED`，但 FastAPI 仍可提供安全降级和诊断。
+2. 不经 shell 执行一次 `codex --version`，从唯一的 `codex-cli VERSION` 行提取 `cli_version`；输出和耗时均有界。
+3. 以 `codex app-server --listen stdio://` 启动子进程。
+4. 在同一个 10 秒启动预算内发送一次 `initialize` 并等待对应 response，从 `Codex Desktop/VERSION` user agent 只提取 `app_server_version`。
+5. 发送 `initialized` notification。
+6. 读取账户状态，确认本机 Codex 已登录。
+7. 调用 `modelProvider/capabilities/read`，要求 `imageGeneration=true`。
+8. 调用 `skills/list`，在当前任务 cwd 对应的 skill 列表中找到唯一、已启用的 imagegen，并保存服务端返回的精确 name/path；缺失、禁用或歧义都视为图片兼容性失败。
+9. 启动有界 stderr 收集和健康状态记录。
+10. 成功进入 `READY`；失败进入 `DEGRADED`，但 FastAPI 仍可提供安全降级和诊断。
 
 app-server 进程读取同一 OS 用户的 Codex 配置与认证缓存。PetLive 不读取 token 内容，也不把认证信息写入 `.env`。
+对当前已验证的 ChatGPT 登录，`account/read` 返回非空 account 和 `requiresOpenaiAuth=true`；后者表示该 Provider 需要 OpenAI 认证，不表示尚未登录。实现只用非空 account 判断当前认证可用，不记录 email、plan 或其他账户字段。
 
 ### 6.2 请求线程
 
@@ -219,7 +223,7 @@ P0 使用一个 app-server、多 thread 的有限并发模型：
 - 明确的认证失效；
 - 内部 reader task 崩溃。
 
-退休时立即失败 pending 请求并保留脱敏错误摘要。当前业务任务不自动重放；下一次请求前最多自动重启一次。连续失败后保持 `DEGRADED`，提示用户执行 `codex login`、检查 CLI 或重启后端。
+退休时立即失败 pending 请求并保留脱敏错误摘要。当前业务任务不自动重放。初始启动失败或一个曾经 READY 的 generation 退休时只生成一份全局自动恢复预算；第一个后续请求原子消费它并最多重启一次。若恢复探测失败，预算保持耗尽，之后所有请求在 `DEGRADED` 中快速失败，不形成“每请求一次重启”的循环。只有恢复成功后该健康 generation 再次退休，或操作方显式执行 `close()` 后重新 `start()`，才重新获得一次预算。提示用户执行 `codex login`、检查 CLI 或重启后端。
 
 ## 9. 行为意图数据流
 
@@ -234,9 +238,9 @@ P0 使用一个 app-server、多 thread 的有限并发模型：
 
 `Director.direct(context, available_props)` 调用修改后的 `IntentModel.generate_intent(context, available_props)`；Provider 不从全局变量猜测 prop。confirmed memory ID 继续从传入 context 计算。
 
-行为 thread 使用空的临时 cwd、只读且禁网络的 sandbox，以及不自动批准扩权的 approval policy。后端只监听 loopback，P0 把 `user_input` 视为本机 owner 的可信输入。
+行为 thread 使用空的临时 cwd、只读且禁网络的 sandbox，以及不自动批准扩权的 approval policy。thread 显式传入空 `dynamicTools`、空 `environments` 和仅包含该临时目录的 runtime workspace roots。后端只监听 loopback，P0 把 `user_input` 视为本机 owner 的可信输入。
 
-行为 turn 允许正常的 user/agent message、reasoning 与生命周期元数据。若观察到 command execution、file change、MCP/dynamic tool call、image generation 或审批请求，运行时立即把本次行为标记为 Provider 违规并降级；不能因为最终 JSON 合法就忽略此前的工具行为。
+行为 turn 允许正常的 user/agent message、reasoning 与生命周期元数据。`item/started` 与 `item/completed` 都进入策略检查；若观察到 command execution、file change、MCP/dynamic tool call、web search、image generation、subagent 或审批请求，运行时立即中断并把本次行为标记为 Provider 违规后降级；不能因为工具尚未 completed 或最终 JSON 合法就忽略此前的工具行为。
 
 残余风险必须在报告中保留：0.146 的 read-only sandbox 仍可能允许只读命令读取主机文件，事件后拒绝不能撤销已经发生的读取。因此该路径不开放到局域网或公网；真实模型烟测包含一个只能位于隔离临时目录的 canary 文件和恶意工具诱导 prompt，若出现工具事件或 canary 内容泄漏则工程验收失败。生产版必须使用真正的禁工具模型调用或把 Codex 进程放进只暴露任务输入的 OS/容器读隔离中。
 
@@ -269,7 +273,7 @@ P0 使用一个 app-server、多 thread 的有限并发模型：
 
 App Server 没有独立 imagegen RPC。图片生成通过普通 turn 发起：
 
-- 文本输入显式使用 `$imagegen` 并包含身份三联图要求；
+- turn 输入包含 `skills/list` 返回的精确 `{"type":"skill","name":...,"path":...}`，以及包含身份三联图要求的文本输入；不硬编码本机 skill 路径；
 - 有参考图时附带 `localImage` 绝对路径；
 - thread model 仍是 Codex 主模型，不设置为 `gpt-image-2`；
 - 内置 imagegen 工具负责调用图片模型。
@@ -281,6 +285,7 @@ App Server 没有独立 imagegen RPC。图片生成通过普通 turn 发起：
 - 目录只包含该任务的参考图和中间产物；
 - 文件名由应用生成，不使用用户提供的原始文件名；
 - workspace-write root 只包含该目录；Codex 托管 imagegen 自身返回的受管 `savedPath` 可能位于 `$CODEX_HOME` 的生成缓存中，不受任务目录 finally 清理控制；
+- workspace-write policy 显式排除平台默认的 `/tmp` 与 `TMPDIR` 隐含写根，再把任务目录作为唯一显式 writable root；
 - Provider 成功读取结果后复制 bytes，finally 清理临时目录；
 - 正式 bake-off 产物仍由现有 staging/rename 流程写入目标目录。
 
@@ -293,11 +298,12 @@ App Server 没有独立 imagegen RPC。图片生成通过普通 turn 发起：
 3. 本任务必须恰好产生一个成功的 imageGeneration item，多于一个视为结果不明确；
 4. 只有当 `savedPath` 经过 realpath 校验、位于任务自有目录、是当前用户拥有的非 symlink 常规文件且大小未超限时，才读取该路径；
 5. 对其他路径、null 或读取失败情况，严格 Base64 解码 `result`，不读取任意主机路径；
-6. 不猜测 `$CODEX_HOME` 下的默认生成目录；
-7. 不把 `imageView` 当作生成结果；
-8. 不在日志中保存 `result`；
-9. 使用 Pillow 和文件 magic 检查真实格式、像素上限和可解码性；
-10. 统一编码为 PNG bytes 后返回。
+6. Base64 编码长度在解码前按 32 MiB 图片上限预检，解码后再次校验字节数；
+7. 不猜测 `$CODEX_HOME` 下的默认生成目录；
+8. 不把 `imageView` 当作生成结果；
+9. 不在日志中保存 `result`；
+10. 使用 Pillow 和文件 magic 检查真实格式、像素上限和可解码性；
+11. 统一编码为 PNG bytes 后返回。
 
 如果内置工具没有产生标准 `imageGeneration` item，P0 将其视为兼容性失败，不通过 agent message 中的任意文字路径默默兜底。这能让版本变化显式暴露，而不是读取错误文件。
 
@@ -347,8 +353,10 @@ Codex 自身可能在受管生成缓存保留一份图片。PetLive 不枚举或
 | `CODEX_STARTUP_TIMEOUT_SECONDS` | `10` | initialize 超时 |
 | `CODEX_DIRECTOR_TIMEOUT_SECONDS` | `30` | 行为 turn 超时 |
 | `CODEX_IMAGE_TIMEOUT_SECONDS` | `300` | 图片 turn 超时 |
+| `CODEX_MAX_CONCURRENT_TURNS` | `2` | 全局 turn 并发；兼容模式设为 `1` |
 
 `CODEX_HOME` 继续遵循 Codex 自身语义，不由 PetLive 重写。用户只需在同一 OS 账户下完成一次 `codex login`。
+三个 timeout 配置只允许缩短，不能超过表中的 10/30/300 秒安全上限。全局并发只接受 1 或 2。
 
 启动子进程时使用受控环境变量集合，保留 Codex 正常运行需要的路径、区域设置、临时目录、证书/代理和显式 `CODEX_HOME`，不把无关应用密钥传给子进程。
 
@@ -412,6 +420,7 @@ Codex 自身可能在受管生成缓存保留一份图片。PetLive 不枚举或
 通过可控的 fake app-server 子进程覆盖：
 
 - initialize、initialized、账户与能力探测；
+- `skills/list` 的 imagegen 发现、禁用、缺失与歧义处理；
 - request ID 并发与乱序 response；
 - thread/turn 双重事件过滤；
 - stdout EOF 与 stderr 有界收集；
@@ -422,6 +431,7 @@ Codex 自身可能在受管生成缓存保留一份图片。PetLive 不枚举或
 - interrupt 无终态后的进程退休；
 - 当前 turn 不自动重放；
 - 下一请求的一次自动重启；
+- 自动恢复失败后的连续请求不再拉起子进程，显式关闭再启动才重置预算；
 - shutdown 清理活动 turn 与子进程；
 - 行为和图片 lane 同时运行但不串线。
 
@@ -440,6 +450,7 @@ Codex 自身可能在受管生成缓存保留一份图片。PetLive 不枚举或
 - Pydantic 请求边界继续返回 422；
 - app factory/fake runtime 测试证明普通单元测试不会启动真实 `codex` 进程。
 - 本机恶意 prompt canary 烟测不得产生工具事件或回显隔离文件内容；失败时明确阻断工程验收，但不把通过宣称为生产安全证明。
+- 本机兼容性烟测在同一 runtime 中并发发起一个最小结构化 turn 和一个文本生图 turn，要求 thread/turn 不串线且输出分别通过 JSON/PNG 验证；失败时把全局并发降为 1 后重新验证，而不是默认为并发可靠。
 
 ### 16.3 图片测试
 
@@ -506,6 +517,8 @@ Codex 自身可能在受管生成缓存保留一份图片。PetLive 不枚举或
 - 任何已知 caveat。
 
 单次身份 `manifest.json` 保持现有字段不变；会话级 manifest 负责绑定版本、运行和跨产物证据。Unity 原始许可日志不复制到公开证据中。
+
+工程会话成功后只读封存，盲评模板也作为原始证据保持不变。三位评审者填写的是会话外副本；收齐后创建独立 Gate 1 sidecar，引用工程 manifest 的 SHA-256，并哈希三份原始评分、规范化 CSV、最终 verifier 命令与退出码。产品真实猫、授权记录、私有 bundle、Unity XML 与录屏同样进入独立的私有 product-proof sidecar，不回写工程会话，也不在当前报告公开真实源图稳定摘要。
 
 ## 19. P0 完成标准
 
