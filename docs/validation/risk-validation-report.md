@@ -47,14 +47,14 @@ manifest. A local checksum alone does not prove freshness or provenance.
 
 ## Gate 2: Constrained behavior execution
 
-**Status: PARTIAL — PASS in the non-native scope only; the gate is not fully
-passed.**
+**Status: PARTIAL — the native run passed locally; durable evidence is still
+missing.**
 
 Available evidence:
 
-- The Python suite passed **182 tests** with **92% total coverage** on
-  2026-07-31, including contract, compiler, fallback, API, identity-harness,
-  evidence-verifier, Unity-project-structure, and adapter coverage.
+- The Python suite passed **188 tests** on 2026-07-31, including contract,
+  compiler, fallback, API, identity-harness, evidence-verifier,
+  Unity-project-structure, Unity command, and adapter coverage.
 - The recorded schema-boundary checks, isolated wheel installation and
   resource smoke test, and loopback API smoke test all passed. Their raw
   command outputs have not yet been retained as durable evidence.
@@ -62,13 +62,21 @@ Available evidence:
   **189 passed, 0 failed**. It exercises pure contract, protocol, buffer,
   generation-gate, selector, and runtime logic using non-Unity stubs, but its
   original harness output is not retained in this worktree.
-- A recorded check found that the current Unity runtime and Play Mode test
-  sources compile under C# 9 against the installed Unity 6000.3.20f1 managed
-  assemblies. Its raw output is not retained; it is a supplementary
-  compatibility check, not a native Unity test run.
 - Unity 6000.3.20f1 revision `c9ba695d4f07` is installed. Its bundle passes
   strict `codesign` verification and is signed by Unity Technologies'
   Developer ID team `9QW8UQUTAA`.
+- The Editor now has an active Unity Personal entitlement and completed a
+  native project import. Commit `df4f880` retains the generated validation
+  scene, all required asset and directory `.meta` files, the resolved package
+  lock, and first-import ProjectSettings. Personal UserSettings, caches, raw
+  logs, and test results remain ignored.
+- A fresh local native Edit Mode run exited 0 and reported **129/129 passed**,
+  with zero failed, skipped, or inconclusive tests. The required validator
+  sentinel cases were present and passed.
+- A fresh local native Play Mode run exited 0 and reported **99/99 passed**,
+  with zero failed, skipped, or inconclusive tests. The same XML contains the
+  required valid, invalid, malformed, oversized, disconnect, real-timeout,
+  redirect, overlapping-request, offline-fallback, and autonomous-loop cases.
 - Native loopback test sources now cover valid UTF-8/chunked responses,
   invalid and malformed JSON, declared and streaming oversize responses,
   disconnects, real timeouts, redirects, and overlapping latest-wins
@@ -76,37 +84,33 @@ Available evidence:
 
 Missing evidence:
 
-- The installed Editor has no active Unity license. A batch-mode license probe
-  exits `198` before project import or test execution.
 - macOS `spctl --assess` reports `Unnotarized Developer ID` for the installed
   bundle. The passing strict code-signature verification is recorded above,
   but this independent platform-assessment caveat remains visible.
-- Native Unity Edit Mode XML is absent.
-- Native Unity Play Mode XML is also required for this gate because the
-  invalid-plan playback boundary and real loopback transport cases live in the
-  Play Mode assembly.
-- The project has no Unity-generated `.meta` files, `packages-lock.json`,
-  generated validation scene, or first-import ProjectSettings. Until those
-  deterministic identifiers and lock data are generated and retained, a saved
-  scene cannot be reproduced safely in a fresh clone.
-- Native Unity import, `UnityWebRequest`, coroutine, cancellation, and playback
-  behavior have not been validated.
-- `TestResults/` and `Logs/` are ignored, and no durable evidence-copy or hash
-  manifest exists yet. A future one-off local XML file is not sufficient
-  evidence unless its freshness, test counts, zero-failure result, and retained
-  location are verified.
+- The successful native XML and logs are local ignored files at fixed default
+  names. They establish the current local result, but they are not yet a
+  durable P0 evidence set: a later run can overwrite them, and no manifest
+  binds their freshness, process exits, counts, sentinels, digests, Git commit,
+  or Unity revision.
+- The current launcher accepts an external results directory, but there is no
+  unique-session runner or strict evidence verifier yet.
 - Raw Unity licensing logs can contain machine identifiers and must not be
   copied into public or version-controlled evidence.
 
-The Python and C# harnesses reduce protocol risk but do not prove that an
-invalid `ActionPlan` cannot reach native Unity playback.
+The native run now demonstrates locally that invalid plans fall back without
+reaching normal playback. Gate 2 remains partial because that result has not
+yet been sealed as fresh, immutable, machine-verifiable evidence.
 
 ## Gate 3: Living runtime
 
-**Status: NOT RUN / BLOCKED**
+**Status: PARTIAL — native behavior passed; final visual proof is missing.**
 
-- Native Unity Play Mode XML is absent.
-- The Editor-generated `Assets/Scenes/Validation.unity` scene is absent.
+- The generated `Assets/Scenes/Validation.unity` scene now exists and retains
+  the expected camera, pet, three views, runtime, client, autonomous loop,
+  presenter, placeholder, and validation controller wiring.
+- The fresh local Play Mode run passed **99/99**. Its autonomous-loop,
+  offline-fallback, action-presentation, and three-angle cases passed natively,
+  but the XML is not yet retained as durable evidence.
 - A validation-scene screen recording is absent.
 - The current scene generator is wired to a procedural validation placeholder;
   it does not yet load the identity bundle produced for the same real cat.
@@ -115,10 +119,11 @@ invalid `ActionPlan` cannot reach native Unity playback.
   has no visible validation status overlay. A recording therefore cannot yet
   prove whether an action came from the server path, offline fallback, or the
   autonomous loop.
-- Offline fallback and autonomous selection have non-native unit coverage, but
-  native lifecycle, timing, rendering, and scene behavior have not run.
+- Native lifecycle, transport, fallback, autonomous selection, and angle
+  presentation now have a passing local run. The current evidence still does
+  not prove the final same-real-cat visual demonstration.
 
-Gate 3 therefore has no native evidence and is not passed.
+Gate 3 therefore has meaningful native progress but is not passed.
 
 ## Decision
 
@@ -166,31 +171,23 @@ the Unity validation scene.
 
 ### Gate 2
 
-1. Activate a valid license for the installed, signature-verified Unity
-   6000.3.20f1 Editor, import the project with its required packages, and
-   record or resolve the `spctl` notarization caveat.
-2. Generate the validation scene through the Editor:
-
-   ```bash
-   UNITY_EDITOR_BINARY="${UNITY_EDITOR_BINARY:-/Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity}"
-   "$UNITY_EDITOR_BINARY" -batchmode -nographics -quit \
-     -projectPath clients/unity/PetCompanion \
-     -executeMethod PetCompanion.EditorTools.BuildValidationScene.Create \
-     -logFile clients/unity/PetCompanion/Logs/build-validation-scene.log
-   ```
-
-3. Verify `Assets/Scenes/Validation.unity` imports with the expected hierarchy
-   and components. Retain all Unity-generated asset and folder `.meta` files,
-   `Packages/packages-lock.json`, the scene, and necessary first-import
-   ProjectSettings so its script GUID references reproduce in a fresh clone.
-4. Run `./scripts/unity.sh test editmode`; require process exit code 0 and a
+1. Record or resolve the remaining `spctl` notarization caveat for the
+   installed, licensed, signature-verified Unity 6000.3.20f1 Editor.
+2. Implement a unique-session native evidence runner and verifier. Require an
+   access-controlled evidence root outside the repository, exclusive creation
+   of a fresh run directory, one unchanged clean Git commit for the full run,
+   and an atomic manifest containing the Unity version and revision, commands,
+   UTC bounds, process exits, test summaries, sentinel results, artifact paths,
+   sizes, and SHA-256 digests.
+3. Run Edit Mode through that evidence runner; require process exit code 0 and a
    new, uniquely identified XML result for this run. Require the NUnit root to
    report `result="Passed"`, `total > 0`, `passed = total`, and zero failed,
    skipped, or inconclusive tests. Verify the required validator sentinel tests
    are present and passed. Retain the XML and a manifest binding it to the Git
    commit, Unity revision, exact command, UTC start/end, process exit code,
    test counts, required test names, artifact location, and digest.
-5. Exercise valid, invalid, malformed, oversized, offline, redirect, and
+4. Run Play Mode in the same evidence session. Exercise valid, invalid,
+   malformed, oversized, offline, redirect, and
    overlapping-request cases, including disconnect and real timeout, against
    the native client in Play Mode. Require the same process, unique-run XML,
    NUnit-result, required-test, and evidence-manifest checks for
