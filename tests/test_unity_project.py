@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 PROJECT = (
@@ -7,6 +8,111 @@ PROJECT = (
     / "unity"
     / "PetCompanion"
 )
+
+
+def test_unity_personal_state_is_ignored() -> None:
+    ignore_rules = (PROJECT.parents[2] / ".gitignore").read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+    assert ".DS_Store" in ignore_rules
+    assert "clients/unity/PetCompanion/UserSettings/" in ignore_rules
+
+
+def test_unity_manifest_enables_web_request_module() -> None:
+    path = PROJECT / "Packages" / "manifest.json"
+
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["dependencies"]["com.unity.modules.unitywebrequest"] == (
+        "1.0.0"
+    )
+
+
+def test_unity_direct_package_versions_match_the_lock_file() -> None:
+    packages = PROJECT / "Packages"
+    manifest = json.loads(
+        (packages / "manifest.json").read_text(encoding="utf-8")
+    )
+    lock = json.loads(
+        (packages / "packages-lock.json").read_text(encoding="utf-8")
+    )
+
+    for name, requested_version in manifest["dependencies"].items():
+        locked = lock["dependencies"][name]
+        assert locked["depth"] == 0
+        assert locked["version"] == requested_version
+
+
+def test_unity_assets_have_complete_unique_meta_files() -> None:
+    assets = PROJECT / "Assets"
+    expected_meta_files = []
+
+    for path in assets.rglob("*"):
+        if path.name.endswith(".meta"):
+            continue
+        meta_path = path.with_name(f"{path.name}.meta")
+        assert meta_path.is_file(), f"missing Unity meta file for {path}"
+        expected_meta_files.append(meta_path)
+
+    guids = []
+    for meta_path in expected_meta_files:
+        match = re.search(
+            r"^guid: ([0-9a-f]{32})$",
+            meta_path.read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        )
+        assert match is not None, f"invalid Unity GUID in {meta_path}"
+        guids.append(match.group(1))
+
+    assert len(guids) == len(set(guids))
+
+
+def test_generated_validation_scene_is_retained() -> None:
+    scene = PROJECT / "Assets" / "Scenes" / "Validation.unity"
+
+    assert scene.is_file()
+    assert scene.with_name("Validation.unity.meta").is_file()
+    source = scene.read_text(encoding="utf-8")
+    for name in ("Main Camera", "Pet", "Front", "ThreeQuarter", "Side"):
+        assert f"m_Name: {name}" in source
+
+    component_names = (
+        "ActionRuntime",
+        "BackendClient",
+        "AutonomousLifeLoop",
+        "AvatarView",
+        "AvatarActionPresenter",
+        "ValidationAvatarPlaceholder",
+        "ValidationSceneController",
+    )
+    runtime = PROJECT / "Assets" / "PetCompanion" / "Runtime"
+    for component_name in component_names:
+        meta = (runtime / f"{component_name}.cs.meta").read_text(
+            encoding="utf-8"
+        )
+        guid = re.search(r"^guid: ([0-9a-f]{32})$", meta, re.MULTILINE)
+        assert guid is not None
+        assert source.count(f"guid: {guid.group(1)}") == 1
+        assert (
+            "m_EditorClassIdentifier: "
+            f"PetCompanion.Runtime::PetCompanion.Runtime.{component_name}"
+        ) in source
+
+    for renderer_field in ("front", "threeQuarter", "side"):
+        references = re.findall(
+            rf"^  {renderer_field}: \{{fileID: ([1-9][0-9]*)\}}$",
+            source,
+            flags=re.MULTILINE,
+        )
+        assert len(references) == 2
+        assert len(set(references)) == 1
+
+    for controller_field in ("runtime", "client", "view"):
+        assert re.search(
+            rf"^  {controller_field}: \{{fileID: [1-9][0-9]*\}}$",
+            source,
+            flags=re.MULTILINE,
+        )
 
 
 def test_editor_directory_has_nested_editor_only_assembly() -> None:
@@ -27,20 +133,30 @@ def test_editor_directory_has_nested_editor_only_assembly() -> None:
     assert assembly["autoReferenced"] is False
 
 
-def test_playmode_assembly_references_newtonsoft_json_directly() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "Tests"
-        / "PlayMode"
-        / "PetCompanion.PlayModeTests.asmdef"
-    )
+def test_runtime_assembly_does_not_name_a_nonexistent_newtonsoft_asmdef() -> None:
+    path = PROJECT / "Assets" / "PetCompanion.Runtime.asmdef"
 
     assembly = json.loads(path.read_text(encoding="utf-8"))
-    assert assembly["references"] == [
-        "PetCompanion.Runtime",
-        "Unity.Newtonsoft.Json",
-    ]
+    assert assembly["references"] == []
+
+
+def test_test_assemblies_reference_precompiled_dependencies() -> None:
+    for mode in ("EditMode", "PlayMode"):
+        path = (
+            PROJECT
+            / "Assets"
+            / "Tests"
+            / mode
+            / f"PetCompanion.{mode}Tests.asmdef"
+        )
+
+        assembly = json.loads(path.read_text(encoding="utf-8"))
+        assert assembly["references"] == ["PetCompanion.Runtime"]
+        assert assembly["overrideReferences"] is True
+        assert assembly["precompiledReferences"] == [
+            "Newtonsoft.Json.dll",
+            "nunit.framework.dll",
+        ]
 
 
 def test_validation_scene_generator_declares_required_hierarchy() -> None:

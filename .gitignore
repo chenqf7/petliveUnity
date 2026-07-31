@@ -7,9 +7,11 @@ outputs/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.DS_Store
 artifacts/*
 !artifacts/.gitkeep
 clients/unity/PetCompanion/Library/
 clients/unity/PetCompanion/Logs/
 clients/unity/PetCompanion/Temp/
 clients/unity/PetCompanion/TestResults/
+clients/unity/PetCompanion/UserSettings/

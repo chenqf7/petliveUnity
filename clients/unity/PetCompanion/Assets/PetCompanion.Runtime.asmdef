@@ -1,8 +1,6 @@
 {
   "name": "PetCompanion.Runtime",
   "rootNamespace": "PetCompanion",
-  "references": [
-    "Unity.Newtonsoft.Json"
-  ],
+  "references": [],
   "autoReferenced": true
 }
