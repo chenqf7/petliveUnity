@@ -2,6 +2,6 @@
 {"id":1,"result":{"thread":{"id":"thread-fixture-structured"}}}
 {"id":2,"method":"turn/start","params":{"threadId":"thread-fixture-structured","input":[{"type":"text","text":"synthetic fixture prompt"}],"outputSchema":{"type":"object"}}}
 {"method":"turn/started","params":{"threadId":"thread-fixture-structured","turn":{"id":"turn-fixture-structured"}}}
-{"method":"item/completed","params":{"threadId":"thread-fixture-structured","turnId":"turn-fixture-structured","item":{"id":"item-fixture-structured","type":"agent_message","text":"{\"ok\":true}"}}}
+{"method":"item/completed","params":{"threadId":"thread-fixture-structured","turnId":"turn-fixture-structured","item":{"id":"item-fixture-structured","type":"agentMessage","text":"{\"ok\":true}","phase":"final_answer"}}}
 {"method":"turn/completed","params":{"threadId":"thread-fixture-structured","turnId":"turn-fixture-structured","turn":{"status":"completed"}}}
 {"id":2,"result":{"turn":{"id":"turn-fixture-structured"}}}

@@ -2,6 +2,6 @@
 {"id":1,"result":{"thread":{"id":"thread-fixture-image"}}}
 {"id":2,"method":"turn/start","params":{"threadId":"thread-fixture-image","input":[{"type":"text","text":"synthetic image fixture prompt"}]}}
 {"method":"turn/started","params":{"threadId":"thread-fixture-image","turn":{"id":"turn-fixture-image"}}}
-{"method":"item/completed","params":{"threadId":"thread-fixture-image","turnId":"turn-fixture-image","item":{"id":"item-fixture-image","type":"generated_image","path":"/tmp/petlive-fixture/generated.png"}}}
+{"method":"item/completed","params":{"threadId":"thread-fixture-image","turnId":"turn-fixture-image","item":{"id":"item-fixture-image","type":"imageGeneration","status":"completed","result":"QUFBQQ==","savedPath":"/tmp/petlive-fixture/generated.png"}}}
 {"method":"turn/completed","params":{"threadId":"thread-fixture-image","turnId":"turn-fixture-image","turn":{"status":"completed"}}}
 {"id":2,"result":{"turn":{"id":"turn-fixture-image"}}}

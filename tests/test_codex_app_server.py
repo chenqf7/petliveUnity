@@ -148,9 +148,16 @@ async def test_one_mib_base64_notification_crosses_reader_intact() -> None:
             timeout_seconds=2,
         )
         event = await subscription.next_event(timeout_seconds=1)
-        assert response == {"threadId": "thread-image", "turnId": "turn-image"}
+        assert response == {"turn": {"id": "turn-image"}}
         assert event["method"] == "item/completed"
-        assert event["params"]["item"]["image"] == "A" * MIB
+        item = event["params"]["item"]
+        assert item["id"] == "item-fixture-image"
+        assert item["type"] == "imageGeneration"
+        assert item["status"] == "completed"
+        assert item["result"] == "A" * MIB
+        assert len(item["result"]) == MIB
+        assert item["savedPath"] == "/tmp/petlive-fixture/generated.png"
+        assert "image" not in item
     finally:
         await client.close()
 
@@ -181,3 +188,39 @@ def test_wire_fixtures_are_jsonl_without_machine_specific_paths() -> None:
         assert all(isinstance(json.loads(line), dict) for line in text.splitlines())
         assert "/tmp/petlive-fixture" in text
         assert "/Users/" not in text
+
+
+def test_structured_fixture_uses_cli_0146_agent_message_shape() -> None:
+    messages = [
+        json.loads(line)
+        for line in Path("tests/fixtures/codex_app_server/structured-turn.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    item = next(message for message in messages if message.get("method") == "item/completed")[
+        "params"
+    ]["item"]
+
+    assert item == {
+        "id": "item-fixture-structured",
+        "type": "agentMessage",
+        "text": '{"ok":true}',
+        "phase": "final_answer",
+    }
+
+
+def test_image_fixture_uses_cli_0146_image_generation_shape() -> None:
+    messages = [
+        json.loads(line)
+        for line in Path("tests/fixtures/codex_app_server/image-turn.jsonl").read_text().splitlines()
+    ]
+    item = next(message for message in messages if message.get("method") == "item/completed")[
+        "params"
+    ]["item"]
+
+    assert item["id"] == "item-fixture-image"
+    assert item["type"] == "imageGeneration"
+    assert item["status"] == "completed"
+    assert item["result"] == "QUFBQQ=="
+    assert item["savedPath"] == "/tmp/petlive-fixture/generated.png"
+    assert "path" not in item

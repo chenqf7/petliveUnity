@@ -86,11 +86,17 @@ def _handle_image(message: dict[str, Any]) -> None:
             "params": {
                 "threadId": thread_id,
                 "turnId": turn_id,
-                "item": {"type": "generated_image", "image": "A" * (1024 * 1024)},
+                "item": {
+                    "id": "item-fixture-image",
+                    "type": "imageGeneration",
+                    "status": "completed",
+                    "result": "A" * (1024 * 1024),
+                    "savedPath": "/tmp/petlive-fixture/generated.png",
+                },
             },
         }
     )
-    _result(message, {"threadId": thread_id, "turnId": turn_id})
+    _result(message, {"turn": {"id": turn_id}})
 
 
 def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
@@ -137,7 +143,13 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
                     "params": {
                         "threadId": event_thread,
                         "turnId": turn_id,
-                        "item": {"type": "generated_image", "path": f"/tmp/petlive-fixture/{index}.png"},
+                        "item": {
+                            "id": f"item-fixture-image-{index}",
+                            "type": "imageGeneration",
+                            "status": "completed",
+                            "result": "QUFBQQ==",
+                            "savedPath": f"/tmp/petlive-fixture/{index}.png",
+                        },
                     },
                 }
             )
