@@ -46,7 +46,15 @@ def _raise_if_output_exists(output_path: Path | None) -> None:
         else:
             raise FileExistsError("behavior output already exists")
 
-        canonical = output_path.resolve(strict=False)
+        if output_path.name in {"", ".", ".."}:
+            raise ValueError("behavior output path is unsafe")
+        canonical = output_path.parent.resolve(strict=False) / output_path.name
+        try:
+            canonical.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("behavior output already exists")
         ancestor = canonical.parent
         while True:
             try:

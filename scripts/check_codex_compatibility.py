@@ -55,7 +55,15 @@ def _canonical_new_output(path: Path) -> Path:
         else:
             raise FileExistsError("compatibility output already exists")
 
-        canonical = path.resolve(strict=False)
+        if path.name in {"", ".", ".."}:
+            raise ValueError("compatibility output paths are unsafe")
+        canonical = path.parent.resolve(strict=False) / path.name
+        try:
+            canonical.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("compatibility output already exists")
         ancestor = canonical.parent
         while True:
             try:

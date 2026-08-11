@@ -348,6 +348,56 @@ async def test_compatibility_cli_rejects_non_directory_parent_before_settings_cr
     assert parent_file.read_bytes() == b"keep"
 
 
+@pytest.mark.asyncio
+async def test_compatibility_cli_rejects_existing_canonical_leaf_before_settings_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    existing = tmp_path / "keep"
+    existing.write_bytes(b"keep")
+    output = tmp_path / "missing" / ".." / "keep"
+
+    def unexpected_settings() -> object:
+        raise AssertionError("settings must not be created")
+
+    def unexpected_runtime(_settings: object) -> object:
+        raise AssertionError("runtime must not be created")
+
+    monkeypatch.setattr(module, "Settings", unexpected_settings)
+    monkeypatch.setattr(module, "create_codex_runtime", unexpected_runtime)
+
+    with pytest.raises(
+        FileExistsError,
+        match="^compatibility output already exists$",
+    ) as raised:
+        await module._run_cli(output, tmp_path / "smoke.png")
+
+    assert str(tmp_path) not in str(raised.value)
+    assert existing.read_bytes() == b"keep"
+    assert not output.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_compatibility_preserves_dangling_leaf_symlink_rejection(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    runtime = FakeCompatibilityRuntime()
+    output = tmp_path / "dangling"
+    output.symlink_to(tmp_path / "missing")
+
+    with pytest.raises(
+        FileExistsError,
+        match="^compatibility output already exists$",
+    ):
+        await module.check_runtime(runtime, output, tmp_path / "smoke.png")
+
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert output.is_symlink()
+
+
 def test_compatibility_health_uses_runtime_state_value_equality() -> None:
     module = _load_script()
     health = FakeCompatibilityRuntime().health()

@@ -216,6 +216,62 @@ async def test_bakeoff_cli_rejects_unsafe_parent_before_settings_or_runtime_crea
 
 
 @pytest.mark.asyncio
+async def test_bakeoff_cli_rejects_existing_canonical_leaf_before_settings_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    existing = tmp_path / "keep"
+    existing.write_bytes(b"keep")
+    output = tmp_path / "missing" / ".." / "keep"
+
+    def unexpected_settings() -> object:
+        raise AssertionError("settings must not be created")
+
+    def unexpected_runtime(_settings: object) -> object:
+        raise AssertionError("runtime must not be created")
+
+    monkeypatch.setattr(run_director_bakeoff, "Settings", unexpected_settings)
+    monkeypatch.setattr(
+        run_director_bakeoff,
+        "create_codex_runtime",
+        unexpected_runtime,
+    )
+
+    with pytest.raises(
+        FileExistsError,
+        match="^behavior output already exists$",
+    ) as raised:
+        await run_director_bakeoff._run_cli(output)
+
+    assert str(tmp_path) not in str(raised.value)
+    assert existing.read_bytes() == b"keep"
+    assert not output.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_bakeoff_preserves_dangling_leaf_symlink_rejection(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "dangling"
+    output.symlink_to(tmp_path / "missing")
+    runtime = FakeRuntime()
+
+    with pytest.raises(
+        FileExistsError,
+        match="^behavior output already exists$",
+    ):
+        await run_director_bakeoff.run_bakeoff(
+            runtime,
+            Settings(_env_file=None),
+            output,
+        )
+
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert output.is_symlink()
+
+
+@pytest.mark.asyncio
 async def test_bakeoff_failure_closes_runtime_without_partial_output(
     tmp_path: Path,
 ) -> None:
