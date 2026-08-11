@@ -29,6 +29,8 @@ SCENARIOS = (
     "server-request-error",
     "server-request-hang",
     "server-request-policy",
+    "fixture-structured",
+    "fixture-image",
 )
 
 
@@ -112,7 +114,8 @@ def _handle_image(message: dict[str, Any]) -> None:
             "method": "turn/completed",
             "params": {
                 "threadId": thread_id,
-                "turn": {"id": turn_id, "status": "completed", "items": []},
+                "turnId": turn_id,
+                "turn": {"status": "completed"},
             },
         }
     )
@@ -199,17 +202,17 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
                     },
                 }
             )
-        completion = {
-            "id": turn_id,
-            "status": "failed" if scenario == "failed-turn" else "completed",
-            "items": [],
-        }
+        completion = {"status": "failed" if scenario == "failed-turn" else "completed"}
         if scenario == "failed-turn":
             completion["error"] = "synthetic failure"
         _emit(
             {
                 "method": "turn/completed",
-                "params": {"threadId": event_thread, "turn": completion},
+                "params": {
+                    "threadId": event_thread,
+                    "turnId": turn_id,
+                    "turn": completion,
+                },
             }
         )
     _result(message, {"turn": {"id": turn_id}})
@@ -223,6 +226,14 @@ def main() -> int:
     args = parser.parse_args()
     pending: list[dict[str, Any]] = []
     trigger_id: int | None = None
+    fixture_messages: list[dict[str, Any]] | None = None
+
+    if args.scenario.startswith("fixture-"):
+        fixture_name = args.scenario.removeprefix("fixture-") + "-turn.jsonl"
+        fixture_path = Path(__file__).parents[1] / "fixtures" / "codex_app_server" / fixture_name
+        fixture_messages = [
+            json.loads(line) for line in fixture_path.read_text(encoding="utf-8").splitlines()
+        ]
 
     if args.scenario == "ignore-interrupt":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -230,6 +241,14 @@ def main() -> int:
     for raw_line in sys.stdin.buffer:
         message = json.loads(raw_line)
         _capture(args.capture, message)
+
+        if fixture_messages is not None:
+            if message.get("method") == "thread/start":
+                _emit(fixture_messages[1])
+            elif message.get("method") == "turn/start":
+                for fixture_message in fixture_messages[3:]:
+                    _emit(fixture_message)
+            continue
 
         if args.scenario.startswith("server-request-"):
             method = message.get("method")

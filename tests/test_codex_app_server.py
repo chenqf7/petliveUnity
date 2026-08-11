@@ -376,8 +376,59 @@ def terminal_event(
     turn["items"] = [] if items is None else items
     return {
         "method": "turn/completed",
-        "params": {"threadId": thread_id, "turn": turn},
+        "params": {"threadId": thread_id, "turnId": turn_id, "turn": turn},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "thread_id", "turn_id", "allowed_type", "expected_item_id"),
+    [
+        (
+            "fixture-structured",
+            "thread-fixture-structured",
+            "turn-fixture-structured",
+            "agentMessage",
+            "item-fixture-structured",
+        ),
+        (
+            "fixture-image",
+            "thread-fixture-image",
+            "turn-fixture-image",
+            "imageGeneration",
+            "item-fixture-image",
+        ),
+    ],
+)
+async def test_cli_0146_fixture_replay_routes_authoritative_terminal(
+    scenario: str,
+    thread_id: str,
+    turn_id: str,
+    allowed_type: str,
+    expected_item_id: str,
+) -> None:
+    client = await spawn_fake(scenario)
+    try:
+        thread_response = await client.request("thread/start", {}, timeout_seconds=0.5)
+        assert thread_response == {"thread": {"id": thread_id}}
+        subscription = client.register_turn(thread_id)
+        try:
+            turn_response = await client.request("turn/start", {}, timeout_seconds=0.5)
+            assert turn_response == {"turn": {"id": turn_id}}
+            subscription.bind_turn_id(turn_response["turn"]["id"])
+
+            completed = await subscription.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={allowed_type}
+            )
+            assert completed.thread_id == thread_id
+            assert completed.turn_id == turn_id
+            assert [item["id"] for item in completed.completed_items] == [
+                expected_item_id
+            ]
+        finally:
+            subscription.close()
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -625,6 +676,35 @@ async def test_terminal_embedded_item_is_validated_against_allowlist() -> None:
         with pytest.raises(CodexProtocolError, match="commandExecution"):
             await subscription.wait_completed(
                 timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_optional_terminal_turn_id_must_match_params_and_binding() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-optional-turn-id")
+    subscription.bind_turn_id("turn-optional-turn-id")
+    try:
+        client._route_message(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thread-optional-turn-id",
+                    "turnId": "turn-optional-turn-id",
+                    "turn": {
+                        "id": "turn-conflicting-id",
+                        "status": "completed",
+                    },
+                },
+            }
+        )
+
+        with pytest.raises(CodexProtocolError, match="wrong turn ID"):
+            await subscription.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
             )
     finally:
         subscription.close()
@@ -941,6 +1021,34 @@ async def test_wait_remains_claimed_after_cancellation() -> None:
             await subscription.wait_completed(
                 timeout_seconds=0.1, allowed_item_types={"agentMessage"}
             )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_prebind_policy_turn_tracking_is_bounded() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-policy-bound")
+    try:
+        for index in range(257):
+            client._route_message(
+                {
+                    "id": 80_000 + index,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "threadId": "thread-policy-bound",
+                        "turnId": f"turn-untrusted-{index}",
+                    },
+                }
+            )
+        subscription.bind_turn_id("turn-policy-bound")
+
+        with pytest.raises(CodexProtocolError, match="256"):
+            await subscription.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            )
+        assert len(subscription._pending_policy_turn_ids) <= 256
     finally:
         subscription.close()
         await client.close()

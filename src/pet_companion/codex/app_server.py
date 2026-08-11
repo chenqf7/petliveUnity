@@ -119,18 +119,29 @@ class TurnSubscription:
                     completed_items.append(item)
                 continue
 
+            turn_id = params.get("turnId")
+            if not isinstance(turn_id, str) or not turn_id:
+                raise CodexProtocolError("Codex completed turn ID must be a non-empty string")
+            if turn_id != self._turn_id:
+                raise CodexProtocolError("Codex completed event has the wrong turn ID")
             turn = params.get("turn")
-            turn_id = self._validate_turn_id(turn)
             if not isinstance(turn, dict):
                 raise CodexProtocolError("Malformed Codex completed turn")
+            if "id" in turn:
+                optional_turn_id = turn["id"]
+                if not isinstance(optional_turn_id, str):
+                    raise CodexProtocolError("Codex optional turn ID must be a string")
+                if optional_turn_id != turn_id:
+                    raise CodexProtocolError("Codex completed turn has the wrong turn ID")
             status = turn.get("status")
             if not isinstance(status, str):
                 raise CodexProtocolError("Codex completed turn status must be a string")
-            embedded_items = turn.get("items")
-            if not isinstance(embedded_items, list):
-                raise CodexProtocolError("Codex completed turn items must be an array")
-            for embedded_item in embedded_items:
-                self._validate_item(embedded_item, allowed_item_types)
+            if "items" in turn:
+                embedded_items = turn["items"]
+                if not isinstance(embedded_items, list):
+                    raise CodexProtocolError("Codex completed turn items must be an array")
+                for embedded_item in embedded_items:
+                    self._validate_item(embedded_item, allowed_item_types)
             if status != "completed":
                 raise CodexProtocolError(
                     f"Codex turn ended without business success: {status}"
@@ -189,7 +200,7 @@ class TurnSubscription:
         if not isinstance(params, dict):
             return None
         method = event.get("method")
-        if method in {"turn/started", "turn/completed"}:
+        if method == "turn/started":
             turn = params.get("turn")
             if not isinstance(turn, dict):
                 return None
@@ -218,6 +229,15 @@ class TurnSubscription:
             return
         turn_id = self._event_turn_id(request)
         if self._turn_id is None:
+            if turn_id in self._pending_policy_turn_ids:
+                return
+            if len(self._pending_policy_turn_ids) >= 256:
+                self._fail(
+                    CodexProtocolError(
+                        "Codex turn exceeded 256 pending server policy requests"
+                    )
+                )
+                return
             self._pending_policy_turn_ids.add(turn_id)
             return
         if turn_id is not None and turn_id != self._turn_id:
