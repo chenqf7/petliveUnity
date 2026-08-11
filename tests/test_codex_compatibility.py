@@ -471,6 +471,107 @@ async def test_compatibility_rolls_back_its_image_on_report_publish_race(
     assert capsys.readouterr().out == '{"category":"unsafe_output","status":"failed"}\n'
 
 
+@pytest.mark.asyncio
+async def test_compatibility_does_not_need_target_metadata_after_successful_link(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _load_script()
+    runtime = FakeCompatibilityRuntime()
+    output = tmp_path / "compatibility.json"
+    image_output = tmp_path / "smoke.png"
+    original_lstat = module.Path.lstat
+
+    def fail_published_target_lstat(path: Path) -> object:
+        if path in {output, image_output} and path.exists():
+            raise PermissionError("private-token-/private/path")
+        return original_lstat(path)
+
+    monkeypatch.setattr(module.Path, "lstat", fail_published_target_lstat)
+
+    exit_code = await module.check_runtime(runtime, output, image_output)
+
+    assert exit_code == 0
+    assert output.is_file()
+    assert image_output.read_bytes() == runtime.image_payload
+    stdout = capsys.readouterr().out
+    assert stdout == '{"status":"passed"}\n'
+    assert "private-token" not in stdout
+    assert "/private/path" not in stdout
+
+
+def test_compatibility_publication_keeps_competitor_replacing_our_first_link(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    output = tmp_path / "compatibility.json"
+    image_output = tmp_path / "smoke.png"
+    original_link = module.os.link
+    link_calls = 0
+
+    def replace_first_then_fail_second(
+        source: Path,
+        target: Path,
+        *,
+        follow_symlinks: bool,
+    ) -> None:
+        nonlocal link_calls
+        link_calls += 1
+        if link_calls == 2:
+            image_output.unlink()
+            image_output.write_bytes(b"competitor")
+            raise FileExistsError
+        original_link(source, target, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(module.os, "link", replace_first_then_fail_second)
+
+    with pytest.raises(FileExistsError):
+        module._publish_outputs_no_replace(
+            output,
+            b"{}\n",
+            image_output,
+            _png(),
+        )
+
+    assert not output.exists()
+    assert image_output.read_bytes() == b"competitor"
+
+
+def test_compatibility_cleans_first_staging_dir_when_second_creation_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    output = tmp_path / "compatibility.json"
+    image_output = tmp_path / "smoke.png"
+    original_mkdtemp = module.tempfile.mkdtemp
+    created: list[Path] = []
+
+    def fail_second_mkdtemp(**kwargs: object) -> str:
+        if created:
+            raise RuntimeError("private-token-/private/path")
+        result = original_mkdtemp(**kwargs)
+        created.append(Path(result))
+        return result
+
+    monkeypatch.setattr(module.tempfile, "mkdtemp", fail_second_mkdtemp)
+
+    with pytest.raises(RuntimeError, match="private-token"):
+        module._publish_outputs_no_replace(
+            output,
+            b"{}\n",
+            image_output,
+            _png(),
+        )
+
+    assert len(created) == 1
+    assert not created[0].exists()
+    assert not output.exists()
+    assert not image_output.exists()
+
+
 def _runtime() -> CodexRuntime:
     return CodexRuntime(
         command="codex",

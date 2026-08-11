@@ -152,27 +152,34 @@ def _publish_outputs_no_replace(
     _raise_if_output_exists(output_path, image_output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     image_output_path.parent.mkdir(parents=True, exist_ok=True)
-    report_staging_dir = Path(
-        tempfile.mkdtemp(prefix=f".{output_path.name}-staging-", dir=output_path.parent)
-    )
-    image_staging_dir = Path(
-        tempfile.mkdtemp(
-            prefix=f".{image_output_path.name}-staging-",
-            dir=image_output_path.parent,
-        )
-    )
-    report_staging = report_staging_dir / output_path.name
-    image_staging = image_staging_dir / image_output_path.name
+    report_staging_dir: Path | None = None
+    image_staging_dir: Path | None = None
     published_image: os.stat_result | None = None
     published_report: os.stat_result | None = None
     try:
+        report_staging_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output_path.name}-staging-",
+                dir=output_path.parent,
+            )
+        )
+        image_staging_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f".{image_output_path.name}-staging-",
+                dir=image_output_path.parent,
+            )
+        )
+        report_staging = report_staging_dir / output_path.name
+        image_staging = image_staging_dir / image_output_path.name
         _write_staging_file(report_staging, report_bytes)
         _write_staging_file(image_staging, image_bytes)
+        report_identity = report_staging.lstat()
+        image_identity = image_staging.lstat()
         _raise_if_output_exists(output_path, image_output_path)
         os.link(image_staging, image_output_path, follow_symlinks=False)
-        published_image = image_output_path.lstat()
+        published_image = image_identity
         os.link(report_staging, output_path, follow_symlinks=False)
-        published_report = output_path.lstat()
+        published_report = report_identity
     except Exception:
         if published_report is not None:
             _unlink_if_same(output_path, published_report)
@@ -180,8 +187,10 @@ def _publish_outputs_no_replace(
             _unlink_if_same(image_output_path, published_image)
         raise
     finally:
-        shutil.rmtree(report_staging_dir, ignore_errors=True)
-        shutil.rmtree(image_staging_dir, ignore_errors=True)
+        if report_staging_dir is not None:
+            shutil.rmtree(report_staging_dir, ignore_errors=True)
+        if image_staging_dir is not None:
+            shutil.rmtree(image_staging_dir, ignore_errors=True)
 
 
 def _failure(category: str) -> int:
