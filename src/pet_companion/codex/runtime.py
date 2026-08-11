@@ -295,7 +295,7 @@ class CodexRuntime:
         self._retire_count = 0
 
     async def start(self) -> None:
-        if self._state not in {RuntimeState.STOPPED, RuntimeState.STARTING}:
+        if self._state in {RuntimeState.READY, RuntimeState.DEGRADED}:
             return
         async with self._lifecycle_lock:
             if self._state is not RuntimeState.STOPPED:
@@ -377,20 +377,24 @@ class CodexRuntime:
                     error_category="skills_probe_failed",
                 )
                 self._imagegen_skill = self._validate_imagegen_skill(skills)
-            except asyncio.CancelledError:
-                retired = await self._retire(client)
-                self._state = RuntimeState.DEGRADED
-                self._last_error = "startup_cancelled" if retired else "shutdown_failed"
-                raise
+            except asyncio.CancelledError as exc:
+                cleanup_cancellation = await self._finalize_failed_start(
+                    client, "startup_cancelled"
+                )
+                raise cleanup_cancellation or exc
             except _StartupFailure as exc:
-                retired = await self._retire(client)
-                self._state = RuntimeState.DEGRADED
-                self._last_error = exc.category if retired else "shutdown_failed"
+                cleanup_cancellation = await self._finalize_failed_start(
+                    client, exc.category
+                )
+                if cleanup_cancellation is not None:
+                    raise cleanup_cancellation
                 return
             except Exception:  # noqa: BLE001 - startup must degrade without leaking details
-                retired = await self._retire(client)
-                self._state = RuntimeState.DEGRADED
-                self._last_error = "startup_failed" if retired else "shutdown_failed"
+                cleanup_cancellation = await self._finalize_failed_start(
+                    client, "startup_failed"
+                )
+                if cleanup_cancellation is not None:
+                    raise cleanup_cancellation
                 return
 
             self._state = RuntimeState.READY
@@ -460,6 +464,23 @@ class CodexRuntime:
             raise
         except Exception as exc:
             raise _StartupFailure(error_category) from exc
+
+    async def _finalize_failed_start(
+        self,
+        client: _RuntimeClient | None,
+        error_category: str,
+    ) -> asyncio.CancelledError | None:
+        cancellation: asyncio.CancelledError | None = None
+        retired = False
+        try:
+            retired = await self._retire(client)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            retired = self._client is not client
+        self._state = RuntimeState.DEGRADED
+        self._initialized_at = None
+        self._last_error = error_category if retired else "shutdown_failed"
+        return cancellation
 
     def _remaining(self, deadline: float) -> float:
         remaining = deadline - self._monotonic()

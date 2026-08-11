@@ -760,6 +760,82 @@ class _BlockingCloseClient(_RecordingClient):
         await super().close()
 
 
+class _ProbeFailureCloseClient(_RecordingClient):
+    def __init__(
+        self,
+        events: list[tuple[object, ...]],
+        *,
+        probe_cwd: Path,
+        cleanup_fails: bool,
+    ) -> None:
+        super().__init__(
+            events,
+            probe_cwd=probe_cwd,
+            overrides={
+                "account/read": RuntimeError(
+                    "person@example.invalid /Users/private probe secret"
+                )
+            },
+        )
+        self.cleanup_fails = cleanup_fails
+        self.close_started = asyncio.Event()
+        self.release_close = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_started.set()
+        await self.release_close.wait()
+        if self.cleanup_fails:
+            raise RuntimeError("/Users/private cleanup secret")
+        await super().close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cleanup_fails", "expected_error", "expected_retire_count"),
+    [
+        (False, "account_probe_failed", 1),
+        (True, "shutdown_failed", 0),
+    ],
+)
+async def test_cancellation_during_probe_failure_cleanup_finalizes_degraded_state(
+    tmp_path: Path,
+    cleanup_fails: bool,
+    expected_error: str,
+    expected_retire_count: int,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _ProbeFailureCloseClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        cleanup_fails=cleanup_fails,
+    )
+    runtime = _runtime_with_client(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    start_task = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(client.close_started.wait(), timeout=1)
+
+    start_task.cancel()
+    await asyncio.sleep(0)
+    cancelled_before_cleanup = start_task.done()
+    client.release_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    health = runtime.health()
+    assert not cancelled_before_cleanup
+    assert health.state is RuntimeState.DEGRADED
+    assert health.initialized_at is None
+    assert health.last_error == expected_error
+    assert health.retire_count == expected_retire_count
+    assert "person@example.invalid" not in repr((health, runtime.__dict__))
+    assert "/Users/private" not in repr((health, runtime.__dict__))
+    if cleanup_fails:
+        client.cleanup_fails = False
+        await runtime.close()
+    assert client.close_count == 1
+
+
 @pytest.mark.asyncio
 async def test_close_cancellation_propagates_only_after_cleanup_finishes(
     tmp_path: Path,
@@ -806,6 +882,43 @@ async def test_concurrent_close_waits_for_the_single_active_transition(tmp_path:
     assert runtime.health().state is RuntimeState.STOPPED
     assert runtime.health().retire_count == 1
     assert client.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_start_during_stopping_waits_then_starts_one_new_generation(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    clients = [
+        _BlockingCloseClient(events, probe_cwd=tmp_path.resolve()),
+        _RecordingClient(events, probe_cwd=tmp_path.resolve()),
+    ]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _runtime_with_client(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    close_task = asyncio.create_task(runtime.close())
+    await asyncio.wait_for(clients[0].close_started.wait(), timeout=1)
+    restart_task = asyncio.create_task(runtime.start())
+    await asyncio.sleep(0)
+
+    restart_returned_early = restart_task.done()
+    clients[0].release_close.set()
+    await asyncio.gather(close_task, restart_task)
+
+    health = runtime.health()
+    assert not restart_returned_early
+    assert health.state is RuntimeState.READY
+    assert health.start_count == 2
+    assert health.retire_count == 1
+    assert factory_calls == 2
+    await runtime.close()
 
 
 class _RetryableCloseClient(_RecordingClient):
