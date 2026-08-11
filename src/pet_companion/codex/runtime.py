@@ -264,9 +264,13 @@ async def _run_version_command(
             return subprocess.CompletedProcess(
                 list(argv), returncode, stdout=stdout, stderr=stderr
             )
-    except BaseException:
+    except BaseException as original:
         cleanup = asyncio.create_task(_cleanup_version_command(process, tasks))
-        await _drain_cleanup_task(cleanup)
+        cleanup_cancellation = await _drain_cleanup_task(cleanup)
+        if cleanup_cancellation is not None and not isinstance(
+            original, asyncio.CancelledError
+        ):
+            raise cleanup_cancellation
         raise
 
 

@@ -1470,6 +1470,52 @@ async def test_repeated_cancellation_drains_version_process_cleanup(
     assert process.kill_count == 0
 
 
+class _OversizedVersionStream:
+    async def read(self, size: int) -> bytes:
+        return b"x" * size
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_failed_version_cleanup_takes_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    process = _CancellationBlockingVersionProcess()
+    process.stdout = _OversizedVersionStream()
+
+    async def create_process(*args: object, **kwargs: object) -> object:
+        return process
+
+    async def forbidden_client(**kwargs: object) -> _RecordingClient:
+        raise AssertionError("app-server must not spawn after a failed version probe")
+
+    monkeypatch.setattr(runtime_module.asyncio, "create_subprocess_exec", create_process)
+    runtime = runtime_module.CodexRuntime(
+        command="codex",
+        startup_timeout_seconds=5.0,
+        max_concurrent_turns=1,
+        probe_cwd=tmp_path.resolve(),
+        client_factory=forbidden_client,
+    )
+    start_task = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(process.reap_wait_started.wait(), timeout=1)
+
+    start_task.cancel()
+    await asyncio.sleep(0)
+    returned_before_reap = start_task.done()
+    process.release_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    health = runtime.health()
+    assert not returned_before_reap
+    assert process.returncode == -15
+    assert process.wait_count == 2
+    assert health.state is RuntimeState.DEGRADED
+    assert health.last_error == "startup_cancelled"
+    assert health.initialized_at is None
+
+
 class _ProcessLookupRaceProcess:
     def __init__(self, *, returncode: int | None) -> None:
         self.returncode = returncode
