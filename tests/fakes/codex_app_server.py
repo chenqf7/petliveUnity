@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 SCENARIOS = (
+    "healthy-lifecycle",
     "healthy-structured",
     "healthy-image",
     "response-out-of-order",
@@ -122,6 +123,44 @@ def _handle_image(message: dict[str, Any]) -> None:
     _result(message, {"turn": {"id": turn_id}})
 
 
+def _handle_lifecycle(message: dict[str, Any]) -> None:
+    method = message.get("method")
+    if method == "initialize":
+        _result(
+            message,
+            {"userAgent": "Codex Desktop/0.146.0 (Mac OS 15.5; arm64) desktop/1.0"},
+        )
+    elif method == "account/read":
+        _result(message, {"account": {}, "requiresOpenaiAuth": True})
+    elif method == "modelProvider/capabilities/read":
+        _result(
+            message,
+            {"imageGeneration": True, "namespaceTools": False, "webSearch": True},
+        )
+    elif method == "skills/list":
+        params = message.get("params")
+        cwds = params.get("cwds") if isinstance(params, dict) else None
+        data = []
+        if isinstance(cwds, list):
+            for cwd in cwds:
+                if not isinstance(cwd, str):
+                    continue
+                data.append(
+                    {
+                        "cwd": cwd,
+                        "errors": [],
+                        "skills": [
+                            {
+                                "name": "imagegen",
+                                "path": str(Path(cwd) / ".codex" / "skills" / "imagegen" / "SKILL.md"),
+                                "enabled": True,
+                            }
+                        ],
+                    }
+                )
+        _result(message, {"data": data})
+
+
 def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
     method = message.get("method")
     if not isinstance(method, str):
@@ -220,27 +259,37 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=SCENARIOS, required=True)
-    parser.add_argument("--capture", type=Path)
-    args = parser.parse_args()
+    cli_args = sys.argv[1:]
+    if cli_args == ["--version"]:
+        sys.stdout.write("codex-cli 0.146.0\n")
+        return 0
+    if cli_args == ["app-server", "--listen", "stdio://"]:
+        scenario = "healthy-lifecycle"
+        capture = None
+    else:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--scenario", choices=SCENARIOS, required=True)
+        parser.add_argument("--capture", type=Path)
+        args = parser.parse_args()
+        scenario = args.scenario
+        capture = args.capture
     pending: list[dict[str, Any]] = []
     trigger_id: int | None = None
     fixture_messages: list[dict[str, Any]] | None = None
 
-    if args.scenario.startswith("fixture-"):
-        fixture_name = args.scenario.removeprefix("fixture-") + "-turn.jsonl"
+    if scenario.startswith("fixture-"):
+        fixture_name = scenario.removeprefix("fixture-") + "-turn.jsonl"
         fixture_path = Path(__file__).parents[1] / "fixtures" / "codex_app_server" / fixture_name
         fixture_messages = [
             json.loads(line) for line in fixture_path.read_text(encoding="utf-8").splitlines()
         ]
 
-    if args.scenario == "ignore-interrupt":
+    if scenario == "ignore-interrupt":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     for raw_line in sys.stdin.buffer:
         message = json.loads(raw_line)
-        _capture(args.capture, message)
+        _capture(capture, message)
 
         if fixture_messages is not None:
             if message.get("method") == "thread/start":
@@ -250,11 +299,11 @@ def main() -> int:
                     _emit(fixture_message)
             continue
 
-        if args.scenario.startswith("server-request-"):
+        if scenario.startswith("server-request-"):
             method = message.get("method")
             if method == "trigger":
                 trigger_id = message["id"]
-                if args.scenario == "server-request-policy":
+                if scenario == "server-request-policy":
                     params = message.get("params", {})
                     request_method = params.get(
                         "requestMethod", "item/commandExecution/requestApproval"
@@ -276,31 +325,31 @@ def main() -> int:
                     "server-request-slow": "policy/slow",
                     "server-request-error": "policy/error",
                     "server-request-hang": "policy/hang",
-                }[args.scenario]
+                }[scenario]
                 _emit({"id": 70_000, "method": request_method, "params": {}})
-                if args.scenario in {"server-request-slow", "server-request-hang"}:
+                if scenario in {"server-request-slow", "server-request-hang"}:
                     _emit({"id": trigger_id, "result": {"triggered": True}})
-            elif args.scenario == "server-request-nested" and method == "nested/echo":
+            elif scenario == "server-request-nested" and method == "nested/echo":
                 _result(message, {"nested": True})
             elif method is None and message.get("id") == 70_000 and trigger_id is not None:
-                if args.scenario == "server-request-nested":
+                if scenario == "server-request-nested":
                     _emit({"id": trigger_id, "result": {"handlerResult": message.get("result")}})
-                elif args.scenario in {"server-request-error", "server-request-policy"}:
+                elif scenario in {"server-request-error", "server-request-policy"}:
                     _emit({"id": trigger_id, "result": {"handlerResponse": message}})
             continue
 
-        if args.scenario == "ignore-interrupt" and message.get("method") == "trigger-handler":
+        if scenario == "ignore-interrupt" and message.get("method") == "trigger-handler":
             _emit({"id": 70_000, "method": "policy/hang", "params": {}})
             continue
 
-        if args.scenario == "stdout-eof":
+        if scenario == "stdout-eof":
             return 0
-        if args.scenario == "malformed-jsonl":
+        if scenario == "malformed-jsonl":
             for malformed in (b"not-json\n", b"{]\n", b"null trailing\n"):
                 sys.stdout.buffer.write(malformed)
                 sys.stdout.buffer.flush()
             continue
-        if args.scenario == "response-out-of-order":
+        if scenario == "response-out-of-order":
             if "id" in message:
                 pending.append(message)
             if len(pending) == 2:
@@ -308,16 +357,19 @@ def main() -> int:
                     _result(request, {"sequence": request.get("params", {}).get("sequence")})
                 pending.clear()
             continue
-        if args.scenario == "healthy-structured":
+        if scenario == "healthy-lifecycle":
+            _handle_lifecycle(message)
+            continue
+        if scenario == "healthy-structured":
             _handle_healthy(message)
             continue
-        if args.scenario == "healthy-image":
+        if scenario == "healthy-image":
             _handle_image(message)
             continue
-        if not _handle_turn_scenario(args.scenario, message):
+        if not _handle_turn_scenario(scenario, message):
             return 23
 
-    if args.scenario in {"hang-thread-start", "hang-turn-start", "hang-turn", "ignore-interrupt"}:
+    if scenario in {"hang-thread-start", "hang-turn-start", "hang-turn", "ignore-interrupt"}:
         time.sleep(60)
     return 0
 
