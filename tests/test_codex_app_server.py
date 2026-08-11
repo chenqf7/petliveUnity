@@ -91,12 +91,14 @@ async def test_notify_omits_request_id(tmp_path: Path) -> None:
     client = await spawn_fake("healthy-structured", capture=capture)
     try:
         await client.notify("client/ready", {"prompt": "must not be captured"})
-        await asyncio.sleep(0.05)
+        barrier = await client.request("capture/barrier", {}, timeout_seconds=2)
     finally:
         await client.close()
 
     records = [json.loads(line) for line in capture.read_text().splitlines()]
-    assert records == [{"method": "client/ready"}]
+    assert barrier == {"method": "capture/barrier", "params": {}}
+    assert records[:-1] == [{"method": "client/ready"}]
+    assert records[-1] == {"method": "capture/barrier", "id": 1}
     assert "prompt" not in capture.read_text()
 
 
@@ -119,13 +121,18 @@ async def test_concurrent_writes_remain_complete_json_lines(tmp_path: Path) -> N
         await asyncio.gather(
             *(client.notify(f"notify/{index}", {"payload": "x" * 65_536}) for index in range(24))
         )
-        await asyncio.sleep(0.05)
+        barrier = await client.request("capture/barrier", {}, timeout_seconds=2)
     finally:
         await client.close()
 
     records = [json.loads(line) for line in capture.read_text().splitlines()]
-    assert {record["method"] for record in records} == {f"notify/{index}" for index in range(24)}
-    assert all(set(record) == {"method"} for record in records)
+    assert barrier == {"method": "capture/barrier", "params": {}}
+    assert len(records) == 25
+    assert {record["method"] for record in records[:-1]} == {
+        f"notify/{index}" for index in range(24)
+    }
+    assert all(set(record) == {"method"} for record in records[:-1])
+    assert records[-1] == {"method": "capture/barrier", "id": 1}
 
 
 @pytest.mark.asyncio
