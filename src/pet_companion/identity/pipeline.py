@@ -42,14 +42,14 @@ def _split_sheet(sheet_bytes: bytes) -> list[tuple[str, bytes, int, int]]:
     return panels
 
 
-def generate_avatar_views(
+async def generate_avatar_views(
     source: bytes,
     mime_type: str,
     provider: IdentityProvider,
     output_dir: Path,
 ) -> dict[str, object]:
     _raise_if_output_exists(output_dir)
-    sheet_bytes = provider.generate_sheet(source, mime_type)
+    sheet_bytes = await provider.generate_sheet(source, mime_type)
     panels = _split_sheet(sheet_bytes)
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
