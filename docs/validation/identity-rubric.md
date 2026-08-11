@@ -19,6 +19,17 @@ run independently and blind to the other reviewers' scores. Reviewers must not
 discuss or copy ratings before the CSV is complete, and the same person must
 not appear more than once for a run under a second name.
 
+Build one blind review packet only after the five artifact runs pass the
+artifact-only precheck. Give each reviewer their own numbered blank CSV and the
+five contact sheets labelled only `A` through `E`. Do not give any reviewer the
+blind map, another reviewer's file, or access to another reviewer's scores.
+Each reviewer completes only their own file and returns it independently.
+
+After all three reviewers have returned their completed files, the finalizer
+maps the blind candidate labels back to run IDs and recomputes `total` and
+`pass`. This normalization verifies format and arithmetic only: it cannot prove
+that the named reviewers are real people or that their work was independent.
+
 ## Scoring
 
 Score each criterion with an integer from 0 to 2:
