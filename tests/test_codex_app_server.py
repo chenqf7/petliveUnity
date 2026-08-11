@@ -592,7 +592,6 @@ async def test_only_completed_terminal_status_is_business_success(status: object
         terminal_event(turn_id=7),
         terminal_event(items={}),
         terminal_event(items=[{"id": "item-no-type"}]),
-        {"method": "turn/completed", "params": {"threadId": 7, "turn": {}}},
     ],
 )
 async def test_malformed_terminal_event_fails_closed(event: dict[str, object]) -> None:
@@ -684,7 +683,7 @@ async def test_matching_server_request_marks_policy_before_default_reply(
             return_exceptions=True,
         )
         assert isinstance(policy_failure, CodexProtocolError)
-        assert request_method in str(policy_failure)
+        assert str(policy_failure) == "Codex turn emitted a server policy request"
         assert response == {
             "handlerResponse": {
                 "id": 70_000,
@@ -694,6 +693,254 @@ async def test_matching_server_request_marks_policy_before_default_reply(
                 },
             }
         }
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_request_failure_outranks_already_queued_terminal() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-policy-priority")
+    subscription.bind_turn_id("turn-policy-priority")
+    try:
+        client._route_message(
+            terminal_event(
+                thread_id="thread-policy-priority",
+                turn_id="turn-policy-priority",
+            )
+        )
+        client._route_message(
+            {
+                "id": 70_001,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "thread-policy-priority",
+                    "turnId": "turn-policy-priority",
+                },
+            }
+        )
+
+        with pytest.raises(
+            CodexProtocolError,
+            match="^Codex turn emitted a server policy request$",
+        ):
+            await subscription.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wrong_turn_server_request_does_not_poison_subscription() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-policy-isolated")
+    subscription.bind_turn_id("turn-policy-isolated")
+    try:
+        client._route_message(
+            {
+                "id": 70_002,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": "thread-policy-isolated",
+                    "turnId": "turn-other",
+                },
+            }
+        )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-policy-isolated",
+                turn_id="turn-policy-isolated",
+            )
+        )
+
+        completed = await subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+        assert completed.turn_id == "turn-policy-isolated"
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unroutable_malformed_lifecycle_events_poison_no_subscription() -> None:
+    client = await spawn_fake("hang-turn")
+    first = client.register_turn("thread-malformed-first")
+    second = client.register_turn("thread-malformed-second")
+    first.bind_turn_id("turn-malformed-first")
+    second.bind_turn_id("turn-malformed-second")
+    try:
+        client._route_message({"method": "turn/completed", "params": []})
+        client._route_message(
+            {"method": "turn/completed", "params": {"threadId": 7, "turn": {}}}
+        )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-malformed-first",
+                turn_id="turn-malformed-first",
+            )
+        )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-malformed-second",
+                turn_id="turn-malformed-second",
+            )
+        )
+
+        completed_first, completed_second = await asyncio.gather(
+            first.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+            second.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+        )
+        assert completed_first.turn_id == "turn-malformed-first"
+        assert completed_second.turn_id == "turn-malformed-second"
+    finally:
+        first.close()
+        second.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_routable_malformed_event_fails_only_target_subscription() -> None:
+    client = await spawn_fake("hang-turn")
+    target = client.register_turn("thread-malformed-target")
+    other = client.register_turn("thread-malformed-other")
+    target.bind_turn_id("turn-malformed-target")
+    other.bind_turn_id("turn-malformed-other")
+    try:
+        client._route_message(
+            {
+                "method": "turn/completed",
+                "params": {"threadId": "thread-malformed-target"},
+            }
+        )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-malformed-other",
+                turn_id="turn-malformed-other",
+            )
+        )
+
+        target_result, other_result = await asyncio.gather(
+            target.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+            other.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+            return_exceptions=True,
+        )
+        assert isinstance(target_result, CodexProtocolError)
+        assert other_result.turn_id == "turn-malformed-other"
+    finally:
+        target.close()
+        other.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_and_sequential_duplicate_waits_are_rejected() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-single-consumer")
+    subscription.bind_turn_id("turn-single-consumer")
+    first_wait = asyncio.create_task(
+        subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+    )
+    await asyncio.sleep(0)
+    try:
+        with pytest.raises(CodexProtocolError, match="already been claimed"):
+            await asyncio.wait_for(
+                subscription.wait_completed(
+                    timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+                ),
+                timeout=0.1,
+            )
+        client._route_message(
+            item_event(
+                "item/completed",
+                thread_id="thread-single-consumer",
+                turn_id="turn-single-consumer",
+                item_id="item-first",
+            )
+        )
+        client._route_message(
+            item_event(
+                "item/completed",
+                thread_id="thread-single-consumer",
+                turn_id="turn-single-consumer",
+                item_id="item-second",
+            )
+        )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-single-consumer",
+                turn_id="turn-single-consumer",
+            )
+        )
+        completed = await first_wait
+        assert [item["id"] for item in completed.completed_items] == [
+            "item-first",
+            "item-second",
+        ]
+
+        with pytest.raises(CodexProtocolError, match="already been claimed"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        if not first_wait.done():
+            first_wait.cancel()
+            await asyncio.gather(first_wait, return_exceptions=True)
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_remains_claimed_after_timeout() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-timeout-claimed")
+    subscription.bind_turn_id("turn-timeout-claimed")
+    try:
+        with pytest.raises(TimeoutError):
+            await subscription.wait_completed(
+                timeout_seconds=0.01, allowed_item_types={"agentMessage"}
+            )
+        with pytest.raises(CodexProtocolError, match="already been claimed"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_remains_claimed_after_cancellation() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-cancelled-claimed")
+    subscription.bind_turn_id("turn-cancelled-claimed")
+    first_wait = asyncio.create_task(
+        subscription.wait_completed(
+            timeout_seconds=1, allowed_item_types={"agentMessage"}
+        )
+    )
+    await asyncio.sleep(0)
+    first_wait.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await first_wait
+        with pytest.raises(CodexProtocolError, match="already been claimed"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
     finally:
         subscription.close()
         await client.close()

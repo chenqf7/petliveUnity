@@ -50,6 +50,8 @@ class TurnSubscription:
         self._turn_id: str | None = None
         self._events: asyncio.Queue[_SubscriptionEntry] = asyncio.Queue(maxsize=256)
         self._failure: CodexAppServerError | None = None
+        self._pending_policy_turn_ids: set[str | None] = set()
+        self._wait_claimed = False
         self._closed = False
 
     def bind_turn_id(self, turn_id: str) -> None:
@@ -72,6 +74,9 @@ class TurnSubscription:
                 retained.append(entry)
         for entry in retained:
             self._events.put_nowait(entry)
+        if None in self._pending_policy_turn_ids or turn_id in self._pending_policy_turn_ids:
+            self._fail(CodexProtocolError("Codex turn emitted a server policy request"))
+        self._pending_policy_turn_ids.clear()
 
     async def wait_completed(
         self,
@@ -81,6 +86,9 @@ class TurnSubscription:
     ) -> CompletedTurn:
         if self._turn_id is None:
             raise CodexProtocolError("Codex turn subscription is not bound")
+        if self._wait_claimed:
+            raise CodexProtocolError("Codex turn subscription wait has already been claimed")
+        self._wait_claimed = True
 
         completed_items: list[JsonObject] = []
         loop = asyncio.get_running_loop()
@@ -94,9 +102,7 @@ class TurnSubscription:
                 "item/completed",
                 "turn/completed",
             }:
-                raise CodexProtocolError(
-                    f"Codex turn emitted a server policy request: {method}"
-                )
+                raise CodexProtocolError("Codex turn emitted a server policy request")
 
             params = entry.get("params")
             if not isinstance(params, dict) or params.get("threadId") != self._thread_id:
@@ -206,6 +212,17 @@ class TurnSubscription:
             self._fail(CodexProtocolError("Codex turn exceeded 256 queued lifecycle events"))
             return
         self._events.put_nowait(event)
+
+    def _publish_server_request(self, request: JsonObject) -> None:
+        if self._failure is not None or self._closed:
+            return
+        turn_id = self._event_turn_id(request)
+        if self._turn_id is None:
+            self._pending_policy_turn_ids.add(turn_id)
+            return
+        if turn_id is not None and turn_id != self._turn_id:
+            return
+        self._fail(CodexProtocolError("Codex turn emitted a server policy request"))
 
     def _fail(self, error: CodexAppServerError) -> None:
         if self._failure is None:
@@ -455,23 +472,12 @@ class CodexAppServerClient:
             return
         params = message.get("params")
         if not isinstance(params, dict):
-            self._fail_all_subscriptions(
-                CodexProtocolError("Malformed Codex lifecycle event parameters")
-            )
             return
         thread_id = params.get("threadId")
         if isinstance(thread_id, str):
             subscription = self._subscriptions.get(thread_id)
             if subscription is not None:
                 subscription._publish(message)
-        else:
-            self._fail_all_subscriptions(
-                CodexProtocolError("Codex lifecycle event thread ID must be a string")
-            )
-
-    def _fail_all_subscriptions(self, error: CodexAppServerError) -> None:
-        for subscription in tuple(self._subscriptions.values()):
-            subscription._fail(error)
 
     async def _handle_server_request(self, message: JsonObject) -> None:
         method = message["method"]
@@ -505,7 +511,7 @@ class CodexAppServerClient:
             if isinstance(thread_id, str):
                 subscription = self._subscriptions.get(thread_id)
                 if subscription is not None:
-                    subscription._publish(message)
+                    subscription._publish_server_request(message)
         task = asyncio.create_task(self._handle_server_request(message))
         self._server_request_tasks.add(task)
         task.add_done_callback(self._server_request_done)
