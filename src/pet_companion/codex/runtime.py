@@ -186,11 +186,12 @@ async def _read_bounded(
 
 async def _stop_version_process(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
+        await process.wait()
         return
     try:
         process.terminate()
     except ProcessLookupError:
-        return
+        pass
     try:
         await asyncio.wait_for(process.wait(), timeout=0.25)
     except TimeoutError:
@@ -199,6 +200,34 @@ async def _stop_version_process(process: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             pass
         await process.wait()
+
+
+async def _drain_cleanup_task(
+    cleanup: asyncio.Task[object],
+) -> asyncio.CancelledError | None:
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(cleanup)
+            return cancellation
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            current = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+
+
+async def _cleanup_version_command(
+    process: asyncio.subprocess.Process | None,
+    tasks: tuple[asyncio.Task[object], ...],
+) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if process is not None:
+        await _stop_version_process(process)
 
 
 async def _run_version_command(
@@ -236,13 +265,8 @@ async def _run_version_command(
                 list(argv), returncode, stdout=stdout, stderr=stderr
             )
     except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if process is not None:
-            await _stop_version_process(process)
+        cleanup = asyncio.create_task(_cleanup_version_command(process, tasks))
+        await _drain_cleanup_task(cleanup)
         raise
 
 
@@ -409,25 +433,23 @@ class CodexRuntime:
                 return
             self._state = RuntimeState.STOPPING
             self._generation += 1
-            supervisor = self._supervisor_task
-            self._supervisor_task = None
-            if supervisor is not None and not supervisor.done():
-                supervisor.cancel()
-                await asyncio.gather(supervisor, return_exceptions=True)
-            client = self._client
-            cancellation: asyncio.CancelledError | None = None
-            retired = False
-            try:
-                retired = await self._retire(client)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-                retired = self._client is not client
-            self._state = RuntimeState.STOPPED if retired else RuntimeState.DEGRADED
-            self._initialized_at = None
-            if not retired:
-                self._last_error = "shutdown_failed"
+            cleanup = asyncio.create_task(self._complete_close())
+            cancellation = await _drain_cleanup_task(cleanup)
             if cancellation is not None:
                 raise cancellation
+
+    async def _complete_close(self) -> None:
+        supervisor = self._supervisor_task
+        self._supervisor_task = None
+        if supervisor is not None and not supervisor.done():
+            supervisor.cancel()
+            await asyncio.gather(supervisor, return_exceptions=True)
+        client = self._client
+        retired = await self._retire(client)
+        self._state = RuntimeState.STOPPED if retired else RuntimeState.DEGRADED
+        self._initialized_at = None
+        if not retired:
+            self._last_error = "shutdown_failed"
 
     def health(self) -> RuntimeHealth:
         return RuntimeHealth(
@@ -628,7 +650,12 @@ class CodexRuntime:
         exit_category = "app_server_watch_failed"
         try:
             done, _ = await asyncio.wait(watchers, return_when=asyncio.FIRST_COMPLETED)
-            winner = next(iter(done))
+            winner = (
+                process_task
+                if process_task is not None and process_task in done
+                else transport_wait
+            )
+            assert winner is not None
             winner.result()
             exit_category = (
                 "app_server_transport_retired"

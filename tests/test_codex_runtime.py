@@ -1331,3 +1331,169 @@ async def test_ready_runtime_supervises_transport_retirement_while_child_is_aliv
     assert health.last_error == "app_server_transport_retired"
     assert health.retire_count == 1
     assert client._process.returncode is None
+
+
+class _CancellationBlockingProcess:
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.wait_started = asyncio.Event()
+        self.cancellation_cleanup_started = asyncio.Event()
+        self.release_cancellation_cleanup = asyncio.Event()
+
+    async def wait(self) -> int:
+        self.wait_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.cancellation_cleanup_started.set()
+            await self.release_cancellation_cleanup.wait()
+        return 0
+
+
+class _CancellationBlockingSupervisedClient(_RecordingClient):
+    def __init__(self, events: list[tuple[object, ...]], *, probe_cwd: Path) -> None:
+        super().__init__(events, probe_cwd=probe_cwd)
+        del self.process_alive
+        self._process = _CancellationBlockingProcess()
+
+
+@pytest.mark.asyncio
+async def test_close_cancellation_waits_for_supervisor_and_client_cleanup(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _CancellationBlockingSupervisedClient(
+        events, probe_cwd=tmp_path.resolve()
+    )
+    runtime = _runtime_with_client(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    await asyncio.wait_for(client._process.wait_started.wait(), timeout=1)
+    supervisor = runtime._supervisor_task
+    assert supervisor is not None
+    close_task = asyncio.create_task(runtime.close())
+    await asyncio.wait_for(
+        client._process.cancellation_cleanup_started.wait(), timeout=1
+    )
+
+    close_task.cancel()
+    await asyncio.sleep(0)
+    returned_before_supervisor_cleanup = close_task.done()
+    client._process.release_cancellation_cleanup.set()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    health = runtime.health()
+    assert not returned_before_supervisor_cleanup
+    assert supervisor.done()
+    assert runtime._supervisor_task is None
+    assert health.state is RuntimeState.STOPPED
+    assert not health.process_alive
+    assert health.retire_count == 1
+    assert client.close_count == 1
+
+
+class _BlockingVersionStream:
+    def __init__(self) -> None:
+        self.read_started = asyncio.Event()
+
+    async def read(self, size: int) -> bytes:
+        self.read_started.set()
+        await asyncio.Event().wait()
+        return b""
+
+
+class _CancellationBlockingVersionProcess:
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.stdout = _BlockingVersionStream()
+        self.stderr = _BlockingVersionStream()
+        self.initial_wait_started = asyncio.Event()
+        self.reap_wait_started = asyncio.Event()
+        self.release_reap = asyncio.Event()
+        self.wait_count = 0
+        self.terminate_count = 0
+        self.kill_count = 0
+
+    async def wait(self) -> int:
+        self.wait_count += 1
+        if self.wait_count == 1:
+            self.initial_wait_started.set()
+            await asyncio.Event().wait()
+        self.reap_wait_started.set()
+        await self.release_reap.wait()
+        self.returncode = -15
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminate_count += 1
+
+    def kill(self) -> None:
+        self.kill_count += 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_drains_version_process_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _CancellationBlockingVersionProcess()
+
+    async def create_process(*args: object, **kwargs: object) -> object:
+        return process
+
+    monkeypatch.setattr(runtime_module.asyncio, "create_subprocess_exec", create_process)
+    runner = asyncio.create_task(
+        runtime_module._run_version_command(
+            argv=["codex", "--version"],
+            env={"PATH": "/safe/bin"},
+            timeout_seconds=5,
+            max_output_bytes=256,
+        )
+    )
+    await asyncio.wait_for(process.initial_wait_started.wait(), timeout=1)
+
+    runner.cancel()
+    await asyncio.wait_for(process.reap_wait_started.wait(), timeout=1)
+    runner.cancel()
+    runner.cancel()
+    await asyncio.sleep(0)
+    returned_before_reap = runner.done()
+    process.release_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await runner
+
+    assert not returned_before_reap
+    assert process.returncode == -15
+    assert process.wait_count == 2
+    assert process.terminate_count == 1
+    assert process.kill_count == 0
+
+
+class _ProcessLookupRaceProcess:
+    def __init__(self, *, returncode: int | None) -> None:
+        self.returncode = returncode
+        self.wait_count = 0
+        self.terminate_count = 0
+
+    async def wait(self) -> int:
+        self.wait_count += 1
+        self.returncode = 0
+        return 0
+
+    def terminate(self) -> None:
+        self.terminate_count += 1
+        raise ProcessLookupError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode", [None, 0])
+async def test_version_cleanup_always_reaps_exit_and_process_lookup_races(
+    returncode: int | None,
+) -> None:
+    process = _ProcessLookupRaceProcess(returncode=returncode)
+
+    await runtime_module._stop_version_process(process)
+
+    assert process.wait_count == 1
+    assert process.terminate_count == (1 if returncode is None else 0)
