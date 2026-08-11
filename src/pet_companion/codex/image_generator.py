@@ -2,6 +2,7 @@ import asyncio
 import base64
 import binascii
 import os
+import shutil
 import stat
 import tempfile
 import warnings
@@ -25,6 +26,7 @@ _SOURCE_FORMATS = {
     "image/webp": "WEBP",
 }
 _GENERATED_FORMATS = frozenset(_SOURCE_FORMATS.values())
+_TaskRootIdentity = tuple[int, int, int, int]
 
 
 class CodexImageGenerator:
@@ -52,10 +54,8 @@ class CodexImageGenerator:
         failed = False
         try:
             normalized_source = self._normalize_source(source, mime_type)
-            with tempfile.TemporaryDirectory(
-                prefix="petlive-codex-image-"
-            ) as temporary_directory:
-                task_dir = Path(temporary_directory).resolve(strict=True)
+            task_dir, root_identity = self._create_task_directory()
+            try:
                 local_image: Path | None = None
                 if normalized_source is not None:
                     local_image = task_dir / "source.png"
@@ -78,10 +78,14 @@ class CodexImageGenerator:
                 if item.get("status") != "completed":
                     raise ValueError("image generation did not complete")
 
-                generated = self._read_saved_path(item.get("savedPath"), task_dir)
+                generated = self._read_saved_path(
+                    item.get("savedPath"), task_dir, root_identity
+                )
                 if generated is None:
                     generated = self._decode_base64(item.get("result"))
                 result = self._normalize_image(generated)
+            finally:
+                self._cleanup_task_directory(task_dir, root_identity)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - public boundary must discard private payloads
@@ -125,20 +129,30 @@ class CodexImageGenerator:
             raise ValueError("invalid image result size")
         return decoded
 
-    def _read_saved_path(self, value: object, task_dir: Path) -> bytes | None:
+    def _read_saved_path(
+        self,
+        value: object,
+        task_dir: Path,
+        root_identity: _TaskRootIdentity,
+    ) -> bytes | None:
         descriptor: int | None = None
         try:
+            if not self._task_root_matches(task_dir, root_identity):
+                return None
             if not isinstance(value, str) or not value:
                 return None
             candidate = Path(value)
             if not candidate.is_absolute():
                 return None
+            lexical_candidate = Path(os.path.abspath(candidate))
+            lexical_candidate.relative_to(task_dir)
             candidate_stat = os.lstat(candidate)
             if stat.S_ISLNK(candidate_stat.st_mode):
                 return None
-            resolved_root = task_dir.resolve(strict=True)
             resolved_candidate = candidate.resolve(strict=True)
-            resolved_candidate.relative_to(resolved_root)
+            resolved_candidate.relative_to(task_dir)
+            if not self._task_root_matches(task_dir, root_identity):
+                return None
             if not self._safe_file_stat(candidate_stat):
                 return None
 
@@ -187,6 +201,74 @@ class CodexImageGenerator:
                     os.close(descriptor)
                 except OSError:
                     pass
+
+    @classmethod
+    def _create_task_directory(cls) -> tuple[Path, _TaskRootIdentity]:
+        created = Path(tempfile.mkdtemp(prefix="petlive-codex-image-"))
+        root_stat = os.lstat(created)
+        if (
+            stat.S_ISLNK(root_stat.st_mode)
+            or not stat.S_ISDIR(root_stat.st_mode)
+            or root_stat.st_uid != os.getuid()
+        ):
+            raise ValueError("invalid image task directory")
+        root_identity = cls._task_root_identity(root_stat)
+        task_dir = created.resolve(strict=True)
+        if not cls._task_root_matches(task_dir, root_identity):
+            cls._cleanup_task_directory(created, root_identity)
+            raise ValueError("invalid image task directory")
+        return task_dir, root_identity
+
+    @staticmethod
+    def _task_root_identity(root_stat: os.stat_result) -> _TaskRootIdentity:
+        return (
+            root_stat.st_dev,
+            root_stat.st_ino,
+            root_stat.st_uid,
+            root_stat.st_mode,
+        )
+
+    @classmethod
+    def _task_root_matches(
+        cls,
+        task_dir: Path,
+        expected: _TaskRootIdentity,
+    ) -> bool:
+        try:
+            current = os.lstat(task_dir)
+        except OSError:
+            return False
+        return (
+            not stat.S_ISLNK(current.st_mode)
+            and stat.S_ISDIR(current.st_mode)
+            and current.st_uid == os.getuid()
+            and cls._task_root_identity(current) == expected
+        )
+
+    @classmethod
+    def _cleanup_task_directory(
+        cls,
+        task_dir: Path,
+        expected: _TaskRootIdentity,
+    ) -> None:
+        try:
+            current = os.lstat(task_dir)
+        except Exception:  # noqa: BLE001 - cleanup must not replace the caller outcome
+            return
+        if stat.S_ISLNK(current.st_mode):
+            if current.st_uid != os.getuid():
+                return
+            try:
+                os.unlink(task_dir)
+            except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+                pass
+            return
+        if cls._task_root_identity(current) != expected:
+            return
+        try:
+            shutil.rmtree(task_dir)
+        except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+            pass
 
     def _safe_file_stat(self, file_stat: os.stat_result) -> bool:
         return (

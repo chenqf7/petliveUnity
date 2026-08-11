@@ -426,6 +426,175 @@ async def test_outside_saved_path_is_never_opened_or_removed(
 
 
 @pytest.mark.asyncio
+async def test_replaced_task_root_never_reads_or_deletes_external_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    external_dir = tmp_path / "EXTERNAL_SECRET_ROOT_4812"
+    external_dir.mkdir()
+    external = external_dir / "EXTERNAL_SECRET_IMAGE_9017.png"
+    external_bytes = _image_bytes(color=(111, 112, 113, 255))
+    external.write_bytes(external_bytes)
+    moved_root = tmp_path / "moved-original-task-root"
+    touched: list[tuple[str, Path]] = []
+    real_lstat = image_generator_module.os.lstat
+    real_open = image_generator_module.os.open
+    real_read = image_generator_module.os.read
+    external_descriptors: set[int] = set()
+
+    def tracking_lstat(
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
+        if dir_fd is None and Path(path) == external:
+            touched.append(("lstat", Path(path)))
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def tracking_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is None and Path(path) == external:
+            touched.append(("open", Path(path)))
+            external_descriptors.add(descriptor)
+        return descriptor
+
+    def tracking_read(descriptor: int, count: int) -> bytes:
+        if descriptor in external_descriptors:
+            touched.append(("read", external))
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(image_generator_module.os, "lstat", tracking_lstat)
+    monkeypatch.setattr(image_generator_module.os, "open", tracking_open)
+    monkeypatch.setattr(image_generator_module.os, "read", tracking_read)
+
+    def replace_root(task_dir: Path) -> tuple[dict[str, Any], ...]:
+        task_dir.rename(moved_root)
+        task_dir.symlink_to(external_dir, target_is_directory=True)
+        return (
+            {
+                "id": "image-1",
+                "type": "imageGeneration",
+                "status": "completed",
+                "result": "INVALID_BASE64_EXTERNAL_SECRET_5003",
+                "savedPath": str(task_dir / external.name),
+            },
+        )
+
+    runtime = FakeRuntime(replace_root)
+
+    with pytest.raises(CodexTurnFailed) as exc_info:
+        await CodexImageGenerator(runtime, timeout_seconds=1).generate(
+            "PROMPT_SECRET_ROOT_REPLACEMENT_7721"
+        )
+
+    _assert_public_failure(exc_info)
+    assert touched == []
+    assert external.read_bytes() == external_bytes
+    assert external_dir.is_dir()
+    assert moved_root.is_dir()
+    assert not runtime.task_dirs[0].exists()
+    assert "EXTERNAL_SECRET" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_survives_replaced_root_cleanup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    external_dir = tmp_path / "cancel-external-root"
+    external_dir.mkdir()
+    external = external_dir / "do-not-touch.png"
+    external_bytes = _image_bytes(color=(121, 122, 123, 255))
+    external.write_bytes(external_bytes)
+    moved_root = tmp_path / "cancel-moved-original-root"
+    task_root_holder: list[Path] = []
+    touched: list[tuple[str, Path]] = []
+    external_descriptors: set[int] = set()
+    real_lstat = image_generator_module.os.lstat
+    real_open = image_generator_module.os.open
+    real_read = image_generator_module.os.read
+    real_unlink = image_generator_module.os.unlink
+
+    def tracking_lstat(
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+    ) -> os.stat_result:
+        if dir_fd is None and Path(path) == external:
+            touched.append(("lstat", Path(path)))
+        return real_lstat(path, dir_fd=dir_fd)
+
+    def tracking_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        if dir_fd is None and Path(path) == external:
+            touched.append(("open", Path(path)))
+            external_descriptors.add(descriptor)
+        return descriptor
+
+    def tracking_read(descriptor: int, count: int) -> bytes:
+        if descriptor in external_descriptors:
+            touched.append(("read", external))
+        return real_read(descriptor, count)
+
+    def unlink_then_report_failure(
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        real_unlink(path, dir_fd=dir_fd)
+        if dir_fd is None and task_root_holder and Path(path) == task_root_holder[0]:
+            raise RuntimeError("private cleanup failure")
+
+    monkeypatch.setattr(image_generator_module.os, "lstat", tracking_lstat)
+    monkeypatch.setattr(image_generator_module.os, "open", tracking_open)
+    monkeypatch.setattr(image_generator_module.os, "read", tracking_read)
+    monkeypatch.setattr(image_generator_module.os, "unlink", unlink_then_report_failure)
+
+    class BlockingReplacementRuntime(FakeRuntime):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = asyncio.Event()
+
+        async def run_image_turn(self, **kwargs: Any) -> CompletedTurn:
+            task_dir = kwargs["task_dir"]
+            self.calls.append(kwargs)
+            self.task_dirs.append(task_dir)
+            task_root_holder.append(task_dir)
+            task_dir.rename(moved_root)
+            task_dir.symlink_to(external_dir, target_is_directory=True)
+            self.started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    runtime = BlockingReplacementRuntime()
+    task = asyncio.create_task(
+        CodexImageGenerator(runtime, timeout_seconds=1).generate("cancel secret")
+    )
+    await runtime.started.wait()
+    task.cancel("caller-cancel-secret")
+
+    with pytest.raises(asyncio.CancelledError, match="caller-cancel-secret"):
+        await task
+    assert touched == []
+    assert external.read_bytes() == external_bytes
+    assert external_dir.is_dir()
+    assert moved_root.is_dir()
+    assert not runtime.task_dirs[0].exists()
+
+
+@pytest.mark.asyncio
 async def test_wrong_owner_saved_path_is_never_opened(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
