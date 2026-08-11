@@ -139,6 +139,19 @@ def _write_scores(path: Path, rows: list[dict[str, str]]) -> None:
         writer.writerows(rows)
 
 
+def _write_parser_limit_manifest(artifacts: Path, shape: str) -> None:
+    path = artifacts / "run-1" / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    selected_field = "schema_version" if shape == "huge_integer" else "views"
+    parser_limit_value = "9" * 5_000 if shape == "huge_integer" else "[" * 10_000 + "]" * 10_000
+    members = [
+        f"{json.dumps(field)}:"
+        f"{parser_limit_value if field == selected_field else json.dumps(value)}"
+        for field, value in manifest.items()
+    ]
+    path.write_text("{" + ",".join(members) + "}", encoding="utf-8")
+
+
 def _replace_source(
     artifacts: Path,
     source: Path,
@@ -554,6 +567,29 @@ def test_cli_rejects_missing_manifest_with_run_context(
     result = _run_verify(artifacts, scores)
 
     _assert_invalid(result, "run run-2: missing manifest.json")
+
+
+def test_cli_validates_artifacts_before_reading_scores(tmp_path: Path) -> None:
+    artifacts, _, _, _ = _complete_evidence(tmp_path)
+    (artifacts / "run-2" / "manifest.json").unlink()
+    missing_scores = tmp_path / "missing-scores.csv"
+
+    result = _run_verify(artifacts, missing_scores)
+
+    _assert_invalid(result, "run run-2: missing manifest.json")
+
+
+@pytest.mark.parametrize("shape", ["huge_integer", "deep_nesting"])
+def test_cli_returns_two_for_manifest_parser_limits(tmp_path: Path, shape: str) -> None:
+    artifacts, scores, _, _ = _complete_evidence(tmp_path)
+    _write_parser_limit_manifest(artifacts, shape)
+
+    result = _run_verify(artifacts, scores)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == "error: run run-1: manifest.json exceeds JSON parser limits\n"
+    assert "Traceback" not in result.stderr
 
 
 def test_cli_rejects_duplicate_reviewer_run_pair(tmp_path: Path) -> None:
