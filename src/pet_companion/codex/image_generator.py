@@ -1,0 +1,245 @@
+import asyncio
+import base64
+import binascii
+import os
+import stat
+import tempfile
+import warnings
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+
+from pet_companion.codex.runtime import (
+    CodexRuntimeProtocol,
+    CodexTurnFailed,
+)
+
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16 * 1024 * 1024
+
+_PUBLIC_ERROR = "Codex image generation failed"
+_SOURCE_FORMATS = {
+    "image/png": "PNG",
+    "image/jpeg": "JPEG",
+    "image/webp": "WEBP",
+}
+_GENERATED_FORMATS = frozenset(_SOURCE_FORMATS.values())
+
+
+class CodexImageGenerator:
+    def __init__(
+        self,
+        runtime: CodexRuntimeProtocol,
+        *,
+        timeout_seconds: float,
+        max_bytes: int = MAX_IMAGE_BYTES,
+        max_pixels: int = MAX_IMAGE_PIXELS,
+    ) -> None:
+        self._runtime = runtime
+        self._timeout_seconds = timeout_seconds
+        self._max_bytes = max_bytes
+        self._max_pixels = max_pixels
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        source: bytes | None = None,
+        mime_type: str | None = None,
+    ) -> bytes:
+        result: bytes | None = None
+        failed = False
+        try:
+            normalized_source = self._normalize_source(source, mime_type)
+            with tempfile.TemporaryDirectory(
+                prefix="petlive-codex-image-"
+            ) as temporary_directory:
+                task_dir = Path(temporary_directory).resolve(strict=True)
+                local_image: Path | None = None
+                if normalized_source is not None:
+                    local_image = task_dir / "source.png"
+                    local_image.write_bytes(normalized_source)
+
+                turn = await self._runtime.run_image_turn(
+                    prompt=prompt,
+                    task_dir=task_dir,
+                    local_image=local_image,
+                    timeout_seconds=self._timeout_seconds,
+                )
+                image_items = [
+                    item
+                    for item in turn.completed_items
+                    if item.get("type") == "imageGeneration"
+                ]
+                if len(image_items) != 1:
+                    raise ValueError("ambiguous image generation result")
+                item = image_items[0]
+                if item.get("status") != "completed":
+                    raise ValueError("image generation did not complete")
+
+                generated = self._read_saved_path(item.get("savedPath"), task_dir)
+                if generated is None:
+                    generated = self._decode_base64(item.get("result"))
+                result = self._normalize_image(generated)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - public boundary must discard private payloads
+            failed = True
+        if failed:
+            raise CodexTurnFailed(_PUBLIC_ERROR) from None
+        assert result is not None
+        return result
+
+    def _normalize_source(
+        self,
+        source: bytes | None,
+        mime_type: str | None,
+    ) -> bytes | None:
+        if (source is None) != (mime_type is None):
+            raise ValueError("source and MIME type must be paired")
+        if source is None:
+            return None
+        if not isinstance(source, bytes) or not source or len(source) > self._max_bytes:
+            raise ValueError("invalid source image bytes")
+        expected_format = _SOURCE_FORMATS.get(mime_type)
+        if expected_format is None:
+            raise ValueError("unsupported source MIME type")
+        return self._normalize_image(source, expected_format=expected_format)
+
+    def _decode_base64(self, value: object) -> bytes:
+        if not isinstance(value, str) or not value:
+            raise ValueError("invalid image result")
+        encoded_limit = 4 * ((self._max_bytes + 2) // 3)
+        if len(value) > encoded_limit:
+            raise ValueError("image result is too large")
+        try:
+            encoded = value.encode("ascii")
+        except UnicodeEncodeError as error:
+            raise ValueError("invalid image result") from error
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise ValueError("invalid image result") from error
+        if not decoded or len(decoded) > self._max_bytes:
+            raise ValueError("invalid image result size")
+        return decoded
+
+    def _read_saved_path(self, value: object, task_dir: Path) -> bytes | None:
+        descriptor: int | None = None
+        try:
+            if not isinstance(value, str) or not value:
+                return None
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                return None
+            candidate_stat = os.lstat(candidate)
+            if stat.S_ISLNK(candidate_stat.st_mode):
+                return None
+            resolved_root = task_dir.resolve(strict=True)
+            resolved_candidate = candidate.resolve(strict=True)
+            resolved_candidate.relative_to(resolved_root)
+            if not self._safe_file_stat(candidate_stat):
+                return None
+
+            nofollow = getattr(os, "O_NOFOLLOW", None)
+            if nofollow is None:
+                return None
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | nofollow
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            descriptor = os.open(resolved_candidate, flags)
+            opened_stat = os.fstat(descriptor)
+            if (
+                not self._same_file_metadata(candidate_stat, opened_stat)
+                or not self._safe_file_stat(opened_stat)
+            ):
+                return None
+
+            chunks: list[bytes] = []
+            consumed = 0
+            while consumed <= self._max_bytes:
+                chunk = os.read(
+                    descriptor,
+                    min(64 * 1024, self._max_bytes + 1 - consumed),
+                )
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                consumed += len(chunk)
+            final_stat = os.fstat(descriptor)
+            if (
+                consumed > self._max_bytes
+                or not self._same_file_metadata(opened_stat, final_stat)
+                or not self._safe_file_stat(final_stat)
+                or consumed != final_stat.st_size
+            ):
+                return None
+            return b"".join(chunks)
+        except Exception:  # noqa: BLE001 - an unsafe/unreadable path uses Base64
+            return None
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
+    def _safe_file_stat(self, file_stat: os.stat_result) -> bool:
+        return (
+            file_stat.st_uid == os.getuid()
+            and stat.S_ISREG(file_stat.st_mode)
+            and file_stat.st_nlink == 1
+            and 0 <= file_stat.st_size <= self._max_bytes
+        )
+
+    @staticmethod
+    def _same_file_metadata(first: os.stat_result, second: os.stat_result) -> bool:
+        return (
+            first.st_dev == second.st_dev
+            and first.st_ino == second.st_ino
+            and first.st_uid == second.st_uid
+            and first.st_mode == second.st_mode
+            and first.st_size == second.st_size
+        )
+
+    def _normalize_image(
+        self,
+        image_bytes: bytes,
+        *,
+        expected_format: str | None = None,
+    ) -> bytes:
+        if not image_bytes or len(image_bytes) > self._max_bytes:
+            raise ValueError("invalid image size")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(image_bytes)) as opened:
+                if opened.format not in _GENERATED_FORMATS:
+                    raise ValueError("unsupported image format")
+                if expected_format is not None and opened.format != expected_format:
+                    raise ValueError("source MIME type does not match image")
+                self._check_pixels(opened.width, opened.height)
+                opened.verify()
+
+            with Image.open(BytesIO(image_bytes)) as reopened:
+                if reopened.format not in _GENERATED_FORMATS:
+                    raise ValueError("unsupported image format")
+                if expected_format is not None and reopened.format != expected_format:
+                    raise ValueError("source MIME type does not match image")
+                self._check_pixels(reopened.width, reopened.height)
+                reopened.load()
+                with reopened.convert("RGBA") as normalized:
+                    output = BytesIO()
+                    normalized.save(output, format="PNG")
+
+        result = output.getvalue()
+        if not result or len(result) > self._max_bytes:
+            raise ValueError("normalized image is too large")
+        return result
+
+    def _check_pixels(self, width: int, height: int) -> None:
+        if width <= 0 or height <= 0 or width * height > self._max_pixels:
+            raise ValueError("image exceeds pixel limit")
