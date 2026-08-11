@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Sequence
@@ -35,8 +36,34 @@ _AVAILABLE_PROPS = {"favorite_bed"}
 
 
 def _raise_if_output_exists(output_path: Path | None) -> None:
-    if output_path is not None and (output_path.exists() or output_path.is_symlink()):
-        raise FileExistsError("behavior output already exists")
+    if output_path is None:
+        return
+    try:
+        try:
+            output_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("behavior output already exists")
+
+        canonical = output_path.resolve(strict=False)
+        ancestor = canonical.parent
+        while True:
+            try:
+                ancestor_stat = ancestor.stat()
+            except FileNotFoundError:
+                parent = ancestor.parent
+                if parent == ancestor:
+                    raise ValueError("behavior output path is unsafe")
+                ancestor = parent
+                continue
+            if not stat.S_ISDIR(ancestor_stat.st_mode):
+                raise ValueError("behavior output path is unsafe")
+            return
+    except (FileExistsError, ValueError):
+        raise
+    except Exception:  # noqa: BLE001 - path errors must stay redacted
+        raise ValueError("behavior output path is unsafe") from None
 
 
 def _canonical_digest(value: dict[str, object]) -> str:

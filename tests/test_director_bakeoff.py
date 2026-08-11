@@ -162,6 +162,60 @@ async def test_bakeoff_refuses_existing_output_before_runtime_start(
 
 
 @pytest.mark.asyncio
+async def test_bakeoff_refuses_non_directory_output_parent_before_runtime_start(
+    tmp_path: Path,
+) -> None:
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_bytes(b"keep")
+    runtime = FakeRuntime()
+
+    with pytest.raises(
+        ValueError,
+        match="^behavior output path is unsafe$",
+    ) as raised:
+        await run_director_bakeoff.run_bakeoff(
+            runtime,
+            Settings(_env_file=None),
+            parent_file / "bakeoff.json",
+        )
+
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert str(tmp_path) not in str(raised.value)
+    assert parent_file.read_bytes() == b"keep"
+
+
+@pytest.mark.asyncio
+async def test_bakeoff_cli_rejects_unsafe_parent_before_settings_or_runtime_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_bytes(b"keep")
+
+    def unexpected_settings() -> object:
+        raise AssertionError("settings must not be created")
+
+    def unexpected_runtime(_settings: object) -> object:
+        raise AssertionError("runtime must not be created")
+
+    monkeypatch.setattr(run_director_bakeoff, "Settings", unexpected_settings)
+    monkeypatch.setattr(
+        run_director_bakeoff,
+        "create_codex_runtime",
+        unexpected_runtime,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="^behavior output path is unsafe$",
+    ):
+        await run_director_bakeoff._run_cli(parent_file / "bakeoff.json")
+
+    assert parent_file.read_bytes() == b"keep"
+
+
+@pytest.mark.asyncio
 async def test_bakeoff_failure_closes_runtime_without_partial_output(
     tmp_path: Path,
 ) -> None:

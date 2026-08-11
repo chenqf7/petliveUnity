@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 from collections.abc import Sequence
@@ -45,16 +46,40 @@ class _ImageTurnRecorder:
         return turn
 
 
+def _canonical_new_output(path: Path) -> Path:
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("compatibility output already exists")
+
+        canonical = path.resolve(strict=False)
+        ancestor = canonical.parent
+        while True:
+            try:
+                ancestor_stat = ancestor.stat()
+            except FileNotFoundError:
+                parent = ancestor.parent
+                if parent == ancestor:
+                    raise ValueError("compatibility output paths are unsafe")
+                ancestor = parent
+                continue
+            if not stat.S_ISDIR(ancestor_stat.st_mode):
+                raise ValueError("compatibility output paths are unsafe")
+            return canonical
+    except FileExistsError:
+        raise
+    except Exception:  # noqa: BLE001 - path errors must stay redacted
+        raise ValueError("compatibility output paths are unsafe") from None
+
+
 def _raise_if_output_exists(output_path: Path, image_output_path: Path) -> None:
-    if output_path == image_output_path:
-        raise ValueError("compatibility outputs must be distinct")
-    if (
-        output_path.exists()
-        or output_path.is_symlink()
-        or image_output_path.exists()
-        or image_output_path.is_symlink()
-    ):
-        raise FileExistsError("compatibility output already exists")
+    canonical_output = _canonical_new_output(output_path)
+    canonical_image = _canonical_new_output(image_output_path)
+    if canonical_output == canonical_image:
+        raise ValueError("compatibility output paths are unsafe")
 
 
 def _final_agent_text(items: Sequence[dict[str, object]]) -> str:
@@ -75,7 +100,7 @@ def _final_agent_text(items: Sequence[dict[str, object]]) -> str:
 
 
 def _health_failure(health: RuntimeHealth) -> str | None:
-    if health.state is not RuntimeState.READY or not health.process_alive:
+    if health.state != RuntimeState.READY or not health.process_alive:
         return "startup_health"
     if not health.authenticated:
         return "authentication"

@@ -234,6 +234,129 @@ async def test_compatibility_refuses_either_existing_output_before_runtime_start
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias_kind", ["dotdot", "symlink_parent"])
+async def test_compatibility_refuses_output_aliases_before_runtime_start(
+    alias_kind: str,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    runtime = FakeCompatibilityRuntime()
+    real_parent = tmp_path / "real"
+    real_parent.mkdir()
+    output = real_parent / "same-output"
+    if alias_kind == "dotdot":
+        alias_parent = real_parent / "alias"
+        alias_parent.mkdir()
+        image_output = alias_parent / ".." / "same-output"
+    else:
+        alias_parent = tmp_path / "alias"
+        alias_parent.symlink_to(real_parent, target_is_directory=True)
+        image_output = alias_parent / "same-output"
+
+    with pytest.raises(
+        ValueError,
+        match="^compatibility output paths are unsafe$",
+    ) as raised:
+        await module.check_runtime(runtime, output, image_output)
+
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert str(tmp_path) not in str(raised.value)
+    assert not output.exists()
+    assert not image_output.exists()
+
+
+@pytest.mark.asyncio
+async def test_compatibility_refuses_non_directory_output_parent_before_runtime_start(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    runtime = FakeCompatibilityRuntime()
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_bytes(b"keep")
+
+    with pytest.raises(
+        ValueError,
+        match="^compatibility output paths are unsafe$",
+    ) as raised:
+        await module.check_runtime(
+            runtime,
+            parent_file / "compatibility.json",
+            tmp_path / "smoke.png",
+        )
+
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert str(tmp_path) not in str(raised.value)
+    assert parent_file.read_bytes() == b"keep"
+
+
+@pytest.mark.asyncio
+async def test_compatibility_cli_rejects_alias_before_settings_or_runtime_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    output = tmp_path / "same-output"
+    alias_parent = tmp_path / "alias"
+    alias_parent.mkdir()
+    image_output = alias_parent / ".." / "same-output"
+
+    def unexpected_settings() -> object:
+        raise AssertionError("settings must not be created")
+
+    def unexpected_runtime(_settings: object) -> object:
+        raise AssertionError("runtime must not be created")
+
+    monkeypatch.setattr(module, "Settings", unexpected_settings)
+    monkeypatch.setattr(module, "create_codex_runtime", unexpected_runtime)
+
+    with pytest.raises(
+        ValueError,
+        match="^compatibility output paths are unsafe$",
+    ):
+        await module._run_cli(output, image_output)
+
+
+@pytest.mark.asyncio
+async def test_compatibility_cli_rejects_non_directory_parent_before_settings_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_bytes(b"keep")
+
+    def unexpected_settings() -> object:
+        raise AssertionError("settings must not be created")
+
+    def unexpected_runtime(_settings: object) -> object:
+        raise AssertionError("runtime must not be created")
+
+    monkeypatch.setattr(module, "Settings", unexpected_settings)
+    monkeypatch.setattr(module, "create_codex_runtime", unexpected_runtime)
+
+    with pytest.raises(
+        ValueError,
+        match="^compatibility output paths are unsafe$",
+    ):
+        await module._run_cli(
+            parent_file / "compatibility.json",
+            tmp_path / "smoke.png",
+        )
+
+    assert parent_file.read_bytes() == b"keep"
+
+
+def test_compatibility_health_uses_runtime_state_value_equality() -> None:
+    module = _load_script()
+    health = FakeCompatibilityRuntime().health()
+    object.__setattr__(health, "state", "ready")
+
+    assert module._health_failure(health) is None
+
+
+@pytest.mark.asyncio
 async def test_compatibility_closes_after_redacted_start_failure(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
