@@ -252,13 +252,22 @@ async def test_caller_cancellation_propagates_to_runtime() -> None:
     assert runtime.cancelled.is_set()
 
 
+@pytest.mark.parametrize(
+    "programmer_error",
+    [RuntimeError("runtime bug"), TypeError("type bug"), ValueError("value bug")],
+    ids=["runtime-error", "type-error", "value-error"],
+)
 @pytest.mark.asyncio
-async def test_programmer_error_propagates() -> None:
+async def test_programmer_error_from_runtime_propagates(
+    programmer_error: Exception,
+) -> None:
     model = CodexIntentModel(
-        FakeRuntime(error=RuntimeError("bug")),
+        FakeRuntime(error=programmer_error),
         model=None,
         timeout_seconds=1,
     )
 
-    with pytest.raises(RuntimeError, match="^bug$"):
+    with pytest.raises(type(programmer_error), match=f"^{programmer_error}$") as exc_info:
         await model.generate_intent({}, set())
+
+    assert exc_info.value is programmer_error

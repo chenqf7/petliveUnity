@@ -52,9 +52,11 @@ class CodexIntentModel:
                 timeout_seconds=self._timeout_seconds,
                 model=self._model,
             )
-            return decode_json_object(_final_agent_message(turn.completed_items))
         except CodexRuntimeError as error:
             raise IntentModelError("behavior provider request failed") from error
+
+        try:
+            return decode_json_object(_final_agent_message(turn.completed_items))
         except (TypeError, ValueError) as error:
             raise IntentModelError("behavior provider returned invalid JSON") from error
 

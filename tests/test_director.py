@@ -260,12 +260,19 @@ async def test_schema_validation_precedes_scope_dictionary_access(
     assert scope_called is False
 
 
+@pytest.mark.parametrize(
+    "programmer_error",
+    [RuntimeError("runtime bug"), TypeError("type bug"), ValueError("value bug")],
+    ids=["runtime-error", "type-error", "value-error"],
+)
 @pytest.mark.asyncio
-async def test_programmer_error_propagates() -> None:
-    director = Director(FakeModel(error=RuntimeError("bug")))
+async def test_programmer_error_propagates(programmer_error: Exception) -> None:
+    director = Director(FakeModel(error=programmer_error))
 
-    with pytest.raises(RuntimeError, match="^bug$"):
+    with pytest.raises(type(programmer_error), match=f"^{programmer_error}$") as exc_info:
         await director.direct({"user_input": "hello", "memories": []}, set())
+
+    assert exc_info.value is programmer_error
 
 
 @pytest.mark.asyncio
