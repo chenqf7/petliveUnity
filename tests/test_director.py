@@ -1,17 +1,10 @@
 import asyncio
 from typing import Any
 
-import httpx
 import pytest
-from google.genai import errors
 
 import pet_companion.behavior.director as director_module
-from pet_companion.behavior.director import (
-    Director,
-    DirectorResult,
-    GeminiIntentModel,
-    IntentModelError,
-)
+from pet_companion.behavior.director import Director, DirectorResult, IntentModelError
 from pet_companion.contracts import validate_action_plan
 
 
@@ -20,60 +13,33 @@ class FakeModel:
         self,
         payload: dict[str, object] | None = None,
         error: Exception | None = None,
-        delay_seconds: float = 0.0,
-    ):
+    ) -> None:
         self.payload = payload
         self.error = error
-        self.delay_seconds = delay_seconds
+        self.calls: list[tuple[dict[str, object], set[str]]] = []
 
-    async def generate_intent(self, context: dict[str, object]) -> dict[str, object]:
-        await asyncio.sleep(self.delay_seconds)
+    async def generate_intent(
+        self,
+        context: dict[str, object],
+        available_props: set[str],
+    ) -> dict[str, object]:
+        self.calls.append((context, available_props))
         if self.error is not None:
             raise self.error
         assert self.payload is not None
         return self.payload
 
 
-class FakeResponse:
-    def __init__(self, text: str | None):
-        self.text = text
-
-
-class FakeModels:
-    def __init__(
-        self,
-        response_text: str | None = None,
-        error: Exception | None = None,
-    ):
-        self.response_text = response_text
-        self.error = error
-
-    async def generate_content(self, **kwargs: object) -> FakeResponse:
-        if self.error is not None:
-            raise self.error
-        return FakeResponse(self.response_text)
-
-
-class FakeAio:
-    def __init__(self, models: FakeModels):
-        self.models = models
-
-
-class FakeGenAIClient:
-    def __init__(
-        self,
-        response_text: str | None = None,
-        error: Exception | None = None,
-    ):
-        self.aio = FakeAio(FakeModels(response_text=response_text, error=error))
-
-
 class CancellableModel:
-    def __init__(self):
+    def __init__(self) -> None:
         self.started = asyncio.Event()
         self.cancelled = asyncio.Event()
 
-    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
+    async def generate_intent(
+        self,
+        context: dict[str, object],
+        available_props: set[str],
+    ) -> dict[str, Any]:
         self.started.set()
         try:
             await asyncio.Event().wait()
@@ -82,28 +48,49 @@ class CancellableModel:
             raise
 
 
-def valid_settle_intent() -> dict[str, object]:
+def valid_settle_intent(
+    *,
+    reason_refs: list[str] | None = None,
+    target: dict[str, str] | None = None,
+) -> dict[str, object]:
     return {
         "schema_version": "1.0",
         "intent_id": "intent_test_01",
         "intent": "approach_and_settle",
         "emotion": "cautious_affection",
         "intensity": 0.64,
-        "target": {"kind": "prop", "id": "favorite_bed"},
-        "reason_refs": ["habit:observe_first"],
+        "target": target or {"kind": "prop", "id": "favorite_bed"},
+        "reason_refs": reason_refs or [],
         "caption_mode": "optional",
     }
 
 
+def confirmed_context() -> dict[str, object]:
+    return {
+        "user_input": "rest",
+        "memories": [
+            {
+                "id": "habit:observe_first",
+                "status": "confirmed",
+                "source_kind": "user",
+                "confidence": 1.0,
+            }
+        ],
+    }
+
+
 @pytest.mark.asyncio
-async def test_valid_model_output_compiles_favorite_bed_sequence() -> None:
-    director = Director(FakeModel(payload=valid_settle_intent()))
+async def test_valid_confirmed_reference_and_favorite_bed_compile() -> None:
+    intent = valid_settle_intent(reason_refs=["habit:observe_first"])
+    model = FakeModel(payload=intent)
+    director = Director(model)
+    context = confirmed_context()
+    available_props = {"favorite_bed"}
 
-    result = await director.direct(
-        {"user_input": "rest", "memories": []},
-        {"favorite_bed"},
-    )
+    result = await director.direct(context, available_props)
 
+    assert model.calls == [(context, available_props)]
+    assert model.calls[0][1] is available_props
     assert result.degraded is False
     assert result.reason == "model"
     assert [step["action"] for step in result.plan["steps"]] == [
@@ -124,43 +111,44 @@ async def test_invalid_model_output_degrades_to_safe_plan() -> None:
 
     assert isinstance(result, DirectorResult)
     assert result.degraded is True
+    assert result.reason == "model_error"
     assert result.plan["steps"][0]["action"] == "idle_observe"
+    validate_action_plan(result.plan)
 
 
 @pytest.mark.asyncio
-async def test_model_timeout_degrades_to_safe_plan() -> None:
+async def test_invalid_compiled_plan_degrades_after_explicit_plan_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_compile = director_module.compile_intent
+    compile_calls = 0
+
+    def compile_with_invalid_first_result(
+        intent: dict[str, Any], available_props: set[str]
+    ) -> dict[str, Any]:
+        nonlocal compile_calls
+        compile_calls += 1
+        if compile_calls == 1:
+            return {}
+        return original_compile(intent, available_props)
+
+    monkeypatch.setattr(director_module, "compile_intent", compile_with_invalid_first_result)
     director = Director(
-        FakeModel(payload={"unused": True}, delay_seconds=0.02),
-        timeout_seconds=0.001,
+        FakeModel(payload=valid_settle_intent(target={"kind": "none", "id": ""}))
     )
 
-    result = await director.direct({"user_input": "hello", "memories": []}, set())
+    result = await director.direct(confirmed_context(), set())
 
     assert result.degraded is True
     assert result.reason == "model_error"
+    validate_action_plan(result.plan)
 
 
-@pytest.mark.parametrize(
-    "provider_error",
-    [
-        errors.ServerError(503, {"message": "down"}),
-        httpx.ReadTimeout("timed out"),
-    ],
-    ids=["google-server-error", "httpx-read-timeout"],
-)
 @pytest.mark.asyncio
-async def test_provider_failure_degrades_to_safe_plan(
-    monkeypatch: pytest.MonkeyPatch,
-    provider_error: Exception,
-) -> None:
-    fake_client = FakeGenAIClient(error=provider_error)
-    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
-    model = GeminiIntentModel("test-key", "test-model")
+async def test_intent_model_error_degrades_to_safe_plan() -> None:
+    director = Director(FakeModel(error=IntentModelError("provider failed")))
 
-    result = await Director(model).direct(
-        {"user_input": "hello", "memories": []},
-        set(),
-    )
+    result = await director.direct({"user_input": "hello", "memories": []}, set())
 
     assert result.degraded is True
     assert result.reason == "model_error"
@@ -168,55 +156,116 @@ async def test_provider_failure_degrades_to_safe_plan(
     validate_action_plan(result.plan)
 
 
-def test_gemini_model_loads_canonical_behavior_schema(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("reason_refs", "context"),
+    [
+        (["habit:missing"], confirmed_context()),
+        (
+            ["habit:observed"],
+            {
+                "user_input": "rest",
+                "memories": [
+                    {
+                        "id": "habit:observed",
+                        "status": "observation",
+                        "source_kind": "video",
+                        "confidence": 0.9,
+                    }
+                ],
+            },
+        ),
+        (
+            ["habit:simulated"],
+            {
+                "user_input": "rest",
+                "memories": [
+                    {
+                        "id": "habit:simulated",
+                        "status": "confirmed",
+                        "source_kind": "simulation",
+                        "confidence": 1.0,
+                    }
+                ],
+            },
+        ),
+    ],
+    ids=["missing", "not-confirmed", "simulation"],
+)
+@pytest.mark.asyncio
+async def test_out_of_scope_reason_reference_degrades(
+    reason_refs: list[str],
+    context: dict[str, object],
 ) -> None:
-    requested: list[str] = []
-    expected_schema = {"type": "object"}
-    fake_client = FakeGenAIClient(response_text="{}")
+    director = Director(FakeModel(payload=valid_settle_intent(reason_refs=reason_refs)))
 
-    def fake_load_contract_schema(name: str) -> dict[str, Any]:
-        requested.append(name)
-        return expected_schema
+    result = await director.direct(context, {"favorite_bed"})
 
-    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
-    monkeypatch.setattr(
-        director_module,
-        "load_contract_schema",
-        fake_load_contract_schema,
-        raising=False,
-    )
-
-    model = GeminiIntentModel("test-key", "test-model")
-
-    assert requested == ["behavior-intent.schema.json"]
-    assert model._schema is expected_schema
+    assert result.degraded is True
+    assert result.reason == "model_error"
 
 
 @pytest.mark.parametrize(
-    "response_text",
+    ("target", "available_props"),
     [
-        "",
-        "[]",
-        '{"intent": NaN}',
-        "{",
+        ({"kind": "prop", "id": "missing_bed"}, {"favorite_bed"}),
+        ({"kind": "none", "id": "unexpected"}, set()),
+        ({"kind": "user", "id": "owner"}, set()),
+        ({"kind": "location", "id": "window"}, set()),
     ],
-    ids=["empty", "array", "non-finite", "malformed"],
+    ids=["unknown-prop", "none-with-id", "user-with-id", "location"],
 )
 @pytest.mark.asyncio
-async def test_gemini_model_rejects_invalid_response_as_domain_error(
-    monkeypatch: pytest.MonkeyPatch,
-    response_text: str,
+async def test_out_of_scope_target_degrades(
+    target: dict[str, str],
+    available_props: set[str],
 ) -> None:
-    fake_client = FakeGenAIClient(response_text=response_text)
-    monkeypatch.setattr(director_module.genai, "Client", lambda api_key: fake_client)
-    model = GeminiIntentModel("test-key", "test-model")
+    director = Director(FakeModel(payload=valid_settle_intent(target=target)))
 
-    with pytest.raises(
-        IntentModelError,
-        match="^behavior provider returned invalid JSON$",
-    ):
-        await model.generate_intent({"user_input": "hello", "memories": []})
+    result = await director.direct(confirmed_context(), available_props)
+
+    assert result.degraded is True
+    assert result.reason == "model_error"
+
+
+@pytest.mark.parametrize("kind", ["none", "user"])
+@pytest.mark.asyncio
+async def test_empty_id_is_valid_for_non_resource_target(kind: str) -> None:
+    director = Director(
+        FakeModel(payload=valid_settle_intent(target={"kind": kind, "id": ""}))
+    )
+
+    result = await director.direct(confirmed_context(), set())
+
+    assert result.degraded is False
+    assert result.reason == "model"
+
+
+@pytest.mark.asyncio
+async def test_schema_validation_precedes_scope_dictionary_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope_called = False
+
+    def unexpected_scope(*args: object) -> None:
+        nonlocal scope_called
+        scope_called = True
+        raise AssertionError("scope validation must not inspect an invalid intent")
+
+    monkeypatch.setattr(director_module, "_validate_intent_scope", unexpected_scope)
+    director = Director(FakeModel(payload={"target": None}))
+
+    result = await director.direct({"user_input": "hello", "memories": []}, set())
+
+    assert result.degraded is True
+    assert scope_called is False
+
+
+@pytest.mark.asyncio
+async def test_programmer_error_propagates() -> None:
+    director = Director(FakeModel(error=RuntimeError("bug")))
+
+    with pytest.raises(RuntimeError, match="^bug$"):
+        await director.direct({"user_input": "hello", "memories": []}, set())
 
 
 @pytest.mark.asyncio

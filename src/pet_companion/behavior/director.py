@@ -1,14 +1,10 @@
-import asyncio
-import json
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from google import genai
-from google.genai import types
 from jsonschema import ValidationError
 
 from pet_companion.behavior.compiler import compile_intent
-from pet_companion.contracts import decode_json_object, load_contract_schema
+from pet_companion.contracts import validate_action_plan, validate_behavior_intent
 
 
 class IntentModelError(Exception):
@@ -16,41 +12,11 @@ class IntentModelError(Exception):
 
 
 class IntentModel(Protocol):
-    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
-        raise NotImplementedError
-
-
-class GeminiIntentModel:
-    def __init__(self, api_key: str, model: str):
-        if not api_key:
-            raise ValueError("GOOGLE_API_KEY is required for live behavior direction")
-        self._client = genai.Client(api_key=api_key)
-        self._model = model
-        self._schema = load_contract_schema("behavior-intent.schema.json")
-
-    async def generate_intent(self, context: dict[str, object]) -> dict[str, Any]:
-        prompt = (
-            "You are a cat behavior director. Return one JSON object matching the supplied schema. "
-            "Use only enum values from the schema. Never emit code, URLs, animation names, or "
-            "claims unsupported by reason_refs. Context: " + json.dumps(context, ensure_ascii=False)
-        )
-        try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=self._schema,
-                ),
-            )
-        except Exception as error:
-            raise IntentModelError("behavior provider request failed") from error
-        if not response.text:
-            raise IntentModelError("behavior provider returned invalid JSON")
-        try:
-            return decode_json_object(response.text)
-        except (TypeError, ValueError) as error:
-            raise IntentModelError("behavior provider returned invalid JSON") from error
+    async def generate_intent(
+        self,
+        context: dict[str, object],
+        available_props: set[str],
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -73,10 +39,39 @@ def _fallback_intent() -> dict[str, Any]:
     }
 
 
+def _validate_intent_scope(
+    intent: dict[str, Any],
+    context: dict[str, object],
+    available_props: set[str],
+) -> None:
+    memories = context["memories"]
+    if not isinstance(memories, list):
+        raise TypeError("context memories must be a list")
+    confirmed_ids = {
+        memory["id"]
+        for memory in memories
+        if isinstance(memory, dict)
+        and memory.get("status") == "confirmed"
+        and memory.get("source_kind") != "simulation"
+        and isinstance(memory.get("id"), str)
+    }
+    if not set(intent["reason_refs"]).issubset(confirmed_ids):
+        raise IntentModelError("behavior intent cited an unavailable memory")
+
+    target = intent["target"]
+    target_kind = target["kind"]
+    target_id = target["id"]
+    if target_kind == "prop" and target_id not in available_props:
+        raise IntentModelError("behavior intent selected an unavailable prop")
+    if target_kind in {"none", "user"} and target_id:
+        raise IntentModelError("behavior intent selected an invalid target ID")
+    if target_kind == "location":
+        raise IntentModelError("behavior intent selected an unavailable location")
+
+
 class Director:
-    def __init__(self, model: IntentModel, timeout_seconds: float = 2.5):
+    def __init__(self, model: IntentModel):
         self._model = model
-        self._timeout_seconds = timeout_seconds
 
     async def direct(
         self,
@@ -84,12 +79,12 @@ class Director:
         available_props: set[str],
     ) -> DirectorResult:
         try:
-            intent = await asyncio.wait_for(
-                self._model.generate_intent(context),
-                timeout=self._timeout_seconds,
-            )
+            intent = await self._model.generate_intent(context, available_props)
+            validate_behavior_intent(intent)
+            _validate_intent_scope(intent, context, available_props)
             plan = compile_intent(intent, available_props)
+            validate_action_plan(plan)
             return DirectorResult(plan=plan, degraded=False, reason="model")
-        except (ValidationError, TimeoutError, IntentModelError):
+        except (ValidationError, IntentModelError):
             plan = compile_intent(_fallback_intent(), available_props)
             return DirectorResult(plan=plan, degraded=True, reason="model_error")
