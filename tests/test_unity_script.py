@@ -45,9 +45,34 @@ def test_unity_test_command_waits_for_editmode_results(tmp_path: Path) -> None:
         "-testResults",
         str(results_path / "editmode.xml"),
         "-logFile",
-        str(results_path / "editmode.log"),
+        "-",
     ]
     assert results_path.is_dir()
+
+
+def test_unity_script_execs_editor_into_the_wrapper_pid(tmp_path: Path) -> None:
+    fake_editor = tmp_path / "fake-unity"
+    fake_editor.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$$\"\n")
+    fake_editor.chmod(0o755)
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "unity.sh"
+    environment = os.environ | {
+        "UNITY_DRY_RUN": "0",
+        "UNITY_EDITOR_BINARY": str(fake_editor),
+        "UNITY_REPOSITORY_ROOT": str(tmp_path),
+    }
+
+    process = subprocess.Popen(
+        [script_path, "test", "editmode"],
+        cwd=tmp_path,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = process.communicate(timeout=5)
+
+    assert process.returncode == 0, stderr
+    assert int(stdout.strip()) == process.pid
 
 
 def test_unity_script_rejects_unknown_command(tmp_path: Path) -> None:
@@ -152,7 +177,7 @@ def test_unity_script_dry_run_prints_complete_editmode_command(
         "-testResults",
         str(results_path / "editmode.xml"),
         "-logFile",
-        str(results_path / "editmode.log"),
+        "-",
     ]
     assert "-quit" not in completed.stdout
     assert completed.stdout.count("\n") == 1
@@ -187,5 +212,5 @@ def test_unity_script_dry_run_prints_complete_playmode_command(
     assert command[command.index("-projectPath") + 1] == str(project_path)
     assert command[command.index("-testPlatform") + 1] == "playmode"
     assert command[command.index("-testResults") + 1] == str(results_path / "playmode.xml")
-    assert command[command.index("-logFile") + 1] == str(results_path / "playmode.log")
+    assert command[command.index("-logFile") + 1] == "-"
     assert "-quit" not in command

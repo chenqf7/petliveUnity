@@ -36,7 +36,7 @@ batch_args=(
   -runTests
   -testPlatform "${platform}"
   -testResults "${results_path}/${platform}.xml"
-  -logFile "${results_path}/${platform}.log"
+  -logFile -
 )
 
 if [[ "${UNITY_DRY_RUN:-0}" == "1" ]]; then
@@ -52,4 +52,4 @@ if [[ ! -x "${editor_binary}" ]]; then
 fi
 
 mkdir -p "${results_path}"
-"${editor_binary}" "${batch_args[@]}"
+exec "${editor_binary}" "${batch_args[@]}"

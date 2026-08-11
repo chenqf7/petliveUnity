@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -127,6 +127,10 @@ _SUMMARY_KIND_BY_COMMAND: dict[CommandName, str] = {
 
 class EvidenceError(ValueError):
     """Raised when evidence is malformed or an evidence path is unsafe."""
+
+
+class UntrustedEvidenceError(EvidenceError):
+    """Raised when integrity is uncertain and no trusted manifest may be published."""
 
 
 @dataclass(frozen=True)
@@ -303,7 +307,12 @@ class RecordedCommandError(EvidenceError):
         self.failure_artifact = failure_artifact
 
 
+class UntrustedCommandError(RecordedCommandError, UntrustedEvidenceError):
+    """A recorded command failure that invalidates the whole session's trust."""
+
+
 type CommandOutputParser = Callable[[bytes, bytes], CommandSummary]
+type ProcessStartVerifier = Callable[[int], None | Awaitable[None]]
 
 
 _SUMMARY_TYPE_BY_COMMAND: dict[CommandName, type[CommandSummary]] = {
@@ -457,91 +466,119 @@ def _open_or_create_directory_below(
         raise
 
 
-def _create_private_spool(
-    directory_descriptor: int,
-    prefix: str,
-) -> tuple[int, str, tuple[int, int]]:
-    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    for _ in range(16):
-        name = f".{prefix}.{uuid4().hex}.spool"
+@dataclass(frozen=True)
+class _BoundedPipeOutput:
+    payload: bytes
+    overflowed: bool
+
+
+async def _drain_bounded_pipe(reader: asyncio.StreamReader) -> _BoundedPipeOutput:
+    """Drain one child pipe to EOF while retaining only a bounded prefix."""
+
+    retained = bytearray()
+    overflowed = False
+    while True:
+        chunk = await reader.read(64 * 1024)
+        if not chunk:
+            break
+        remaining = MAX_COMMAND_OUTPUT_BYTES - len(retained)
+        if remaining > 0:
+            retained.extend(chunk[:remaining])
+        if len(chunk) > remaining:
+            overflowed = True
+    return _BoundedPipeOutput(bytes(retained), overflowed)
+
+
+async def _stop_exact_child(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(process.wait(), timeout=0.1)
+    except TimeoutError:
         try:
-            descriptor = os.open(name, flags, 0o600, dir_fd=directory_descriptor)
-        except FileExistsError:
-            continue
-        except OSError as error:
-            raise EvidenceError("cannot create private command spool") from error
+            process.kill()
+        except ProcessLookupError:
+            return
         try:
-            os.fchmod(descriptor, 0o600)
-            metadata = os.fstat(descriptor)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise EvidenceError("command spool must be a regular file")
-            return descriptor, name, _inode_binding(metadata)
-        except BaseException:
-            os.close(descriptor)
-            try:
-                os.unlink(name, dir_fd=directory_descriptor)
-            except OSError:
-                pass
-            raise
-    raise EvidenceError("cannot allocate private command spool")
+            await asyncio.wait_for(process.wait(), timeout=0.1)
+        except TimeoutError:
+            return
 
 
-def _read_spool_tail(
-    descriptor: int,
-    directory_descriptor: int,
-    name: str,
-    expected: tuple[int, int],
-) -> bytes:
-    try:
-        opened_before = os.fstat(descriptor)
-        entry_before = _entry_metadata(directory_descriptor, name)
-        if (
-            not stat.S_ISREG(opened_before.st_mode)
-            or _inode_binding(opened_before) != expected
-            or _inode_binding(entry_before) != expected
-        ):
-            raise EvidenceError("command spool binding changed")
-        offset = max(0, opened_before.st_size - MAX_COMMAND_OUTPUT_BYTES)
-        os.lseek(descriptor, offset, os.SEEK_SET)
-        payload = os.read(descriptor, MAX_COMMAND_OUTPUT_BYTES)
-        opened_after = os.fstat(descriptor)
-        entry_after = _entry_metadata(directory_descriptor, name)
-    except EvidenceError:
-        raise
-    except OSError as error:
-        raise EvidenceError("cannot read bounded command output") from error
-    if (
-        _file_binding(opened_before) != _file_binding(opened_after)
-        or _inode_binding(entry_after) != expected
-    ):
-        raise EvidenceError("command spool binding changed")
-    return payload
+async def _wait_exact_child(process: asyncio.subprocess.Process, timeout: float) -> None:
+    """Wait for the direct child status without waiting for inherited pipe EOF."""
+
+    deadline = asyncio.get_running_loop().time() + max(0.0, timeout)
+    while process.returncode is None:
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+        await asyncio.sleep(min(0.01, max(0.0, deadline - asyncio.get_running_loop().time())))
 
 
-def _erase_and_unlink_spool(
-    descriptor: int,
-    directory_descriptor: int,
-    name: str,
-    expected: tuple[int, int],
-) -> OSError | EvidenceError | None:
-    first_error: OSError | EvidenceError | None = None
+async def _cleanup_process_and_pipe_drains(
+    process: asyncio.subprocess.Process,
+    drain_tasks: tuple[asyncio.Task[_BoundedPipeOutput], asyncio.Task[_BoundedPipeOutput]],
+) -> None:
+    """Bound cleanup for the exact child and both local pipe readers."""
+
+    _close_subprocess_pipe_transports(process)
+    await _stop_exact_child(process)
+    for task in drain_tasks:
+        if not task.done():
+            task.cancel()
     try:
-        os.ftruncate(descriptor, 0)
-        os.fsync(descriptor)
-    except OSError as error:
-        first_error = error
-    try:
-        if not _entry_matches(directory_descriptor, name, expected):
-            raise EvidenceError("command spool binding changed before deletion")
-        os.unlink(name, dir_fd=directory_descriptor)
-    except (OSError, EvidenceError) as error:
-        first_error = first_error or error
-    try:
-        os.close(descriptor)
-    except OSError as error:
-        first_error = first_error or error
-    return first_error
+        await asyncio.wait_for(
+            asyncio.gather(*drain_tasks, return_exceptions=True),
+            timeout=0.25,
+        )
+    except TimeoutError:
+        for task in drain_tasks:
+            task.cancel()
+
+
+def _close_subprocess_pipe_transports(process: asyncio.subprocess.Process) -> None:
+    """Close asyncio's local pipe transports when descendants retain inherited writers."""
+
+    transport = getattr(process, "_transport", None)
+    get_pipe_transport = getattr(transport, "get_pipe_transport", None)
+    if not callable(get_pipe_transport):
+        return
+    for descriptor in (1, 2):
+        pipe_transport = get_pipe_transport(descriptor)
+        if pipe_transport is not None:
+            pipe_transport.close()
+
+
+async def _collect_pipe_drains(
+    process: asyncio.subprocess.Process,
+    drain_tasks: tuple[asyncio.Task[_BoundedPipeOutput], asyncio.Task[_BoundedPipeOutput]],
+    *,
+    timeout: float,
+) -> tuple[_BoundedPipeOutput, _BoundedPipeOutput] | None:
+    _done, pending = await asyncio.wait(drain_tasks, timeout=max(0.0, timeout))
+    if pending:
+        _close_subprocess_pipe_transports(process)
+        for task in pending:
+            task.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*drain_tasks, return_exceptions=True),
+                timeout=0.1,
+            )
+        except TimeoutError:
+            pass
+        return None
+    results: list[_BoundedPipeOutput] = []
+    for task in drain_tasks:
+        try:
+            results.append(task.result())
+        except Exception as error:
+            raise UntrustedEvidenceError("cannot drain bounded command output") from error
+    return results[0], results[1]
 
 
 def _write_all(descriptor: int, payload: bytes) -> None:
@@ -615,6 +652,7 @@ async def run_recorded_command(
     timeout_seconds: float = 300.0,
     env_overrides: Mapping[str, str] | None = None,
     retain_failure_tail: bool = False,
+    process_start_verifier: ProcessStartVerifier | None = None,
 ) -> CommandRecord:
     """Run one argv command and retain only a strict parsed evidence record."""
 
@@ -625,16 +663,20 @@ async def run_recorded_command(
         raise EvidenceError("command timeout must be positive")
     if retain_failure_tail and artifacts is None:
         raise EvidenceError("retained command failures require artifact registration")
+    if process_start_verifier is not None and not callable(process_start_verifier):
+        raise EvidenceError("process-start verifier must be callable")
     session_descriptor, session, _ = _open_session_directory(session_dir)
     commands_descriptor: int | None = None
     commands_binding: tuple[int, int] | None = None
-    stdout_spool: tuple[int, str, tuple[int, int]] | None = None
-    stderr_spool: tuple[int, str, tuple[int, int]] | None = None
     process: asyncio.subprocess.Process | None = None
+    drain_tasks: (
+        tuple[asyncio.Task[_BoundedPipeOutput], asyncio.Task[_BoundedPipeOutput]] | None
+    ) = None
     return_code = 127
     timed_out = False
-    output_error: EvidenceError | None = None
-    cancelled = False
+    output_overflowed = False
+    output_integrity_error: UntrustedEvidenceError | None = None
+    process_start_error: Exception | None = None
     stdout = b""
     stderr = b""
     environment = os.environ.copy()
@@ -644,6 +686,7 @@ async def run_recorded_command(
         )
         commands_binding = _inode_binding(commands_metadata)
         started_at = _utc_timestamp()
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
         before = repository_state(repository_root)
         bound_head = expected_head or before.commit
 
@@ -659,6 +702,7 @@ async def run_recorded_command(
             exit_code: int,
             *,
             status: Literal["failed", "timed_out"] = "failed",
+            untrusted: bool = False,
         ) -> RecordedCommandError:
             record = CommandRecord(
                 name=name,
@@ -671,7 +715,7 @@ async def run_recorded_command(
             )
             records.append(record)
             failure_artifact = None
-            if retain_failure_tail:
+            if retain_failure_tail and not untrusted:
                 assert commands_descriptor is not None and commands_binding is not None
                 failure_artifact = _write_failure_tail(
                     session,
@@ -683,11 +727,12 @@ async def run_recorded_command(
                 )
                 if artifacts is not None:
                     artifacts.append(failure_artifact)
-            return RecordedCommandError(record, failure_artifact)
+            error_type = UntrustedCommandError if untrusted else RecordedCommandError
+            return error_type(record, failure_artifact)
 
         before_category = _failure_category_for_state(before, bound_head)
         if before_category is not None:
-            raise fail(before_category, 1)
+            raise fail(before_category, 1, untrusted=True)
         if env_overrides:
             if any(
                 not isinstance(key, str)
@@ -701,67 +746,86 @@ async def run_recorded_command(
                 raise EvidenceError("command environment overrides are invalid")
             environment.update(env_overrides)
 
-        stdout_spool = _create_private_spool(commands_descriptor, f"{name}.stdout")
-        stderr_spool = _create_private_spool(commands_descriptor, f"{name}.stderr")
-        with (
-            os.fdopen(os.dup(stdout_spool[0]), "wb", closefd=True) as stdout_handle,
-            os.fdopen(os.dup(stderr_spool[0]), "wb", closefd=True) as stderr_handle,
-        ):
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *exact_argv,
-                    cwd=os.fspath(repository_root.resolve(strict=True)),
-                    env=environment,
-                    stdout=stdout_handle,
-                    stderr=stderr_handle,
-                )
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *exact_argv,
+                cwd=os.fspath(repository_root.resolve(strict=True)),
+                env=environment,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            if process.stdout is None or process.stderr is None:
+                raise UntrustedEvidenceError("command pipes are unavailable")
+            drain_tasks = (
+                asyncio.create_task(_drain_bounded_pipe(process.stdout)),
+                asyncio.create_task(_drain_bounded_pipe(process.stderr)),
+            )
+            if process_start_verifier is not None:
                 try:
-                    await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+                    verification = process_start_verifier(process.pid)
+                    if verification is not None:
+                        await verification
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - fail closed without retention
+                    process_start_error = error
+            if process_start_error is None:
+                try:
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    await _wait_exact_child(process, remaining)
                 except TimeoutError:
                     timed_out = True
-                    process.terminate()
-                    try:
-                        await asyncio.wait_for(process.wait(), timeout=5)
-                    except TimeoutError:
-                        process.kill()
-                        await process.wait()
-                return_code = process.returncode if process.returncode is not None else 127
-            except asyncio.CancelledError:
-                cancelled = True
-                if process is not None and process.returncode is None:
-                    process.terminate()
-                    try:
-                        await asyncio.wait_for(process.wait(), timeout=5)
-                    except TimeoutError:
-                        process.kill()
-                        await process.wait()
-                raise
-            except OSError:
-                return_code = 127
-            finally:
-                stdout_handle.flush()
-                stderr_handle.flush()
-        if not _entry_matches(session_descriptor, "commands", commands_binding):
-            output_error = EvidenceError("command directory binding changed")
-        else:
+                    await _stop_exact_child(process)
+            elif process.returncode is None:
+                await _stop_exact_child(process)
+            return_code = process.returncode if process.returncode is not None else 127
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            drained: tuple[_BoundedPipeOutput, _BoundedPipeOutput] | None = None
             try:
-                stdout = _read_spool_tail(
-                    stdout_spool[0], commands_descriptor, stdout_spool[1], stdout_spool[2]
+                drained = await _collect_pipe_drains(process, drain_tasks, timeout=remaining)
+            except UntrustedEvidenceError as error:
+                output_integrity_error = error
+            if drained is None:
+                timed_out = True
+            else:
+                stdout_result, stderr_result = drained
+                stdout = stdout_result.payload
+                stderr = stderr_result.payload
+                if stdout_result.overflowed or stderr_result.overflowed:
+                    output_overflowed = True
+        except asyncio.CancelledError as error:
+            cancelled = error
+        except OSError:
+            return_code = 127
+        finally:
+            if process is not None and drain_tasks is not None:
+                cleanup = asyncio.create_task(
+                    _cleanup_process_and_pipe_drains(process, drain_tasks)
                 )
-                stderr = _read_spool_tail(
-                    stderr_spool[0], commands_descriptor, stderr_spool[1], stderr_spool[2]
-                )
-            except EvidenceError as error:
-                output_error = error
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as error:
+                    if cancelled is None:
+                        cancelled = error
+                    await asyncio.shield(cleanup)
+        if cancelled is not None:
+            raise cancelled
+        if not _entry_matches(session_descriptor, "commands", commands_binding):
+            output_integrity_error = UntrustedEvidenceError("command directory binding changed")
 
         after = repository_state(repository_root)
         after_category = _failure_category_for_state(after, bound_head)
         if after_category is not None:
-            raise fail(after_category, return_code)
-        if output_error is not None:
-            raise fail("unsafe_output", return_code)
+            raise fail(after_category, return_code, untrusted=True)
+        if process_start_error is not None:
+            raise fail("unsafe_output", return_code, untrusted=True)
+        if output_integrity_error is not None:
+            raise fail("unsafe_output", return_code, untrusted=True)
         if timed_out:
             raise fail("timeout", return_code, status="timed_out")
+        if output_overflowed:
+            raise fail("unsafe_output", return_code)
         if return_code != 0:
             raise fail("nonzero_exit", return_code)
         try:
@@ -781,24 +845,9 @@ async def run_recorded_command(
         records.append(record)
         return record
     finally:
-        cleanup_error: OSError | EvidenceError | None = None
         if commands_descriptor is not None:
-            for spool in (stdout_spool, stderr_spool):
-                if spool is not None:
-                    error = _erase_and_unlink_spool(
-                        spool[0], commands_descriptor, spool[1], spool[2]
-                    )
-                    cleanup_error = cleanup_error or error
-            try:
-                os.close(commands_descriptor)
-            except OSError as error:
-                cleanup_error = cleanup_error or error
-        try:
-            os.close(session_descriptor)
-        except OSError as error:
-            cleanup_error = cleanup_error or error
-        if cleanup_error is not None and output_error is None and not cancelled:
-            raise EvidenceError("cannot delete raw command spool") from cleanup_error
+            os.close(commands_descriptor)
+        os.close(session_descriptor)
 
 
 def _read_unity_xml(path: Path, not_before_ns: int | None) -> bytes:
@@ -930,11 +979,11 @@ def _require_unity_artifact_binding(
     artifact_metadata: os.stat_result,
 ) -> None:
     if not _session_path_matches_descriptor(session_dir, session_metadata):
-        raise EvidenceError("Unity artifact session binding changed")
+        raise UntrustedEvidenceError("Unity artifact session binding changed")
     try:
         parent_descriptor = os.dup(session_descriptor)
     except OSError as error:
-        raise EvidenceError("cannot revalidate Unity artifact binding") from error
+        raise UntrustedEvidenceError("cannot revalidate Unity artifact binding") from error
     artifact_descriptor: int | None = None
     try:
         for component in parent_components:
@@ -948,7 +997,7 @@ def _require_unity_artifact_binding(
             os.close(previous_descriptor)
         current_parent = os.fstat(parent_descriptor)
         if _inode_binding(current_parent) != parent_binding:
-            raise EvidenceError("Unity artifact parent binding changed")
+            raise UntrustedEvidenceError("Unity artifact parent binding changed")
         artifact_descriptor = os.open(
             artifact_name,
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -958,17 +1007,17 @@ def _require_unity_artifact_binding(
         if not stat.S_ISREG(current_artifact.st_mode) or _unity_snapshot_binding(
             current_artifact
         ) != _unity_snapshot_binding(artifact_metadata):
-            raise EvidenceError("Unity artifact file binding changed")
-    except EvidenceError:
+            raise UntrustedEvidenceError("Unity artifact file binding changed")
+    except UntrustedEvidenceError:
         raise
     except OSError as error:
-        raise EvidenceError("cannot revalidate Unity artifact binding") from error
+        raise UntrustedEvidenceError("cannot revalidate Unity artifact binding") from error
     finally:
         if artifact_descriptor is not None:
             os.close(artifact_descriptor)
         os.close(parent_descriptor)
     if not _session_path_matches_descriptor(session_dir, session_metadata):
-        raise EvidenceError("Unity artifact session binding changed")
+        raise UntrustedEvidenceError("Unity artifact session binding changed")
 
 
 def _unity_count(root: ET.Element, name: str) -> int:
@@ -1066,6 +1115,39 @@ def _verify_unity_xml_payload(
     return counts
 
 
+def _assert_no_log_files_below(descriptor: int) -> None:
+    """Fail closed if an anchored directory tree contains a Unity log file."""
+
+    for name in os.listdir(descriptor):
+        try:
+            metadata = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        except OSError as error:
+            raise UntrustedEvidenceError("cannot inspect session for Unity logs") from error
+        if stat.S_ISREG(metadata.st_mode):
+            if name.lower().endswith(".log"):
+                raise UntrustedEvidenceError("Unity log file appeared in the evidence session")
+            continue
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise UntrustedEvidenceError("unsafe entry appeared while checking Unity logs")
+        child: int | None = None
+        try:
+            child = os.open(name, _directory_open_flags(), dir_fd=descriptor)
+            opened = os.fstat(child)
+            if _inode_binding(opened) != _inode_binding(metadata):
+                raise UntrustedEvidenceError("session directory changed while checking Unity logs")
+            _assert_no_log_files_below(child)
+            after = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if _inode_binding(after) != _inode_binding(opened):
+                raise UntrustedEvidenceError("session directory changed while checking Unity logs")
+        except UntrustedEvidenceError:
+            raise
+        except OSError as error:
+            raise UntrustedEvidenceError("cannot inspect session for Unity logs") from error
+        finally:
+            if child is not None:
+                os.close(child)
+
+
 async def run_unity_command(
     mode: Literal["editmode", "playmode"],
     argv: Sequence[str],
@@ -1073,13 +1155,13 @@ async def run_unity_command(
     repository_root: Path,
     session_dir: Path,
     result_path: Path,
-    log_path: Path,
     records: list[CommandRecord],
     artifacts: list[ArtifactRecord],
     expected_head: str | None = None,
     timeout_seconds: float = 900.0,
     env_overrides: Mapping[str, str] | None = None,
     retain_failure_tail: bool = False,
+    process_start_verifier: ProcessStartVerifier | None = None,
 ) -> CommandRecord:
     """Run one native Unity lane, retaining only verified XML and parsed counts."""
 
@@ -1092,28 +1174,25 @@ async def run_unity_command(
     else:
         raise EvidenceError("Unity mode is invalid")
     result_components = _artifact_relative_components(session_dir, result_path)
-    log_components = _artifact_relative_components(session_dir, log_path)
-    if result_components[:-1] != log_components[:-1] or result_components[-1] == log_components[-1]:
-        raise EvidenceError("Unity outputs must use one anchored parent and distinct names")
     session_descriptor, _, session_metadata = _open_session_directory(session_dir)
     unity_descriptor: int | None = None
     unity_binding: tuple[int, int] | None = None
     verified_snapshot: _UnityXmlSnapshot | None = None
     verified_artifact: ArtifactRecord | None = None
-    succeeded = False
-    cancelled = False
     try:
         unity_descriptor, unity_metadata = _open_or_create_directory_below(
             session_descriptor, result_components[:-1]
         )
         unity_binding = _inode_binding(unity_metadata)
-        for stale_name in (result_components[-1], log_components[-1]):
-            try:
-                os.unlink(stale_name, dir_fd=unity_descriptor)
-            except FileNotFoundError:
-                pass
-            except OSError as error:
-                raise EvidenceError("cannot remove stale Unity output") from error
+        _assert_no_log_files_below(session_descriptor)
+        try:
+            os.stat(result_components[-1], dir_fd=unity_descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise UntrustedEvidenceError("cannot inspect Unity result path") from error
+        else:
+            raise UntrustedEvidenceError("Unity XML already exists before launch")
         not_before_ns = time.time_ns()
 
         def parse(_stdout: bytes, _stderr: bytes) -> UnitySummary:
@@ -1151,21 +1230,46 @@ async def run_unity_command(
                 inconclusive=counts.inconclusive,
             )
 
-        record = await run_recorded_command(
-            name,
-            argv,
-            repository_root=repository_root,
-            session_dir=session_dir,
-            parser=parse,
-            records=records,
-            artifacts=artifacts,
-            expected_head=expected_head,
-            timeout_seconds=timeout_seconds,
-            env_overrides=env_overrides,
-            retain_failure_tail=retain_failure_tail,
-        )
+        try:
+            record = await run_recorded_command(
+                name,
+                argv,
+                repository_root=repository_root,
+                session_dir=session_dir,
+                parser=parse,
+                records=records,
+                artifacts=artifacts,
+                expected_head=expected_head,
+                timeout_seconds=timeout_seconds,
+                env_overrides=env_overrides,
+                retain_failure_tail=retain_failure_tail,
+                process_start_verifier=process_start_verifier,
+            )
+        except asyncio.CancelledError as error:
+            _assert_no_log_files_below(session_descriptor)
+            try:
+                os.stat(result_components[-1], dir_fd=unity_descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                raise error
+            except OSError as inspect_error:
+                raise UntrustedEvidenceError(
+                    "cannot inspect cancelled Unity XML"
+                ) from inspect_error
+            raise UntrustedEvidenceError("partial Unity XML remained after cancellation") from error
+        except RecordedCommandError as error:
+            _assert_no_log_files_below(session_descriptor)
+            try:
+                os.stat(result_components[-1], dir_fd=unity_descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                if error.record.summary.category == "invalid_summary":
+                    raise UntrustedEvidenceError("Unity XML is missing or invalid") from error
+                raise error
+            except OSError as inspect_error:
+                raise UntrustedEvidenceError("cannot inspect failed Unity XML") from inspect_error
+            raise UntrustedEvidenceError("Unity XML from a failed command is untrusted") from error
+        _assert_no_log_files_below(session_descriptor)
         if verified_snapshot is None or verified_artifact is None or unity_binding is None:
-            raise EvidenceError("Unity artifact snapshot is missing")
+            raise UntrustedEvidenceError("Unity artifact snapshot is missing")
         _require_unity_artifact_binding(
             session_dir,
             session_descriptor,
@@ -1176,34 +1280,11 @@ async def run_unity_command(
             verified_snapshot.metadata,
         )
         artifacts.append(verified_artifact)
-        succeeded = True
         return record
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
     finally:
-        cleanup_error: OSError | None = None
         if unity_descriptor is not None:
-            cleanup_names = [log_components[-1]]
-            if not succeeded:
-                cleanup_names.append(result_components[-1])
-            for cleanup_name in cleanup_names:
-                try:
-                    os.unlink(cleanup_name, dir_fd=unity_descriptor)
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    cleanup_error = cleanup_error or error
-            try:
-                os.close(unity_descriptor)
-            except OSError as error:
-                cleanup_error = cleanup_error or error
-        try:
-            os.close(session_descriptor)
-        except OSError as error:
-            cleanup_error = cleanup_error or error
-        if cleanup_error is not None and not cancelled:
-            raise EvidenceError("cannot delete raw Unity output") from cleanup_error
+            os.close(unity_descriptor)
+        os.close(session_descriptor)
 
 
 def _new_session_id() -> str:
@@ -1250,14 +1331,149 @@ def _reject_symlink_components(path: Path) -> None:
             raise EvidenceError("evidence root and its ancestors must not be symlinks")
 
 
-def create_session(evidence_root: Path, repository_root: Path) -> Path:
-    """Create a fresh private evidence session outside the selected Git worktree."""
+def _open_or_create_absolute_directory(path: Path) -> tuple[int, os.stat_result]:
+    absolute = Path(os.path.abspath(path))
+    if not absolute.is_absolute():
+        raise EvidenceError("anchored directory path must be absolute")
+    try:
+        descriptor = os.open(os.path.sep, _directory_open_flags())
+    except OSError as error:
+        raise EvidenceError("cannot anchor absolute directory traversal") from error
+    try:
+        for component in absolute.parts[1:]:
+            if component in {"", ".", ".."}:
+                raise EvidenceError("anchored directory path is unsafe")
+            try:
+                os.mkdir(component, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise EvidenceError("cannot create anchored directory") from error
+            try:
+                child = os.open(component, _directory_open_flags(), dir_fd=descriptor)
+            except OSError as error:
+                raise EvidenceError("anchored directory component is unsafe") from error
+            child_metadata = os.fstat(child)
+            if not stat.S_ISDIR(child_metadata.st_mode):
+                os.close(child)
+                raise EvidenceError("anchored directory component must be a directory")
+            os.close(descriptor)
+            descriptor = child
+        return descriptor, os.fstat(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_absolute_directory(path: Path) -> tuple[int, os.stat_result]:
+    absolute = Path(os.path.abspath(path))
+    if not absolute.is_absolute():
+        raise EvidenceError("anchored directory path must be absolute")
+    try:
+        descriptor = os.open(os.path.sep, _directory_open_flags())
+    except OSError as error:
+        raise EvidenceError("cannot anchor absolute directory traversal") from error
+    try:
+        for component in absolute.parts[1:]:
+            if component in {"", ".", ".."}:
+                raise EvidenceError("anchored directory path is unsafe")
+            try:
+                child = os.open(component, _directory_open_flags(), dir_fd=descriptor)
+            except OSError as error:
+                raise EvidenceError("anchored directory component is unsafe") from error
+            os.close(descriptor)
+            descriptor = child
+        return descriptor, os.fstat(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+class EvidenceSessionAnchor:
+    """One newly created evidence session held open from creation through use."""
+
+    __slots__ = (
+        "root_descriptor",
+        "root_metadata",
+        "root_path",
+        "session_descriptor",
+        "session_metadata",
+        "session_path",
+    )
+
+    def __init__(
+        self,
+        session_path: Path,
+        root_descriptor: int,
+        root_metadata: os.stat_result,
+        session_descriptor: int,
+        session_metadata: os.stat_result,
+    ) -> None:
+        self.session_path = session_path
+        self.root_path = session_path.parent
+        self.root_descriptor = root_descriptor
+        self.root_metadata = root_metadata
+        self.session_descriptor = session_descriptor
+        self.session_metadata = session_metadata
+
+    def verify(self) -> None:
+        if self.root_descriptor < 0 or self.session_descriptor < 0:
+            raise EvidenceError("evidence session anchor is closed")
+        try:
+            root_opened = os.fstat(self.root_descriptor)
+            session_opened = os.fstat(self.session_descriptor)
+            anchored_session = os.stat(
+                self.session_path.name,
+                dir_fd=self.root_descriptor,
+                follow_symlinks=False,
+            )
+            public_root_descriptor, public_root = _open_absolute_directory(self.root_path)
+            try:
+                public_session = os.stat(
+                    self.session_path.name,
+                    dir_fd=public_root_descriptor,
+                    follow_symlinks=False,
+                )
+            finally:
+                os.close(public_root_descriptor)
+        except EvidenceError:
+            raise
+        except OSError as error:
+            raise EvidenceError("evidence session anchor binding cannot be verified") from error
+        if (
+            _inode_binding(root_opened) != _inode_binding(self.root_metadata)
+            or _inode_binding(public_root) != _inode_binding(self.root_metadata)
+            or _inode_binding(session_opened) != _inode_binding(self.session_metadata)
+            or _inode_binding(anchored_session) != _inode_binding(self.session_metadata)
+            or _inode_binding(public_session) != _inode_binding(self.session_metadata)
+        ):
+            raise EvidenceError("evidence root or session binding changed")
+
+    def close(self) -> None:
+        session_descriptor = self.session_descriptor
+        root_descriptor = self.root_descriptor
+        self.session_descriptor = -1
+        self.root_descriptor = -1
+        try:
+            if session_descriptor >= 0:
+                os.close(session_descriptor)
+        finally:
+            if root_descriptor >= 0:
+                os.close(root_descriptor)
+
+
+_SESSION_CREATED_HOOK: Callable[[EvidenceSessionAnchor], None] | None = None
+
+
+def create_session_anchor(
+    evidence_root: Path,
+    repository_root: Path,
+) -> EvidenceSessionAnchor:
+    """Create and return a fresh session without closing its creation descriptors."""
 
     repository = repository_root.resolve(strict=True)
     worktree = _git_worktree_root(repository)
-    root_input = evidence_root.expanduser().absolute()
-    _reject_symlink_components(root_input)
-    root = root_input.resolve(strict=False)
+    root = Path(os.path.abspath(evidence_root.expanduser()))
     if root == worktree or _is_relative_to(root, worktree):
         raise EvidenceError("evidence root must be outside Git worktree")
 
@@ -1270,21 +1486,80 @@ def create_session(evidence_root: Path, repository_root: Path) -> Path:
         if root == parent:
             raise EvidenceError("evidence root must be outside Git worktree parent")
 
+    root_descriptor: int | None = None
+    session_descriptor: int | None = None
+    anchor: EvidenceSessionAnchor | None = None
+    handoff_complete = False
+    session_name = _new_session_id()
+    if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
+        raise EvidenceError("evidence session name is unsafe")
+    session = root / session_name
     try:
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    except OSError as error:
-        raise EvidenceError("cannot create evidence root") from error
-    if not root.is_dir():
-        raise EvidenceError("evidence root must be a directory")
-
-    session = root / _new_session_id()
-    try:
-        session.mkdir(mode=0o700)
+        _reject_symlink_components(root)
+        root_descriptor, root_metadata = _open_or_create_absolute_directory(root)
+        public_root = root.lstat()
+        if (
+            stat.S_ISLNK(public_root.st_mode)
+            or not stat.S_ISDIR(public_root.st_mode)
+            or _inode_binding(public_root) != _inode_binding(root_metadata)
+        ):
+            raise EvidenceError("evidence root binding changed")
+        os.mkdir(session_name, 0o700, dir_fd=root_descriptor)
+        session_descriptor = os.open(
+            session_name,
+            _directory_open_flags(),
+            dir_fd=root_descriptor,
+        )
+        os.fchmod(session_descriptor, 0o700)
+        session_metadata = os.fstat(session_descriptor)
+        anchored_entry = os.stat(
+            session_name,
+            dir_fd=root_descriptor,
+            follow_symlinks=False,
+        )
+        public_session = session.lstat()
+        if (
+            not stat.S_ISDIR(session_metadata.st_mode)
+            or _inode_binding(session_metadata) != _inode_binding(anchored_entry)
+            or _inode_binding(session_metadata) != _inode_binding(public_session)
+            or _inode_binding(root.lstat()) != _inode_binding(root_metadata)
+        ):
+            raise EvidenceError("evidence session binding changed during creation")
+        anchor = EvidenceSessionAnchor(
+            session,
+            root_descriptor,
+            root_metadata,
+            session_descriptor,
+            session_metadata,
+        )
+        root_descriptor = None
+        session_descriptor = None
+        if _SESSION_CREATED_HOOK is not None:
+            _SESSION_CREATED_HOOK(anchor)
+        anchor.verify()
+        handoff_complete = True
+        return anchor
     except FileExistsError as error:
         raise EvidenceError("evidence session already exists") from error
     except OSError as error:
         raise EvidenceError("cannot create evidence session") from error
-    return session
+    finally:
+        if anchor is not None and not handoff_complete:
+            anchor.close()
+        if session_descriptor is not None:
+            os.close(session_descriptor)
+        if root_descriptor is not None:
+            os.close(root_descriptor)
+
+
+def create_session(evidence_root: Path, repository_root: Path) -> Path:
+    """Create a fresh private evidence session outside the selected Git worktree."""
+
+    anchor = create_session_anchor(evidence_root, repository_root)
+    try:
+        return anchor.session_path
+    finally:
+        anchor.close()
 
 
 def _directory_open_flags() -> int:

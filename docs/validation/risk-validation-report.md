@@ -88,15 +88,35 @@ Missing evidence:
 - macOS `spctl --assess` reports `Unnotarized Developer ID` for the installed
   bundle. The passing strict code-signature verification is recorded above,
   but this independent platform-assessment caveat remains visible.
-- The successful native XML and logs are local ignored files at fixed default
-  names. They establish the current local result, but they are not yet a
+- The successful native XML is currently a local ignored file at a fixed
+  default name. It establishes the current local result, but it is not yet a
   durable P0 evidence set: a later run can overwrite them, and no manifest
   binds their freshness, process exits, counts, sentinels, digests, Git commit,
   or Unity revision.
-- The current launcher accepts an external results directory, but there is no
-  unique-session runner or strict evidence verifier yet.
-- Raw Unity licensing logs can contain machine identifiers and must not be
-  copied into public or version-controlled evidence.
+- The launcher and strict unique-session verifier are implemented, but they
+  have not yet produced the required retained real-macOS Unity session.
+- Raw Unity licensing logs can contain machine identifiers. The P0 runner must
+  route them through bounded in-memory pipes with `-logFile -`; a `.log` file
+  appearing in a session makes that session untrusted and aborts publication.
+- Evidence publication treats the anchored source as strictly read-only. An
+  exit-1 failure manifest is possible only when the complete source tree is an
+  exact safe allowlist; extras or binding changes leave the original mode-0700
+  session untouched and abort as exit 2. Each source file's device, inode, mode,
+  size, link count, modification time and change time stay bound across reads,
+  final snapshotting and the check immediately before exchange; `nlink` must
+  remain one throughout. Partial runner-created targets are never recursively
+  cleaned, renamed or otherwise mutated after failure: every one keeps the
+  neutral `.staging-*` name it received at creation.
+- Arbitrary `--session-pointer` paths are unsafe under the namespace threat
+  model. The compatibility option is now rejected before session creation; the
+  runner prints the fresh absolute `session_path` to stdout instead. This is an
+  intentional breaking change.
+- A completed P0 claim still needs one real macOS Unity session. Every completed
+  atomic exchange retains the pre-closed old source snapshot under the same
+  neutral `.staging-*` name, including an exit 2 detected only after exchange.
+  The hidden name makes no trust claim; only a public session with a verified
+  manifest does. Staging entries accumulate until an operator inspects and
+  archives or removes them under an explicit retention plan.
 
 The native run now demonstrates locally that invalid plans fall back without
 reaching normal playback. Gate 2 remains partial because that result has not

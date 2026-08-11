@@ -1271,6 +1271,97 @@ async def test_run_recorded_command_records_exact_process_and_merges_environment
 
 
 @pytest.mark.asyncio
+async def test_run_recorded_command_verifies_started_process_before_waiting(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    verified_pids: list[int] = []
+
+    async def verify_process(pid: int) -> None:
+        assert pid > 0
+        verified_pids.append(pid)
+
+    await run_recorded_command(
+        "sync",
+        (sys.executable, "-c", "print('ok')"),
+        repository_root=repository,
+        session_dir=session,
+        parser=lambda _stdout, _stderr: DependencySyncSummary(kind="dependency_sync", passed=True),
+        records=[],
+        expected_head=head,
+        process_start_verifier=verify_process,
+    )
+
+    assert len(verified_pids) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_fails_closed_when_process_verifier_rejects(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+
+    async def reject_process(_pid: int) -> None:
+        raise EvidenceError("unexpected executable")
+
+    with pytest.raises(p0_evidence.UntrustedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "import time; time.sleep(5)"),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=records,
+            expected_head=head,
+            process_start_verifier=reject_process,
+        )
+
+    assert raised.value.record.summary == FailureSummary(
+        kind="failure",
+        category="unsafe_output",
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_bounds_inherited_pipe_eof_wait(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    code = (
+        "import subprocess,sys;"
+        "subprocess.Popen([sys.executable,'-c','import time;time.sleep(2)'],"
+        "stdout=sys.stdout,stderr=sys.stderr)"
+    )
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await asyncio.wait_for(
+            run_recorded_command(
+                "sync",
+                (sys.executable, "-c", code),
+                repository_root=repository,
+                session_dir=session,
+                parser=lambda _stdout, _stderr: DependencySyncSummary(
+                    kind="dependency_sync", passed=True
+                ),
+                records=[],
+                expected_head=head,
+                timeout_seconds=0.1,
+            ),
+            timeout=0.75,
+        )
+
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="timeout")
+    assert list((session / "commands").iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_run_recorded_command_rejects_symlinked_session_directory(tmp_path: Path) -> None:
     repository, head = _git_repository(tmp_path / "repository")
     real_session = tmp_path / "real-session"
@@ -1293,52 +1384,97 @@ async def test_run_recorded_command_rejects_symlinked_session_directory(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_run_recorded_command_fails_closed_if_raw_spool_cannot_be_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("size", "overflow"),
+    [
+        (p0_evidence.MAX_COMMAND_OUTPUT_BYTES - 1, False),
+        (p0_evidence.MAX_COMMAND_OUTPUT_BYTES, False),
+        (p0_evidence.MAX_COMMAND_OUTPUT_BYTES + 1, True),
+    ],
+)
+async def test_run_recorded_command_bounds_pipe_without_disk_spool(
+    tmp_path: Path, size: int, overflow: bool
 ) -> None:
     repository, head = _git_repository(tmp_path / "repository")
     session = tmp_path / "session"
     session.mkdir(mode=0o700)
-    real_unlink = os.unlink
+    parsed: list[bytes] = []
 
-    def refusing_unlink(path: str | bytes | int, *, dir_fd: int | None = None) -> None:
-        if isinstance(path, (str, bytes)) and os.fsdecode(path).endswith(".spool"):
-            raise PermissionError("simulated refusal")
-        real_unlink(path, dir_fd=dir_fd)
+    def parser(stdout: bytes, stderr: bytes) -> DependencySyncSummary:
+        parsed.append(stdout)
+        assert stderr == b""
+        return DependencySyncSummary(kind="dependency_sync", passed=True)
 
-    monkeypatch.setattr(p0_evidence.os, "unlink", refusing_unlink)
-
-    with pytest.raises(EvidenceError, match="spool"):
-        await run_recorded_command(
-            "sync",
-            (sys.executable, "-c", "print('ok')"),
-            repository_root=repository,
-            session_dir=session,
-            parser=lambda _stdout, _stderr: DependencySyncSummary(
-                kind="dependency_sync", passed=True
-            ),
-            records=[],
-            expected_head=head,
+    run = run_recorded_command(
+        "sync",
+        (sys.executable, "-c", f"import sys;sys.stdout.buffer.write(b'x'*{size})"),
+        repository_root=repository,
+        session_dir=session,
+        parser=parser,
+        records=[],
+        expected_head=head,
+        timeout_seconds=5,
+    )
+    if overflow:
+        with pytest.raises(RecordedCommandError) as raised:
+            await run
+        assert type(raised.value) is RecordedCommandError
+        assert raised.value.record.summary == FailureSummary(
+            kind="failure", category="unsafe_output"
         )
+        assert parsed == []
+    else:
+        await run
+        assert parsed == [b"x" * size]
+    assert list((session / "commands").iterdir()) == []
 
 
 @pytest.mark.asyncio
-async def test_run_recorded_command_anchors_spools_across_commands_directory_replacement(
+async def test_run_recorded_command_types_command_directory_tamper_as_untrusted(
     tmp_path: Path,
 ) -> None:
     repository, head = _git_repository(tmp_path / "repository")
     session = tmp_path / "session"
     session.mkdir(mode=0o700)
     moved = session / "commands-moved"
-    records: list[CommandRecord] = []
-    parsed = False
     code = (
-        "from pathlib import Path; "
-        f"session=Path({str(session)!r}); "
-        f"(session/'commands').rename(Path({str(moved)!r})); "
-        "(session/'commands').mkdir(); "
-        "print('raw-secret')"
+        "from pathlib import Path;"
+        f"session=Path({str(session)!r});"
+        f"(session/'commands').rename(Path({str(moved)!r}));"
+        "(session/'commands').mkdir();print('ok')"
     )
+    artifacts: list[ArtifactRecord] = []
+
+    with pytest.raises(p0_evidence.UntrustedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            artifacts=artifacts,
+            expected_head=head,
+            timeout_seconds=5,
+            retain_failure_tail=True,
+        )
+
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="unsafe_output")
+    assert artifacts == []
+    assert list((session / "commands").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_drains_huge_stdout_and_stderr_without_deadlock(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    size = p0_evidence.MAX_COMMAND_OUTPUT_BYTES * 16
+    parsed = False
 
     def parser(_stdout: bytes, _stderr: bytes) -> DependencySyncSummary:
         nonlocal parsed
@@ -1348,85 +1484,107 @@ async def test_run_recorded_command_anchors_spools_across_commands_directory_rep
     with pytest.raises(RecordedCommandError) as raised:
         await run_recorded_command(
             "sync",
-            (sys.executable, "-c", code),
+            (
+                sys.executable,
+                "-c",
+                (
+                    f"import sys;sys.stdout.buffer.write(b'o'*{size});"
+                    f"sys.stderr.buffer.write(b'e'*{size})"
+                ),
+            ),
             repository_root=repository,
             session_dir=session,
             parser=parser,
-            records=records,
+            records=[],
             expected_head=head,
+            timeout_seconds=5,
         )
 
     assert raised.value.record.summary == FailureSummary(kind="failure", category="unsafe_output")
     assert parsed is False
-    assert not list(session.rglob("*.spool"))
-    assert all(
-        b"raw-secret" not in path.read_bytes() for path in session.rglob("*") if path.is_file()
-    )
+    assert list((session / "commands").iterdir()) == []
 
 
 @pytest.mark.asyncio
-async def test_run_recorded_command_rejects_spool_path_replacement_without_parsing_it(
+async def test_run_recorded_command_cancellation_leaves_no_raw_output_file(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    task = asyncio.create_task(
+        run_recorded_command(
+            "sync",
+            (
+                sys.executable,
+                "-c",
+                "import sys,time;sys.stdout.write('secret');sys.stdout.flush();time.sleep(10)",
+            ),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            expected_head=head,
+            timeout_seconds=20,
+        )
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list((session / "commands").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_cancellation_during_descendant_pipe_drain_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repository, head = _git_repository(tmp_path / "repository")
     session = tmp_path / "session"
     session.mkdir(mode=0o700)
-    records: list[CommandRecord] = []
-    parsed: list[bytes] = []
-    real_read = p0_evidence._read_spool_tail
-    raced = False
+    descriptor_count = len(os.listdir("/dev/fd"))
+    entered_drain = asyncio.Event()
+    real_collect = p0_evidence._collect_pipe_drains
 
-    def racing_read(*args: object) -> bytes:
-        nonlocal raced
-        if not raced:
-            raced = True
-            if len(args) == 1:
-                path = args[0]
-                assert isinstance(path, Path)
-                path.rename(path.with_name(f"{path.name}.moved"))
-                path.write_bytes(b"injected")
-            else:
-                _descriptor, directory_descriptor, name, _expected = args
-                assert isinstance(directory_descriptor, int) and isinstance(name, str)
-                os.rename(
-                    name,
-                    f"{name}.moved",
-                    src_dir_fd=directory_descriptor,
-                    dst_dir_fd=directory_descriptor,
-                )
-                competitor = os.open(
-                    name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600,
-                    dir_fd=directory_descriptor,
-                )
-                try:
-                    os.write(competitor, b"injected")
-                finally:
-                    os.close(competitor)
-        return real_read(*args)  # type: ignore[arg-type]
+    async def observe_drain(*args: object, **kwargs: object) -> object:
+        entered_drain.set()
+        return await real_collect(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(p0_evidence, "_read_spool_tail", racing_read)
-
-    with pytest.raises(RecordedCommandError) as raised:
-        await run_recorded_command(
+    monkeypatch.setattr(p0_evidence, "_collect_pipe_drains", observe_drain)
+    code = (
+        "import subprocess,sys;"
+        "subprocess.Popen([sys.executable,'-c','import time;time.sleep(10)'],"
+        "stdout=sys.stdout,stderr=sys.stderr)"
+    )
+    task = asyncio.create_task(
+        run_recorded_command(
             "sync",
-            (sys.executable, "-c", "print('raw-secret')"),
+            (sys.executable, "-c", code),
             repository_root=repository,
             session_dir=session,
-            parser=lambda stdout, _stderr: (
-                parsed.append(stdout) or DependencySyncSummary(kind="dependency_sync", passed=True)
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
             ),
-            records=records,
+            records=[],
             expected_head=head,
+            timeout_seconds=20,
         )
-
-    assert raced is True
-    assert parsed == []
-    assert raised.value.record.summary == FailureSummary(kind="failure", category="unsafe_output")
-    assert all(
-        b"raw-secret" not in path.read_bytes() for path in session.rglob("*") if path.is_file()
     )
+    await asyncio.wait_for(entered_drain.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=0.75)
+    await asyncio.sleep(0)
+
+    leaked_drains = [
+        pending
+        for pending in asyncio.all_tasks()
+        if pending is not asyncio.current_task()
+        and "_drain_bounded_pipe" in pending.get_coro().__qualname__
+    ]
+    assert leaked_drains == []
+    assert len(os.listdir("/dev/fd")) <= descriptor_count
+    assert list((session / "commands").iterdir()) == []
 
 
 @pytest.mark.asyncio
@@ -1473,6 +1631,44 @@ async def test_run_recorded_command_records_nonzero_before_raising_and_removes_r
     assert str(repository) not in retained
     assert str(Path.home()) not in retained
     assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_never_persists_non_utf8_unframed_stream_bytes(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    artifacts: list[ArtifactRecord] = []
+    code = (
+        "import sys;"
+        "sys.stdout.buffer.write(b'\\xffPRIVATE-OUT');"
+        "sys.stderr.buffer.write(b'\\x00PRIVATE-ERR');"
+        "raise SystemExit(7)"
+    )
+
+    with pytest.raises(RecordedCommandError):
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            artifacts=artifacts,
+            expected_head=head,
+            retain_failure_tail=True,
+            timeout_seconds=5,
+        )
+
+    assert len(artifacts) == 1
+    retained = (session / artifacts[0].path).read_bytes()
+    assert retained == b"failure_category=nonzero_exit\n"
+    assert b"PRIVATE-OUT" not in retained and b"PRIVATE-ERR" not in retained
+    assert all(b"PRIVATE" not in path.read_bytes() for path in session.rglob("*") if path.is_file())
 
 
 @pytest.mark.asyncio
@@ -1639,6 +1835,7 @@ async def test_run_recorded_command_rejects_summary_with_forged_kind_and_extra_f
         )
 
     assert raised.value.record.summary == FailureSummary(kind="failure", category="invalid_summary")
+    assert list((session / "commands").iterdir()) == []
 
 
 def _unity_xml(required: tuple[str, ...], **overrides: str) -> bytes:
@@ -1798,8 +1995,73 @@ def test_verify_unity_xml_rejects_invalid_nested_suite_summaries(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "nonzero", "timeout", "invalid-xml"])
-async def test_run_unity_command_always_deletes_raw_launcher_log(
+async def test_run_unity_command_preserves_verified_xml_without_creating_log(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    unity_dir = session / "unity"
+    unity_dir.mkdir(parents=True, mode=0o700)
+    xml_path = unity_dir / "editmode.xml"
+    payload = _unity_xml(EDITMODE_SENTINELS)
+    code = f"import pathlib; pathlib.Path({str(xml_path)!r}).write_bytes({payload!r})"
+    records: list[CommandRecord] = []
+    artifacts: list[ArtifactRecord] = []
+
+    result = await run_unity_command(
+        "editmode",
+        (sys.executable, "-c", code),
+        repository_root=repository,
+        session_dir=session,
+        result_path=xml_path,
+        records=records,
+        artifacts=artifacts,
+        expected_head=head,
+        timeout_seconds=5,
+    )
+
+    assert result.summary.total == len(EDITMODE_SENTINELS)
+    assert artifacts == [record_artifact(session, xml_path, "unity_xml")]
+    assert xml_path.read_bytes() == payload
+    assert list(session.rglob("*.log")) == []
+
+
+@pytest.mark.asyncio
+async def test_run_unity_command_treats_any_session_log_as_untrusted_without_unlinking(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    unity_dir = session / "unity"
+    unity_dir.mkdir(parents=True, mode=0o700)
+    xml_path = unity_dir / "editmode.xml"
+    log_path = unity_dir / "unexpected.log"
+    code = (
+        "import pathlib; "
+        f"pathlib.Path({str(xml_path)!r}).write_bytes({_unity_xml(EDITMODE_SENTINELS)!r}); "
+        f"pathlib.Path({str(log_path)!r}).write_bytes(b'machine-license')"
+    )
+
+    with pytest.raises(EvidenceError, match="log"):
+        await run_unity_command(
+            "editmode",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            result_path=xml_path,
+            records=[],
+            artifacts=[],
+            expected_head=head,
+            timeout_seconds=5,
+        )
+
+    assert log_path.read_bytes() == b"machine-license"
+    assert xml_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["invalid-xml", "nonzero-with-xml"])
+async def test_run_unity_command_rejects_untrusted_xml_without_deleting_it(
     tmp_path: Path, outcome: str
 ) -> None:
     repository, head = _git_repository(tmp_path / "repository")
@@ -1807,52 +2069,50 @@ async def test_run_unity_command_always_deletes_raw_launcher_log(
     unity_dir = session / "unity"
     unity_dir.mkdir(parents=True, mode=0o700)
     xml_path = unity_dir / "editmode.xml"
-    log_path = unity_dir / "editmode.log"
-    payload = _unity_xml(EDITMODE_SENTINELS) if outcome == "success" else b"<broken"
-    exit_code = 3 if outcome == "nonzero" else 0
-    sleep = 1 if outcome == "timeout" else 0
+    payload = b"<broken"
+    exit_code = 3 if outcome == "nonzero-with-xml" else 0
     code = (
-        "import pathlib,sys,time; "
-        f"pathlib.Path({str(log_path)!r}).write_text('machine-license'); "
+        "import pathlib; "
         f"pathlib.Path({str(xml_path)!r}).write_bytes({payload!r}); "
-        f"time.sleep({sleep}); raise SystemExit({exit_code})"
+        f"raise SystemExit({exit_code})"
     )
-    records: list[CommandRecord] = []
-    artifacts: list[ArtifactRecord] = []
-    timeout = 0.05 if outcome == "timeout" else 5
 
-    if outcome == "success":
-        result = await run_unity_command(
+    with pytest.raises(EvidenceError, match="Unity XML"):
+        await run_unity_command(
             "editmode",
             (sys.executable, "-c", code),
             repository_root=repository,
             session_dir=session,
             result_path=xml_path,
-            log_path=log_path,
-            records=records,
-            artifacts=artifacts,
+            records=[],
+            artifacts=[],
             expected_head=head,
-            timeout_seconds=timeout,
+            timeout_seconds=5,
         )
-        assert result.summary.total == len(EDITMODE_SENTINELS)
-        assert artifacts == [record_artifact(session, xml_path, "unity_xml")]
-    else:
-        with pytest.raises(RecordedCommandError):
-            await run_unity_command(
-                "editmode",
-                (sys.executable, "-c", code),
-                repository_root=repository,
-                session_dir=session,
-                result_path=xml_path,
-                log_path=log_path,
-                records=records,
-                artifacts=artifacts,
-                expected_head=head,
-                timeout_seconds=timeout,
-            )
 
-    assert not log_path.exists()
-    assert not list(session.rglob("*.spool"))
+    assert xml_path.read_bytes() == payload
+
+
+@pytest.mark.asyncio
+async def test_run_unity_command_nonzero_without_xml_is_ordinary_failure(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_unity_command(
+            "editmode",
+            (sys.executable, "-c", "raise SystemExit(3)"),
+            repository_root=repository,
+            session_dir=session,
+            result_path=session / "unity/editmode.xml",
+            records=[],
+            artifacts=[],
+            expected_head=head,
+            timeout_seconds=5,
+        )
+
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="nonzero_exit")
 
 
 @pytest.mark.asyncio
@@ -1865,9 +2125,7 @@ async def test_run_unity_command_rejects_symlinked_parent_without_unlinking_outs
     outside = tmp_path / "outside"
     outside.mkdir()
     xml_path = outside / "editmode.xml"
-    log_path = outside / "editmode.log"
     xml_path.write_bytes(b"outside-xml")
-    log_path.write_bytes(b"outside-log")
     (session / "unity").symlink_to(outside, target_is_directory=True)
     marker = tmp_path / "launched"
 
@@ -1878,29 +2136,25 @@ async def test_run_unity_command_rejects_symlinked_parent_without_unlinking_outs
             repository_root=repository,
             session_dir=session,
             result_path=session / "unity" / "editmode.xml",
-            log_path=session / "unity" / "editmode.log",
             records=[],
             artifacts=[],
             expected_head=head,
         )
 
     assert xml_path.read_bytes() == b"outside-xml"
-    assert log_path.read_bytes() == b"outside-log"
     assert not marker.exists()
 
 
 @pytest.mark.asyncio
-async def test_run_unity_command_cancellation_removes_partial_xml_and_log(tmp_path: Path) -> None:
+async def test_run_unity_command_cancellation_does_not_unlink_partial_xml(tmp_path: Path) -> None:
     repository, head = _git_repository(tmp_path / "repository")
     session = tmp_path / "session"
     unity_dir = session / "unity"
     unity_dir.mkdir(parents=True, mode=0o700)
     xml_path = unity_dir / "editmode.xml"
-    log_path = unity_dir / "editmode.log"
     code = (
         "import pathlib,time; "
         f"pathlib.Path({str(xml_path)!r}).write_bytes(b'partial-xml'); "
-        f"pathlib.Path({str(log_path)!r}).write_bytes(b'partial-log'); "
         "time.sleep(10)"
     )
     task = asyncio.create_task(
@@ -1910,7 +2164,6 @@ async def test_run_unity_command_cancellation_removes_partial_xml_and_log(tmp_pa
             repository_root=repository,
             session_dir=session,
             result_path=xml_path,
-            log_path=log_path,
             records=[],
             artifacts=[],
             expected_head=head,
@@ -1918,18 +2171,16 @@ async def test_run_unity_command_cancellation_removes_partial_xml_and_log(tmp_pa
         )
     )
     for _ in range(100):
-        if xml_path.exists() and log_path.exists():
+        if xml_path.exists():
             break
         await asyncio.sleep(0.01)
-    assert xml_path.exists() and log_path.exists()
+    assert xml_path.exists()
 
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(p0_evidence.UntrustedEvidenceError, match="partial Unity XML"):
         await task
 
-    assert not xml_path.exists()
-    assert not log_path.exists()
-    assert not list(session.rglob("*.spool"))
+    assert xml_path.read_bytes() == b"partial-xml"
 
 
 @pytest.mark.asyncio
@@ -1942,15 +2193,9 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
     unity_dir.mkdir(parents=True, mode=0o700)
     original_dir = session / "unity-original"
     xml_path = unity_dir / "editmode.xml"
-    log_path = unity_dir / "editmode.log"
     original_xml = _unity_xml(EDITMODE_SENTINELS)
     replacement_xml = _unity_xml((*EDITMODE_SENTINELS, "ReplacementSentinel"))
-    replacement_log = b"replacement-must-survive"
-    code = (
-        "import pathlib; "
-        f"pathlib.Path({str(xml_path)!r}).write_bytes({original_xml!r}); "
-        f"pathlib.Path({str(log_path)!r}).write_bytes(b'original-log')"
-    )
+    code = f"import pathlib; pathlib.Path({str(xml_path)!r}).write_bytes({original_xml!r})"
     records: list[CommandRecord] = []
     artifacts: list[ArtifactRecord] = []
     real_run = p0_evidence.run_recorded_command
@@ -1962,7 +2207,6 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
         unity_dir.rename(original_dir)
         unity_dir.mkdir(mode=0o700)
         xml_path.write_bytes(replacement_xml)
-        log_path.write_bytes(replacement_log)
         replaced = True
         return record
 
@@ -1975,7 +2219,6 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
             repository_root=repository,
             session_dir=session,
             result_path=xml_path,
-            log_path=log_path,
             records=records,
             artifacts=artifacts,
             expected_head=head,
@@ -1985,6 +2228,4 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
     assert replaced is True
     assert artifacts == []
     assert xml_path.read_bytes() == replacement_xml
-    assert log_path.read_bytes() == replacement_log
-    assert not (original_dir / "editmode.xml").exists()
-    assert not (original_dir / "editmode.log").exists()
+    assert (original_dir / "editmode.xml").read_bytes() == original_xml

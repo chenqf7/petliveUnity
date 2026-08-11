@@ -324,7 +324,7 @@ Expected: schema rejects unknown fields and unsafe paths; manifest publication i
 
 - [ ] **Step 1: Write failing command-recorder tests**
 
-Require `run_recorded_command` to use `asyncio.create_subprocess_exec` or `subprocess.run` with an argv list and `shell=False`. It records UTC bounds, exact argv and exit code. stdout/stderr first go to mode-0600 temporary spool files; a supplied parser reads bounded output and returns whitelisted scalar fields, an optional redacted bounded tail is retained for failures, and the raw spool files are deleted before manifest publication. Manifest summaries and retained tails never contain arbitrary raw logs, account details, prompts, Base64, source bytes or unredacted user/repository paths.
+Require `run_recorded_command` to use `asyncio.create_subprocess_exec` with an argv list and `shell=False`. It records UTC bounds, exact argv and exit code. stdout and stderr use independent `asyncio.subprocess.PIPE` readers that start draining concurrently as soon as the child starts. Each reader retains at most `MAX_COMMAND_OUTPUT_BYTES`, records overflow deterministically, and continues draining to EOF after overflow so a child writing heavily to both streams cannot deadlock. Child completion and both drains share one deadline; if a descendant inherits a pipe writer past that deadline, bounded cleanup closes the local pipe transports and cancels/awaits the readers without losing cancellation semantics. No raw command output or spool file is ever written to disk. A supplied parser receives bounded bytes only when neither stream overflowed and returns whitelisted scalar fields; an optional synthetic failure-category file may be retained. Manifest summaries and retained failures never contain arbitrary raw logs, account details, prompts, Base64, source bytes or unredacted user/repository paths.
 
 Test:
 
@@ -393,7 +393,7 @@ PLAYMODE_SENTINELS = (
 ```
 
 Tests must reject stale/missing XML, duplicate sentinel cases, zero tests, nonzero skipped/inconclusive, malformed numbers, a Passed root containing a failed child and symlinked XML.
-Add launcher-failure tests proving `editmode.log` and `playmode.log` are deleted in `finally` after Unity success, nonzero exit, timeout and XML-parse failure.
+Add launcher tests proving Unity is invoked with `-logFile -`, stdout/stderr remain bounded in memory, and no `.log` file is created anywhere in the session. Any `.log`, stale/tampered result binding, malformed XML, or partial XML from a failed/cancelled run makes the session untrusted; the runner must not unlink through a moved directory. Verified success XML remains retained.
 
 - [ ] **Step 3: Verify RED**
 
@@ -405,7 +405,7 @@ Expected: command, wheel and XML cases fail.
 
 - [ ] **Step 4: Implement recording and parsers**
 
-Delete `editmode.log` and `playmode.log` after each Unity run has ended; do not retain or hash raw Unity logs because they can contain licensing/machine identifiers. Delete every command's raw spool after parsing. Retain only XML, controlled JSON/text outputs, command records, parsed counts and an optional bounded redacted failure tail. Redact the repository and user-home prefixes in stored error summaries.
+Pass `-logFile -` so Unity sends its log to the same bounded in-memory pipes and cannot fall back to its user-default log. Never create, delete, or sanitize a Unity `.log` inside the evidence tree. Treat any discovered `.log`, invalid/tampered XML, or unsafe output binding as an untrusted-abort condition. Retain only verified XML, controlled JSON/text outputs, command records, parsed counts and an optional synthetic redacted failure category. Redact repository and user-home prefixes in stored summaries.
 
 - [ ] **Step 5: Verify GREEN and commit**
 
@@ -433,7 +433,7 @@ The CLI accepts:
 --evidence-root PATH    required
 --repository PATH       default current directory
 --unity-editor PATH     default the path used by scripts/unity.sh
---session-pointer PATH  optional mode-0600 atomic file containing the created session path
+--session-pointer PATH  deprecated and rejected with exit 2 before session creation
 ```
 
 Inject the command runner in tests. Require this fixed order:
@@ -574,19 +574,31 @@ For both Unity commands, merge only these overrides into the inherited environme
 
 The precheck command's captured controlled stdout becomes `identity/precheck.txt`. `verify_wheel_install.py` deletes its temporary venv and built wheel in `finally`, leaving only `python/wheel/summary.json`. `commands/` is empty on success and may contain only registered `redacted_failure_tail` files on failure.
 
-Tests must assert one failure:
+Tests must assert the three terminal states:
+
+- exit 0: a strict success manifest is atomically published;
+- exit 1: an ordinary command/validation failure whose privacy closure succeeds publishes a strict `phase_status="failed"` manifest;
+- exit 2: unsafe path/binding, unknown directory, concurrent tamper, privacy-closure failure, post-seal tamper, or missing platform atomic exchange reports `untrusted_aborted` and makes no success or ordinary-failure claim. Every runner-created publication target starts and remains under one neutral `.staging-*` name. No pre-swap or post-swap rename is attempted: a pre-swap failure leaves that exact entry untouched, while a post-swap failure may leave the old source tree under the same neutral name. The hidden name is never a trust claim; only the public session plus its verified manifest is trusted. Once a session exists, its absolute path is printed and flushed to stdout for diagnosis.
+
+Integrity failures use typed untrusted exceptions end to end; they are never inferred from error-message substrings. Only explicitly classified ordinary command failures and trusted validation failures may enter privacy closure and exit 1. Unexpected exceptions default to exit 2.
+
+Across these states, assert that the runner:
 
 - stops later commands;
-- keeps the session directory and writes `phase_status="failed"` with a caveat;
+- keeps the session directory; exit 1 writes `phase_status="failed"` with a caveat, while exit 2 leaves no trusted terminal manifest;
 - never publishes a success manifest;
 - never deletes or overwrites an older session;
 - never reuses output from another session;
 - never starts model/Unity work after an automatic prerequisite failed.
-- deletes Unity `.log` files and command raw spools in `finally` after success, nonzero exit and timeout;
+- creates neither Unity `.log` files nor command raw spools; bounded PIPE readers cover below, exactly-at, and above-limit output, huge concurrent stdout/stderr, nonzero exit, timeout, cancellation, and parser failure without deadlock;
 - rejects any unregistered regular file under the session, with `manifest.json` as the sole self-hash exception.
-- after a successful manifest write, changes retained regular files to mode 0400 and directories to 0500; failed sessions stay mode 0700 for diagnosis.
+- after a successful manifest write, changes retained regular files to mode 0400 and directories to 0500; trusted failed sessions stay mode 0700 for diagnosis;
+- treats the source as read-only: an fd-anchored inventory must exactly equal the safe allowlist of canonical schemas, already verified artifacts and an optional syntactically restricted redacted failure tail, including exact directories, regular-file/single-link requirements, hashes and content. Every source file is bound by device, inode, mode, size, link count, modification time and change time. Each copy checks that binding and `nlink == 1` before and after reading; the complete binding table is revalidated during final snapshotting and immediately before exchange. Any extra hardlink, unknown entry or changed binding exits 2 with the original mode-0700 session untouched and no trusted manifest or public claim;
+- creates the publication target once under its final neutral `.staging-*` name from authenticated bytes only, records every runner-created directory/file binding, and rechecks the complete binding table before writes and exchange. Neither pre-swap nor post-swap handling renames or mutates the staging entry. A pre-swap exit 2 leaves the exact target entry as created; after a successful exchange the same hidden name contains the pre-closed old source snapshot, but the name itself does not authenticate it. No second or rollback swap occurs. From the instant exchange returns, the old tree receives no byte, ownership, link, mode, or namespace mutation.
 
-When `--session-pointer` is present, write the newly created absolute session path atomically with mode 0600 before the first recorded command. A failed run keeps that pointer aimed at its failed session; a later run replaces the pointer only after creating a different fresh directory.
+`--session-pointer` is retained only as an explicit breaking-change guard: supplying it exits 2 before the evidence root or a session is created and never mutates the requested path. Arbitrary pointer namespaces cannot be made safe under this threat model. Normal runs print `session_path=<absolute-path>` to stdout as soon as the fresh session is anchored and also return that path on exit 0/1.
+
+The platform publication primitive is mandatory: macOS uses `renameatx_np(..., RENAME_SWAP)` and Linux uses `renameat2(..., RENAME_EXCHANGE)`. If the primitive is missing or fails before exchange, exit 2 without a trusted manifest and leave any created `.staging-*` entry at its original name and binding. Neutral staging entries also remain after successful exchange, including post-swap untrusted aborts; operators must inspect and archive or remove them under an explicit retention policy. Final P0 acceptance still requires one real macOS Unity evidence run rather than only injected/fake-runner coverage.
 
 - [ ] **Step 2: Verify RED**
 
@@ -982,9 +994,8 @@ uv run python scripts/run_p0_evidence.py \
   --evidence-root /Users/bytedance/Documents/PetLiveEvidence \
   --repository "$(pwd -P)" \
   --unity-editor /Applications/Unity/Hub/Editor/6000.3.20f1/Unity.app/Contents/MacOS/Unity \
-  --session-pointer /Users/bytedance/Documents/PetLiveEvidence/.latest-session-path \
   | tee "$session_log"
-session_path="$(sed -n '1p' /Users/bytedance/Documents/PetLiveEvidence/.latest-session-path)"
+session_path="$(sed -n 's/^session_path=//p' "$session_log" | head -1)"
 test -n "$session_path"
 ```
 
@@ -997,7 +1008,7 @@ If the only failure is unreliable simultaneous behavior/image turns, set `CODEX_
 - [ ] **Step 3: Verify the session independently**
 
 ```bash
-session_path="$(sed -n '1p' /Users/bytedance/Documents/PetLiveEvidence/.latest-session-path)"
+session_path="$(sed -n 's/^session_path=//p' "$session_log" | head -1)"
 test -d "$session_path"
 uv run python scripts/verify_p0_evidence.py --session "$session_path"
 ```

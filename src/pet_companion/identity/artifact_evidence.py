@@ -29,6 +29,19 @@ SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 MAXIMUM_IMAGE_PIXELS = 16 * 1024 * 1024
 
 
+def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for key, item in pairs:
+        if key in value:
+            raise EvidenceError("identity manifest contains a duplicate field")
+        value[key] = item
+    return value
+
+
+def _reject_constant(_value: str) -> object:
+    raise EvidenceError("identity manifest contains a non-finite number")
+
+
 @dataclass(frozen=True)
 class ArtifactEvidence:
     """Verified identity artifact facts from one complete bake-off."""
@@ -106,7 +119,13 @@ def _load_manifest(run_dir: Path, resolved_run_dir: Path) -> dict[str, object]:
         expected_parent=resolved_run_dir,
     )
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_strict_object,
+            parse_constant=_reject_constant,
+        )
+    except EvidenceError:
+        raise
     except UnicodeError as error:
         raise EvidenceError(f"run {run_id}: manifest.json must be valid UTF-8") from error
     except json.JSONDecodeError as error:
