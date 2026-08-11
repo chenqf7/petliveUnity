@@ -1,9 +1,32 @@
 import math
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from pet_companion.settings import Settings
+
+
+def test_settings_model_config_uses_dotenv_and_ignores_extra_values() -> None:
+    relevant_config = {
+        key: Settings.model_config[key]
+        for key in ("env_file", "extra")
+    }
+
+    assert relevant_config == {"env_file": ".env", "extra": "ignore"}
+
+
+def test_env_example_contains_only_the_required_codex_settings() -> None:
+    env_example = Path(__file__).parents[1] / ".env.example"
+
+    assert env_example.read_text().splitlines() == [
+        "CODEX_COMMAND=codex",
+        "CODEX_BEHAVIOR_MODEL=",
+        "CODEX_STARTUP_TIMEOUT_SECONDS=10",
+        "CODEX_DIRECTOR_TIMEOUT_SECONDS=30",
+        "CODEX_IMAGE_TIMEOUT_SECONDS=300",
+        "CODEX_MAX_CONCURRENT_TURNS=2",
+    ]
 
 
 @pytest.fixture(autouse=True)
