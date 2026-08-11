@@ -153,6 +153,106 @@ async def test_run_bakeoff_refuses_existing_artifact_root_before_generation(
 
 
 @pytest.mark.asyncio
+async def test_run_bakeoff_does_not_replace_artifact_root_created_during_publish(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    source_path = tmp_path / "source.png"
+    source_path.write_bytes(_png())
+    artifacts_dir = tmp_path / "artifacts"
+    provider = FakeIdentityProvider()
+    original_check = run_identity_bakeoff._raise_if_artifacts_exist
+    checks = 0
+
+    def create_target_after_final_check(path: Path) -> None:
+        nonlocal checks
+        original_check(path)
+        checks += 1
+        if checks == 2:
+            path.mkdir()
+
+    monkeypatch.setattr(
+        run_identity_bakeoff,
+        "_raise_if_artifacts_exist",
+        create_target_after_final_check,
+    )
+
+    with pytest.raises(FileExistsError):
+        await run_identity_bakeoff.run_bakeoff(
+            provider=provider,
+            source_path=source_path,
+            artifacts_dir=artifacts_dir,
+        )
+
+    assert len(provider.calls) == 5
+    assert artifacts_dir.is_dir()
+    assert list(artifacts_dir.iterdir()) == []
+    assert not any(path.name.startswith(".artifacts-staging-") for path in tmp_path.iterdir())
+
+
+def _report_stale_small_source_size(
+    monkeypatch: pytest.MonkeyPatch,
+    source_path: Path,
+    reported_size: int,
+) -> None:
+    original_stat = Path.stat
+    original_fstat = run_identity_bakeoff.os.fstat
+    fstat_calls = 0
+
+    def stale_stat(path: Path, *args: object, **kwargs: object) -> object:
+        result = original_stat(path, *args, **kwargs)
+        if path == source_path:
+            return SimpleNamespace(
+                st_mode=result.st_mode,
+                st_size=reported_size,
+            )
+        return result
+
+    def stale_first_fstat(descriptor: int) -> object:
+        nonlocal fstat_calls
+        result = original_fstat(descriptor)
+        fstat_calls += 1
+        if fstat_calls == 1:
+            return SimpleNamespace(
+                st_dev=result.st_dev,
+                st_ino=result.st_ino,
+                st_mode=result.st_mode,
+                st_size=reported_size,
+                st_mtime_ns=result.st_mtime_ns,
+                st_ctime_ns=result.st_ctime_ns,
+            )
+        return result
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+    monkeypatch.setattr(run_identity_bakeoff.os, "fstat", stale_first_fstat)
+
+
+@pytest.mark.asyncio
+async def test_run_bakeoff_rejects_source_that_exceeds_limit_after_stat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    png = _png()
+    limit = len(png) + 4
+    source_path = tmp_path / "source.png"
+    source_path.write_bytes(png + b"trailing-data")
+    artifacts_dir = tmp_path / "artifacts"
+    provider = FakeIdentityProvider()
+    monkeypatch.setattr(run_identity_bakeoff, "MAX_IMAGE_BYTES", limit)
+    _report_stale_small_source_size(monkeypatch, source_path, limit)
+
+    with pytest.raises(ValueError, match="maximum byte size"):
+        await run_identity_bakeoff.run_bakeoff(
+            provider=provider,
+            source_path=source_path,
+            artifacts_dir=artifacts_dir,
+        )
+
+    assert provider.calls == []
+    assert not artifacts_dir.exists()
+
+
+@pytest.mark.asyncio
 async def test_run_bakeoff_failure_removes_staging_and_publishes_nothing(
     tmp_path: Path,
 ) -> None:
@@ -226,6 +326,34 @@ def test_bakeoff_cli_validates_source_before_runtime_creation(
             [
                 "--source",
                 str(tmp_path / "missing.png"),
+                "--artifacts",
+                str(tmp_path / "artifacts"),
+            ]
+        )
+
+
+def test_bakeoff_cli_rejects_grown_source_before_runtime_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    png = _png()
+    limit = len(png) + 4
+    source_path = tmp_path / "source.png"
+    source_path.write_bytes(png + b"trailing-data")
+    monkeypatch.setattr(run_identity_bakeoff, "MAX_IMAGE_BYTES", limit)
+    _report_stale_small_source_size(monkeypatch, source_path, limit)
+    monkeypatch.setattr(run_identity_bakeoff, "Settings", _settings)
+    monkeypatch.setattr(
+        run_identity_bakeoff,
+        "create_codex_runtime",
+        lambda settings: pytest.fail("runtime must not be created"),
+    )
+
+    with pytest.raises(SystemExit, match="maximum byte size"):
+        run_identity_bakeoff.main(
+            [
+                "--source",
+                str(source_path),
                 "--artifacts",
                 str(tmp_path / "artifacts"),
             ]

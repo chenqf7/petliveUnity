@@ -1,6 +1,11 @@
 import argparse
 import asyncio
+import ctypes
+import errno
+import os
 import shutil
+import stat
+import sys
 import tempfile
 import warnings
 from collections.abc import Sequence
@@ -24,6 +29,9 @@ from pet_companion.settings import Settings
 DEFAULT_SOURCE = Path("tests/fixtures/identity/synthetic-cat-source.png")
 DEFAULT_ARTIFACTS = Path("artifacts/identity-bakeoff")
 RUN_COUNT = 5
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+_RENAME_EXCL = 0x00000004
 
 
 def _raise_if_artifacts_exist(artifacts_dir: Path) -> None:
@@ -31,13 +39,60 @@ def _raise_if_artifacts_exist(artifacts_dir: Path) -> None:
         raise FileExistsError(f"identity artifact root already exists: {artifacts_dir}")
 
 
-def _read_source_png(source_path: Path) -> bytes:
-    if not source_path.exists() or not source_path.is_file():
-        raise FileNotFoundError(f"identity source does not exist: {source_path}")
-    if source_path.stat().st_size > MAX_IMAGE_BYTES:
-        raise ValueError("identity source exceeds maximum byte size")
+def _read_bounded_source(source_path: Path) -> bytes:
+    descriptor: int | None = None
     try:
-        source = source_path.read_bytes()
+        try:
+            descriptor = os.open(
+                source_path,
+                os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        except FileNotFoundError:
+            raise FileNotFoundError(f"identity source does not exist: {source_path}") from None
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("identity source is not a readable PNG image")
+        if opened.st_size > MAX_IMAGE_BYTES:
+            raise ValueError("identity source exceeds maximum byte size")
+
+        chunks: list[bytes] = []
+        consumed = 0
+        while consumed <= MAX_IMAGE_BYTES:
+            chunk = os.read(
+                descriptor,
+                min(64 * 1024, MAX_IMAGE_BYTES + 1 - consumed),
+            )
+            if not chunk:
+                break
+            chunks.append(chunk)
+            consumed += len(chunk)
+        final = os.fstat(descriptor)
+    except (FileNotFoundError, ValueError):
+        raise
+    except OSError as error:
+        raise ValueError("identity source is not a readable PNG image") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+    if consumed > MAX_IMAGE_BYTES or final.st_size > MAX_IMAGE_BYTES:
+        raise ValueError("identity source exceeds maximum byte size")
+    if (
+        opened.st_dev != final.st_dev
+        or opened.st_ino != final.st_ino
+        or opened.st_mode != final.st_mode
+        or opened.st_size != final.st_size
+        or opened.st_mtime_ns != final.st_mtime_ns
+        or opened.st_ctime_ns != final.st_ctime_ns
+        or consumed != final.st_size
+    ):
+        raise ValueError("identity source changed while it was being read")
+    return b"".join(chunks)
+
+
+def _read_source_png(source_path: Path) -> bytes:
+    source = _read_bounded_source(source_path)
+    try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(source)) as opened:
@@ -59,6 +114,94 @@ def _read_source_png(source_path: Path) -> bytes:
     if not source:
         raise ValueError("identity source is not a readable PNG image")
     return source
+
+
+def _raise_native_rename_error(error_number: int, target: Path) -> None:
+    if error_number in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise FileExistsError(
+            errno.EEXIST,
+            os.strerror(errno.EEXIST),
+            target,
+        )
+    raise OSError(error_number, os.strerror(error_number), target)
+
+
+def _publish_directory_no_replace(source: Path, target: Path) -> None:
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename_exclusive = libc.renamex_np
+        rename_exclusive.argtypes = (
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        rename_exclusive.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        result = rename_exclusive(
+            os.fsencode(source),
+            os.fsencode(target),
+            _RENAME_EXCL,
+        )
+        if result != 0:
+            _raise_native_rename_error(ctypes.get_errno() or errno.EIO, target)
+        return
+
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            rename_no_replace = libc.renameat2
+        except AttributeError as error:
+            raise OSError(
+                errno.ENOTSUP,
+                "atomic no-replace directory publication is unavailable",
+                target,
+            ) from error
+        rename_no_replace.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        rename_no_replace.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        result = rename_no_replace(
+            _AT_FDCWD,
+            os.fsencode(source),
+            _AT_FDCWD,
+            os.fsencode(target),
+            _RENAME_NOREPLACE,
+        )
+        if result != 0:
+            _raise_native_rename_error(ctypes.get_errno() or errno.EIO, target)
+        return
+
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        move_no_replace = kernel32.MoveFileExW
+        move_no_replace.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        )
+        move_no_replace.restype = ctypes.c_int
+        ctypes.set_last_error(0)
+        if not move_no_replace(str(source), str(target), 0):
+            error_number = ctypes.get_last_error()
+            if error_number in {80, 183}:
+                raise FileExistsError(
+                    errno.EEXIST,
+                    os.strerror(errno.EEXIST),
+                    target,
+                )
+            raise ctypes.WinError(error_number)
+        return
+
+    raise OSError(
+        errno.ENOTSUP,
+        "atomic no-replace directory publication is unavailable",
+        target,
+    )
 
 
 async def run_bakeoff(
@@ -88,7 +231,7 @@ async def run_bakeoff(
                 output_dir=staging_dir / name,
             )
         _raise_if_artifacts_exist(artifacts_dir)
-        staging_dir.rename(artifacts_dir)
+        _publish_directory_no_replace(staging_dir, artifacts_dir)
         return tuple(artifacts_dir / name for name in run_names)
     finally:
         if staging_dir.exists():
