@@ -175,9 +175,7 @@ def test_direct_route_is_async_without_starting_the_runtime() -> None:
     runtime = FakeRuntime()
     application = create_app(lambda _settings: runtime)
     direct_route = next(
-        route
-        for route in application.routes
-        if getattr(route, "path", None) == "/v1/direct"
+        route for route in application.routes if getattr(route, "path", None) == "/v1/direct"
     )
 
     assert inspect.iscoroutinefunction(direct_route.endpoint)

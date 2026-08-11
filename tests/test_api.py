@@ -180,8 +180,6 @@ def test_every_non_ready_runtime_state_maps_to_degraded_health() -> None:
     assert response.status_code == 200
     assert response.json()["status"] == "degraded"
     assert response.json()["runtime_state"] == "stopping"
-    assert response.json()["hint"] == (
-        "Run `codex login status`, then restart PetLive."
-    )
+    assert response.json()["hint"] == ("Run `codex login status`, then restart PetLive.")
     assert runtime.start_calls == 1
     assert runtime.close_calls == 1

@@ -45,10 +45,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     ratio = evidence.passes / evidence.row_count
-    print(
-        f"passes={evidence.passes} rows={evidence.row_count} "
-        f"ratio={ratio:.3f}"
-    )
+    print(f"passes={evidence.passes} rows={evidence.row_count} ratio={ratio:.3f}")
     return 0 if ratio >= 0.8 else 1
 
 

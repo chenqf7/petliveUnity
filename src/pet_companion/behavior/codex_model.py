@@ -38,10 +38,7 @@ class CodexIntentModel:
             "allowed_targets": [
                 {"kind": "none", "id": ""},
                 {"kind": "user", "id": ""},
-                *[
-                    {"kind": "prop", "id": prop}
-                    for prop in sorted(available_props)
-                ],
+                *[{"kind": "prop", "id": prop} for prop in sorted(available_props)],
             ],
         }
         prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -62,12 +59,8 @@ class CodexIntentModel:
 
 
 def _final_agent_message(completed_items: Sequence[JsonObject]) -> str:
-    candidates = [
-        item for item in completed_items if item.get("type") == "agentMessage"
-    ]
-    final_answers = [
-        item for item in candidates if item.get("phase") == "final_answer"
-    ]
+    candidates = [item for item in completed_items if item.get("type") == "agentMessage"]
+    final_answers = [item for item in candidates if item.get("phase") == "final_answer"]
     if len(final_answers) == 1:
         selected = final_answers[0]
     elif len(final_answers) > 1:

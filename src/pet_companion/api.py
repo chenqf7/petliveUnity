@@ -94,9 +94,7 @@ def create_app(runtime_factory: RuntimeFactory = create_codex_runtime) -> FastAP
             else None
         )
         return {
-            "status": (
-                "ok" if runtime_health.state is RuntimeState.READY else "degraded"
-            ),
+            "status": ("ok" if runtime_health.state is RuntimeState.READY else "degraded"),
             "runtime_state": runtime_health.state.value,
             "process_alive": runtime_health.process_alive,
             "authenticated": runtime_health.authenticated,

@@ -12,13 +12,7 @@ from pet_companion.identity import evidence as identity_evidence
 
 REPO_ROOT = Path(__file__).parents[1]
 SCORE_SCRIPT = REPO_ROOT / "scripts" / "score_identity_bakeoff.py"
-EVIDENCE_MODULE = (
-    REPO_ROOT
-    / "src"
-    / "pet_companion"
-    / "identity"
-    / "evidence.py"
-)
+EVIDENCE_MODULE = REPO_ROOT / "src" / "pet_companion" / "identity" / "evidence.py"
 FIELDS = [
     "run_id",
     "reviewer",
@@ -57,19 +51,10 @@ def test_public_identity_evidence_module_exists() -> None:
 
 
 def test_score_cli_reexports_public_evidence_api() -> None:
-    assert (
-        score_identity_bakeoff.EvidenceError
-        is identity_evidence.EvidenceError
-    )
+    assert score_identity_bakeoff.EvidenceError is identity_evidence.EvidenceError
     assert score_identity_bakeoff.score_row is identity_evidence.score_row
-    assert (
-        score_identity_bakeoff.ScoreEvidence
-        is identity_evidence.ScoreEvidence
-    )
-    assert (
-        score_identity_bakeoff.read_score_evidence
-        is identity_evidence.read_score_evidence
-    )
+    assert score_identity_bakeoff.ScoreEvidence is identity_evidence.ScoreEvidence
+    assert score_identity_bakeoff.read_score_evidence is identity_evidence.read_score_evidence
 
 
 def test_score_row_requires_both_identity_anchors() -> None:
@@ -126,10 +111,7 @@ def _review_rows(pass_count: int = 12) -> list[dict[str, str]]:
             row = {
                 "run_id": f"run-{run_number}",
                 "reviewer": reviewer,
-                **{
-                    field: str(score)
-                    for field, score in zip(SCORE_FIELDS, scores, strict=True)
-                },
+                **{field: str(score) for field, score in zip(SCORE_FIELDS, scores, strict=True)},
                 "total": str(computed["total"]),
                 "pass": str(computed["pass"]).lower(),
             }
@@ -183,12 +165,8 @@ def test_read_score_evidence_returns_one_frozen_file_snapshot(
     assert open_count == 1
     assert evidence.passes == 12
     assert evidence.row_count == 15
-    assert evidence.run_ids == frozenset(
-        f"run-{number}" for number in range(1, 6)
-    )
-    assert evidence.reviewers == frozenset(
-        {"reviewer-a", "reviewer-b", "reviewer-c"}
-    )
+    assert evidence.run_ids == frozenset(f"run-{number}" for number in range(1, 6))
+    assert evidence.reviewers == frozenset({"reviewer-a", "reviewer-b", "reviewer-c"})
     with pytest.raises(FrozenInstanceError):
         evidence.passes = 0
 

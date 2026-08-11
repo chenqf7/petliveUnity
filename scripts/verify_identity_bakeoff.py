@@ -46,9 +46,7 @@ def _read_file_bytes(path: Path, description: str) -> bytes:
 
 def _require_sha256(value: object, run_id: str, field: str) -> str:
     if not isinstance(value, str) or SHA256_PATTERN.fullmatch(value) is None:
-        raise EvidenceError(
-            f"run {run_id}: {field} must be a SHA-256 hex digest"
-        )
+        raise EvidenceError(f"run {run_id}: {field} must be a SHA-256 hex digest")
     return value
 
 
@@ -60,25 +58,17 @@ def _load_manifest(run_dir: Path) -> dict[str, object]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except UnicodeError as error:
-        raise EvidenceError(
-            f"run {run_id}: manifest.json must be valid UTF-8"
-        ) from error
+        raise EvidenceError(f"run {run_id}: manifest.json must be valid UTF-8") from error
     except json.JSONDecodeError as error:
-        raise EvidenceError(
-            f"run {run_id}: manifest.json is invalid JSON: {error.msg}"
-        ) from error
+        raise EvidenceError(f"run {run_id}: manifest.json is invalid JSON: {error.msg}") from error
     except OSError as error:
-        raise EvidenceError(
-            f"run {run_id}: cannot read manifest.json: {error}"
-        ) from error
+        raise EvidenceError(f"run {run_id}: cannot read manifest.json: {error}") from error
 
     if not isinstance(value, dict):
         raise EvidenceError(f"run {run_id}: manifest.json must contain an object")
     if set(value) != MANIFEST_FIELDS:
         fields = ", ".join(sorted(MANIFEST_FIELDS))
-        raise EvidenceError(
-            f"run {run_id}: manifest fields must be exactly: {fields}"
-        )
+        raise EvidenceError(f"run {run_id}: manifest fields must be exactly: {fields}")
     return value
 
 
@@ -97,8 +87,7 @@ def _read_png_size(
                 detected_format = opened.format
                 if size[0] * size[1] > MAXIMUM_IMAGE_PIXELS:
                     raise EvidenceError(
-                        f"{description} exceeds maximum pixel count "
-                        f"of {MAXIMUM_IMAGE_PIXELS}"
+                        f"{description} exceeds maximum pixel count of {MAXIMUM_IMAGE_PIXELS}"
                     )
                 opened.verify()
             with Image.open(BytesIO(image_bytes)) as decoded:
@@ -109,9 +98,7 @@ def _read_png_size(
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
     ) as error:
-        raise EvidenceError(
-            f"{description} exceeds safe image limits"
-        ) from error
+        raise EvidenceError(f"{description} exceeds safe image limits") from error
     except (
         UnidentifiedImageError,
         IndexError,
@@ -121,8 +108,7 @@ def _read_png_size(
         raise EvidenceError(f"{description} is not a readable image") from error
     if detected_format != "PNG":
         raise EvidenceError(
-            f"{description} must be a PNG; detected "
-            f"{detected_format or 'unknown format'}"
+            f"{description} must be a PNG; detected {detected_format or 'unknown format'}"
         )
     return size
 
@@ -135,15 +121,11 @@ def _validate_view(
 ) -> None:
     if not isinstance(value, dict) or set(value) != VIEW_FIELDS:
         fields = ", ".join(sorted(VIEW_FIELDS))
-        raise EvidenceError(
-            f"run {run_id}: {expected_name} view fields must be exactly: {fields}"
-        )
+        raise EvidenceError(f"run {run_id}: {expected_name} view fields must be exactly: {fields}")
 
     file_name = f"{expected_name}.png"
     if value.get("name") != expected_name or value.get("file") != file_name:
-        raise EvidenceError(
-            f"run {run_id}: {expected_name} view must reference {file_name}"
-        )
+        raise EvidenceError(f"run {run_id}: {expected_name} view must reference {file_name}")
     expected_sha256 = _require_sha256(
         value.get("sha256"),
         run_id,
@@ -159,9 +141,7 @@ def _validate_view(
         or isinstance(height, bool)
         or height <= 0
     ):
-        raise EvidenceError(
-            f"run {run_id}: {file_name} width and height must be positive integers"
-        )
+        raise EvidenceError(f"run {run_id}: {file_name} width and height must be positive integers")
 
     path = run_dir / file_name
     if not path.is_file():
@@ -169,15 +149,11 @@ def _validate_view(
     try:
         image_bytes = path.read_bytes()
     except OSError as error:
-        raise EvidenceError(
-            f"run {run_id}: cannot read view file {file_name}: {error}"
-        ) from error
+        raise EvidenceError(f"run {run_id}: cannot read view file {file_name}: {error}") from error
 
     actual_sha256 = hashlib.sha256(image_bytes).hexdigest()
     if actual_sha256 != expected_sha256:
-        raise EvidenceError(
-            f"run {run_id}: {file_name} sha256 does not match manifest"
-        )
+        raise EvidenceError(f"run {run_id}: {file_name} sha256 does not match manifest")
     actual_width, actual_height = _read_png_size(
         image_bytes,
         f"run {run_id}: {file_name}",
@@ -213,10 +189,7 @@ def _validate_run(run_dir: Path) -> str:
     if not isinstance(views, list) or [
         view.get("name") if isinstance(view, dict) else None for view in views
     ] != list(VIEW_NAMES):
-        raise EvidenceError(
-            f"run {run_id}: views must be exactly "
-            "front, three_quarter, side"
-        )
+        raise EvidenceError(f"run {run_id}: views must be exactly front, three_quarter, side")
     for expected_name, view in zip(VIEW_NAMES, views, strict=True):
         _validate_view(run_dir, run_id, expected_name, view)
     return source_sha256
@@ -229,30 +202,21 @@ def _validate_artifacts(artifacts_path: Path) -> tuple[set[str], str]:
             key=lambda path: path.name,
         )
     except OSError as error:
-        raise EvidenceError(
-            f"cannot read artifact directory {artifacts_path}: {error}"
-        ) from error
+        raise EvidenceError(f"cannot read artifact directory {artifacts_path}: {error}") from error
 
     if len(run_dirs) != 5:
         raise EvidenceError(
-            "identity bake-off requires exactly 5 artifact runs; "
-            f"found {len(run_dirs)}"
+            f"identity bake-off requires exactly 5 artifact runs; found {len(run_dirs)}"
         )
 
     run_ids = {run_dir.name for run_dir in run_dirs}
     if len(run_ids) != len(run_dirs):
         raise EvidenceError("artifact run IDs must be unique")
 
-    source_hashes = {
-        run_dir.name: _validate_run(run_dir) for run_dir in run_dirs
-    }
+    source_hashes = {run_dir.name: _validate_run(run_dir) for run_dir in run_dirs}
     if len(set(source_hashes.values())) != 1:
-        details = ", ".join(
-            f"{run_id}={source_hashes[run_id]}" for run_id in sorted(run_ids)
-        )
-        raise EvidenceError(
-            "all 5 runs must use the same source_sha256; " + details
-        )
+        details = ", ".join(f"{run_id}={source_hashes[run_id]}" for run_id in sorted(run_ids))
+        raise EvidenceError("all 5 runs must use the same source_sha256; " + details)
     return run_ids, next(iter(source_hashes.values()))
 
 
@@ -274,16 +238,13 @@ def verify(
     artifacts_path: Path,
     scores_path: Path,
 ) -> tuple[int, int, int, int, str]:
-    artifact_run_ids, manifest_source_sha256 = _validate_artifacts(
-        artifacts_path
-    )
+    artifact_run_ids, manifest_source_sha256 = _validate_artifacts(artifacts_path)
     source_bytes = _read_file_bytes(source_path, "source fixture")
     _read_png_size(source_bytes, f"source fixture {source_path}")
     fixture_source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     if fixture_source_sha256 != manifest_source_sha256:
         raise EvidenceError(
-            "source fixture sha256 does not match manifest source_sha256 "
-            + manifest_source_sha256
+            "source fixture sha256 does not match manifest source_sha256 " + manifest_source_sha256
         )
 
     score_evidence = read_score_evidence(scores_path)

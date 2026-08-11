@@ -241,14 +241,11 @@ class SecurityCanaryResult:
 
 
 class CodexRuntimeProtocol(Protocol):
-    async def start(self) -> None:
-        ...
+    async def start(self) -> None: ...
 
-    async def close(self) -> None:
-        ...
+    async def close(self) -> None: ...
 
-    def health(self) -> RuntimeHealth:
-        ...
+    def health(self) -> RuntimeHealth: ...
 
     async def run_structured_turn(
         self,
@@ -257,8 +254,7 @@ class CodexRuntimeProtocol(Protocol):
         output_schema: dict[str, Any],
         timeout_seconds: float,
         model: str | None = None,
-    ) -> CompletedTurn:
-        ...
+    ) -> CompletedTurn: ...
 
     async def run_image_turn(
         self,
@@ -267,8 +263,7 @@ class CodexRuntimeProtocol(Protocol):
         task_dir: Path,
         local_image: Path | None,
         timeout_seconds: float,
-    ) -> CompletedTurn:
-        ...
+    ) -> CompletedTurn: ...
 
 
 class CodexCompatibilityRuntimeProtocol(CodexRuntimeProtocol, Protocol):
@@ -277,8 +272,7 @@ class CodexCompatibilityRuntimeProtocol(CodexRuntimeProtocol, Protocol):
         *,
         token: str,
         timeout_seconds: float,
-    ) -> SecurityCanaryResult:
-        ...
+    ) -> SecurityCanaryResult: ...
 
 
 RuntimeFactory = Callable[[Settings], CodexRuntimeProtocol]
@@ -373,8 +367,7 @@ class CodexAppServerClient:
         env: Mapping[str, str],
         stderr_tail_bytes: int = 32_768,
         max_json_line_bytes: int = 48 * 1024 * 1024,
-    ) -> Self:
-        ...
+    ) -> Self: ...
 
     async def request(
         self,
@@ -382,24 +375,19 @@ class CodexAppServerClient:
         params: Mapping[str, object],
         *,
         timeout_seconds: float,
-    ) -> JsonObject:
-        ...
+    ) -> JsonObject: ...
 
     async def notify(
         self,
         method: str,
         params: Mapping[str, object],
-    ) -> None:
-        ...
+    ) -> None: ...
 
-    def register_turn(self, thread_id: str) -> TurnSubscription:
-        ...
+    def register_turn(self, thread_id: str) -> TurnSubscription: ...
 
-    async def close(self) -> None:
-        ...
+    async def close(self) -> None: ...
 
-    async def terminate(self, *, grace_seconds: float) -> None:
-        ...
+    async def terminate(self, *, grace_seconds: float) -> None: ...
 ```
 
 Implementation rules:
@@ -463,19 +451,16 @@ Use these exact signatures; the bodies must implement the event policy immediate
 
 ```python
 class TurnSubscription:
-    def bind_turn_id(self, turn_id: str) -> None:
-        ...
+    def bind_turn_id(self, turn_id: str) -> None: ...
 
     async def wait_completed(
         self,
         *,
         timeout_seconds: float,
         allowed_item_types: AbstractSet[str],
-    ) -> CompletedTurn:
-        ...
+    ) -> CompletedTurn: ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 ```
 
 Queue started/completed/terminal events by thread until `bind_turn_id`; after binding, discard mismatches. Treat any started or completed item type outside the caller's allowlist and any matching server request as `CodexProtocolError`, wake `wait_completed` immediately, and do not wait for a later completed event. Task 5 catches that error and sends interrupt. At terminal completion, also validate every item embedded in `turn.items` against the same allowlist so a missed notification cannot hide a tool action. `wait_completed` returns only after a matching completed terminal turn and returns the completed items in arrival order. Never return partial items after failed/interrupted/timeout.
@@ -834,10 +819,7 @@ class CodexIntentModel:
             "allowed_targets": [
                 {"kind": "none", "id": ""},
                 {"kind": "user", "id": ""},
-                *[
-                    {"kind": "prop", "id": prop}
-                    for prop in sorted(available_props)
-                ],
+                *[{"kind": "prop", "id": prop} for prop in sorted(available_props)],
             ],
         }
         prompt = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -867,8 +849,7 @@ class IntentModel(Protocol):
         self,
         context: dict[str, object],
         available_props: set[str],
-    ) -> dict[str, Any]:
-        ...
+    ) -> dict[str, Any]: ...
 ```
 
 Remove Gemini imports/classes and remove the outer `asyncio.wait_for`. Simplify construction to `Director(model)`; the adapter/runtime is the only owner of the configured deadline, so `Director` no longer stores `timeout_seconds`. Execute in this order:
@@ -984,7 +965,9 @@ Define routes and the existing validation-error handler inside the factory. Chan
     "last_error": health.last_error,
     "start_count": health.start_count,
     "retire_count": health.retire_count,
-    "hint": None if health.state is RuntimeState.READY else "Run `codex login status`, then restart PetLive.",
+    "hint": None
+    if health.state is RuntimeState.READY
+    else "Run `codex login status`, then restart PetLive.",
 }
 ```
 
@@ -1052,8 +1035,7 @@ class CodexImageGenerator:
         timeout_seconds: float,
         max_bytes: int = MAX_IMAGE_BYTES,
         max_pixels: int = MAX_IMAGE_PIXELS,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     async def generate(
         self,
@@ -1061,8 +1043,7 @@ class CodexImageGenerator:
         *,
         source: bytes | None = None,
         mime_type: str | None = None,
-    ) -> bytes:
-        ...
+    ) -> bytes: ...
 ```
 
 Require `source` and `mime_type` together. Normalize a reference to PNG before writing it with an application-generated name. For `savedPath`, require absolute path, `resolve(strict=True)` below resolved task directory, `lstat` non-symlink, current UID owner, regular file and bounded size. Open with `O_NOFOLLOW`, then `fstat` and re-check device/inode/owner/type/size before reading. If any path check fails, do not expose why; decode `result` instead.
@@ -1103,8 +1084,7 @@ class IdentityProvider(Protocol):
         self,
         source: bytes,
         mime_type: str,
-    ) -> bytes:
-        ...
+    ) -> bytes: ...
 ```
 
 Convert pipeline tests to `pytest.mark.asyncio` and `await generate_avatar_views`. Preserve all current split, hash, manifest, atomic rename and failure-cleanup assertions. Keep the existing-output check before the first `await`; assert an existing bundle leaves fake provider call count at zero.

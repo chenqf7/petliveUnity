@@ -4,6 +4,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 SCAN_ROOTS = (
     ROOT / "src",
+    ROOT / "tests",
     ROOT / "scripts",
     ROOT / "pyproject.toml",
     ROOT / ".env.example",

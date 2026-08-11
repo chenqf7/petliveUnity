@@ -2,18 +2,11 @@ import json
 import re
 from pathlib import Path
 
-PROJECT = (
-    Path(__file__).resolve().parents[1]
-    / "clients"
-    / "unity"
-    / "PetCompanion"
-)
+PROJECT = Path(__file__).resolve().parents[1] / "clients" / "unity" / "PetCompanion"
 
 
 def test_unity_personal_state_is_ignored() -> None:
-    ignore_rules = (PROJECT.parents[2] / ".gitignore").read_text(
-        encoding="utf-8"
-    ).splitlines()
+    ignore_rules = (PROJECT.parents[2] / ".gitignore").read_text(encoding="utf-8").splitlines()
 
     assert ".DS_Store" in ignore_rules
     assert "clients/unity/PetCompanion/UserSettings/" in ignore_rules
@@ -23,19 +16,13 @@ def test_unity_manifest_enables_web_request_module() -> None:
     path = PROJECT / "Packages" / "manifest.json"
 
     manifest = json.loads(path.read_text(encoding="utf-8"))
-    assert manifest["dependencies"]["com.unity.modules.unitywebrequest"] == (
-        "1.0.0"
-    )
+    assert manifest["dependencies"]["com.unity.modules.unitywebrequest"] == ("1.0.0")
 
 
 def test_unity_direct_package_versions_match_the_lock_file() -> None:
     packages = PROJECT / "Packages"
-    manifest = json.loads(
-        (packages / "manifest.json").read_text(encoding="utf-8")
-    )
-    lock = json.loads(
-        (packages / "packages-lock.json").read_text(encoding="utf-8")
-    )
+    manifest = json.loads((packages / "manifest.json").read_text(encoding="utf-8"))
+    lock = json.loads((packages / "packages-lock.json").read_text(encoding="utf-8"))
 
     for name, requested_version in manifest["dependencies"].items():
         locked = lock["dependencies"][name]
@@ -87,15 +74,12 @@ def test_generated_validation_scene_is_retained() -> None:
     )
     runtime = PROJECT / "Assets" / "PetCompanion" / "Runtime"
     for component_name in component_names:
-        meta = (runtime / f"{component_name}.cs.meta").read_text(
-            encoding="utf-8"
-        )
+        meta = (runtime / f"{component_name}.cs.meta").read_text(encoding="utf-8")
         guid = re.search(r"^guid: ([0-9a-f]{32})$", meta, re.MULTILINE)
         assert guid is not None
         assert source.count(f"guid: {guid.group(1)}") == 1
         assert (
-            "m_EditorClassIdentifier: "
-            f"PetCompanion.Runtime::PetCompanion.Runtime.{component_name}"
+            f"m_EditorClassIdentifier: PetCompanion.Runtime::PetCompanion.Runtime.{component_name}"
         ) in source
 
     for renderer_field in ("front", "threeQuarter", "side"):
@@ -116,13 +100,7 @@ def test_generated_validation_scene_is_retained() -> None:
 
 
 def test_editor_directory_has_nested_editor_only_assembly() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Editor"
-        / "PetCompanion.Editor.asmdef"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Editor" / "PetCompanion.Editor.asmdef"
 
     assert path.is_file()
     assembly = json.loads(path.read_text(encoding="utf-8"))
@@ -142,13 +120,7 @@ def test_runtime_assembly_does_not_name_a_nonexistent_newtonsoft_asmdef() -> Non
 
 def test_test_assemblies_reference_precompiled_dependencies() -> None:
     for mode in ("EditMode", "PlayMode"):
-        path = (
-            PROJECT
-            / "Assets"
-            / "Tests"
-            / mode
-            / f"PetCompanion.{mode}Tests.asmdef"
-        )
+        path = PROJECT / "Assets" / "Tests" / mode / f"PetCompanion.{mode}Tests.asmdef"
 
         assembly = json.loads(path.read_text(encoding="utf-8"))
         assert assembly["references"] == ["PetCompanion.Runtime"]
@@ -160,13 +132,7 @@ def test_test_assemblies_reference_precompiled_dependencies() -> None:
 
 
 def test_validation_scene_generator_declares_required_hierarchy() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Editor"
-        / "BuildValidationScene.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Editor" / "BuildValidationScene.cs"
 
     source = path.read_text(encoding="utf-8")
     compact_source = "".join(source.split())
@@ -182,62 +148,32 @@ def test_validation_scene_generator_declares_required_hierarchy() -> None:
     assert "SetParent(pet.transform, false)" in source
     assert "AddComponent<SpriteRenderer>()" in source
 
-    view_configuration = source.index(
-        "avatarView.Configure(front, threeQuarter, side);"
-    )
-    presenter_creation = source.index(
-        "pet.AddComponent<AvatarActionPresenter>();"
-    )
+    view_configuration = source.index("avatarView.Configure(front, threeQuarter, side);")
+    presenter_creation = source.index("pet.AddComponent<AvatarActionPresenter>();")
     assert view_configuration < presenter_creation
 
-    assert (
-        "varplaceholder="
-        "pet.AddComponent<ValidationAvatarPlaceholder>();"
-    ) in compact_source
+    assert ("varplaceholder=pet.AddComponent<ValidationAvatarPlaceholder>();") in compact_source
     assert "placeholder.Configure(front, threeQuarter, side);" in source
-    assert (
-        "varcontroller="
-        "pet.AddComponent<ValidationSceneController>();"
-    ) in compact_source
+    assert ("varcontroller=pet.AddComponent<ValidationSceneController>();") in compact_source
     assert "controller.Configure(runtime, client, avatarView);" in source
     assert "EditorSceneManager.SaveScene(" in source
     assert '"Assets/Scenes/Validation.unity"' in source
 
 
 def test_backend_client_exposes_direct_runtime_trigger() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "public void Direct(string userInput)" in source
-    assert (
-        source.count(
-            "StartCoroutine(DirectForTest(userInput));"
-        )
-        == 1
-    )
+    assert source.count("StartCoroutine(DirectForTest(userInput));") == 1
 
 
 def test_validation_placeholder_declares_owned_runtime_art() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "ValidationAvatarPlaceholder.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "ValidationAvatarPlaceholder.cs"
 
     assert path.is_file()
     source = path.read_text(encoding="utf-8")
-    assert (
-        "public sealed class ValidationAvatarPlaceholder : MonoBehaviour"
-        in source
-    )
+    assert "public sealed class ValidationAvatarPlaceholder : MonoBehaviour" in source
     assert "public void Configure(" in source
     assert "private void Awake()" in source
     assert "new Texture2D(" in source
@@ -247,13 +183,7 @@ def test_validation_placeholder_declares_owned_runtime_art() -> None:
 
 
 def test_validation_controller_declares_demo_and_keyboard_controls() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "ValidationSceneController.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "ValidationSceneController.cs"
 
     assert path.is_file()
     source = path.read_text(encoding="utf-8")
@@ -287,39 +217,21 @@ def test_validation_controller_declares_demo_and_keyboard_controls() -> None:
 
 
 def test_backend_client_requires_action_runtime_component() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "[RequireComponent(typeof(ActionRuntime))]" in source
 
 
 def test_backend_client_disables_http_redirects() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "redirectLimit = 0" in source
 
 
 def test_backend_client_uses_bounded_download_handler() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "new BoundedDownloadHandler()" in source
@@ -327,37 +239,21 @@ def test_backend_client_uses_bounded_download_handler() -> None:
 
 
 def test_runtime_exposes_internals_to_playmode_tests() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "AssemblyInfo.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "AssemblyInfo.cs"
 
     source = path.read_text(encoding="utf-8")
-    assert (
-        '[assembly: InternalsVisibleTo("PetCompanion.PlayModeTests")]'
-        in source
-    )
+    assert '[assembly: InternalsVisibleTo("PetCompanion.PlayModeTests")]' in source
 
 
 def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarView.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarView.cs"
 
     assert path.is_file()
     source = path.read_text(encoding="utf-8")
     assert "public sealed class AvatarView : MonoBehaviour" in source
     assert source.count("[SerializeField]") == 3
     for field_name in ("front", "threeQuarter", "side"):
-        declaration = (
-            f"[SerializeField] private SpriteRenderer {field_name};"
-        )
+        declaration = f"[SerializeField] private SpriteRenderer {field_name};"
         assert declaration in source
     assert "Show(AngleSelector.Select(headingDegrees));" in source
     for assignment in (
@@ -369,13 +265,7 @@ def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
 
 
 def test_avatar_view_reconfiguration_is_atomic() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarView.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarView.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "private static bool HasDuplicateRenderers(" in source
@@ -397,42 +287,25 @@ def test_avatar_view_reconfiguration_is_atomic() -> None:
 
     duplicate_check = source.index("if (HasDuplicateRenderers(")
     unconditional_cleanup = source.index(
-        "            DisableCurrentRenderers();\n"
-        "            front = frontRenderer;"
+        "            DisableCurrentRenderers();\n            front = frontRenderer;"
     )
     assert duplicate_check < unconditional_cleanup
 
 
 def test_backend_protocol_checks_size_before_whitespace_scan() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendProtocol.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendProtocol.cs"
 
     source = path.read_text(encoding="utf-8")
     null_check = source.index("responseJson == null")
     empty_check = source.index("responseJson.Length == 0")
-    limit_check = source.index(
-        "responseJson.Length > MaximumResponseCharacters"
-    )
-    whitespace_check = source.index(
-        "string.IsNullOrWhiteSpace(responseJson)"
-    )
+    limit_check = source.index("responseJson.Length > MaximumResponseCharacters")
+    whitespace_check = source.index("string.IsNullOrWhiteSpace(responseJson)")
     assert null_check < empty_check < whitespace_check
     assert null_check < limit_check < whitespace_check
 
 
 def test_backend_client_enforces_latest_request_lifecycle() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "RequestGenerationGate" in source
@@ -445,62 +318,30 @@ def test_backend_client_enforces_latest_request_lifecycle() -> None:
 
 
 def test_backend_client_does_not_swallow_broad_exceptions() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "BackendClient.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "BackendClient.cs"
 
     source = path.read_text(encoding="utf-8")
     assert "catch (Exception)" not in source
 
 
 def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
-    runtime = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "ActionRuntime.cs"
-    ).read_text(encoding="utf-8")
-    life_loop = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AutonomousLifeLoop.cs"
-    ).read_text(encoding="utf-8")
-    presenter_path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarActionPresenter.cs"
+    runtime = (PROJECT / "Assets" / "PetCompanion" / "Runtime" / "ActionRuntime.cs").read_text(
+        encoding="utf-8"
     )
-    runtime_tests = (
-        PROJECT
-        / "Assets"
-        / "Tests"
-        / "PlayMode"
-        / "ActionRuntimeTests.cs"
+    life_loop = (
+        PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AutonomousLifeLoop.cs"
     ).read_text(encoding="utf-8")
+    presenter_path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarActionPresenter.cs"
+    runtime_tests = (PROJECT / "Assets" / "Tests" / "PlayMode" / "ActionRuntimeTests.cs").read_text(
+        encoding="utf-8"
+    )
 
     assert "public event Action<string> ActionChanged;" in runtime
-    assert (
-        "internal bool LastJsonInputWasRejected { get; private set; }"
-        in runtime
-    )
+    assert "internal bool LastJsonInputWasRejected { get; private set; }" in runtime
     assert "LastInputWasRejected" not in runtime
     assert "public bool LastJsonInputWasRejected" not in runtime
-    assert (
-        "LastJsonInputWasRejected = playback.IsFallbackOnly;"
-        in runtime
-    )
-    assert (
-        "LocalActionPreservesLastJsonRejectionState" in runtime_tests
-    )
+    assert "LastJsonInputWasRejected = playback.IsFallbackOnly;" in runtime
+    assert "LocalActionPreservesLastJsonRejectionState" in runtime_tests
     assert 'runtime.PlayLocalAction("settle");' in runtime_tests
     assert 'runtime.PlayLocalAction("not-allowed");' in runtime_tests
     assert "internal void PlayLocalAction(string action)" in runtime
@@ -512,38 +353,23 @@ def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
     assert "[RequireComponent(typeof(ActionRuntime))]" in life_loop
     assert "private ActionRuntime _runtime;" in life_loop
     assert "_runtime = GetComponent<ActionRuntime>();" in life_loop
-    playback = life_loop.index(
-        "_runtime.PlayLocalAction(selected.Id);"
-    )
-    notification = life_loop.index(
-        "ActionSelected?.Invoke(selected.Id);"
-    )
+    playback = life_loop.index("_runtime.PlayLocalAction(selected.Id);")
+    notification = life_loop.index("ActionSelected?.Invoke(selected.Id);")
     assert playback < notification
 
     assert presenter_path.is_file()
     presenter = presenter_path.read_text(encoding="utf-8")
-    assert (
-        "[RequireComponent(typeof(ActionRuntime), typeof(AvatarView))]"
-        in presenter
-    )
+    assert "[RequireComponent(typeof(ActionRuntime), typeof(AvatarView))]" in presenter
     assert "_runtime.ActionChanged += Present;" in presenter
     assert "_runtime.ActionChanged -= Present;" in presenter
 
 
 def test_avatar_presenter_uses_non_throwing_view_transition() -> None:
-    view = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarView.cs"
-    ).read_text(encoding="utf-8")
+    view = (PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarView.cs").read_text(
+        encoding="utf-8"
+    )
     presenter = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarActionPresenter.cs"
+        PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarActionPresenter.cs"
     ).read_text(encoding="utf-8")
 
     assert "public bool TryShow(AvatarAngle angle)" in view
@@ -579,15 +405,10 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
     assert ".Join(" in server
     assert "Thread.Sleep" not in server
     assert "internal bool AllowsClientDisconnect { get; }" in server
-    assert (
-        "AllowsClientDisconnect = allowsClientDisconnect;" in server
-    )
+    assert "AllowsClientDisconnect = allowsClientDisconnect;" in server
     assert "requestWasRecorded" not in server
     assert "requestWasRecorded ||" not in server
-    assert (
-        "response!=null&&response.AllowsClientDisconnect"
-        in compact_server
-    )
+    assert "response!=null&&response.AllowsClientDisconnect" in compact_server
     assert "_shutdown.IsSet" in server
 
     expected_tests = (
@@ -623,15 +444,9 @@ def test_backend_client_loopback_suite_covers_native_http_boundaries() -> None:
     assert "Assert.That(trapRequest, Is.Null)" in suite
     assert "firstFinished, Is.True" in suite
     assert "varfirstFinishedAt=0f;" in compact_suite
-    assert (
-        "firstFinishedAt=Time.realtimeSinceStartup;"
-        in compact_suite
-    )
+    assert "firstFinishedAt=Time.realtimeSinceStartup;" in compact_suite
     assert "firstFinishedAt-supersededAt" in compact_suite
-    assert (
-        "Time.realtimeSinceStartup-supersededAt"
-        not in compact_suite
-    )
+    assert "Time.realtimeSinceStartup-supersededAt" not in compact_suite
     assert "Time.realtimeSinceStartup" in suite
     assert "Thread.Sleep" not in suite
     assert suite.count("try") >= len(expected_tests)

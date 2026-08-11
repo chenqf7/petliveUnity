@@ -171,16 +171,10 @@ _CONTROLLED_ENVIRONMENT_KEYS = (
     "all_proxy",
     "no_proxy",
 )
-_INITIALIZE_PARAMS = {
-    "clientInfo": {"name": "petlive", "title": "PetLive", "version": "0.1.0"}
-}
+_INITIALIZE_PARAMS = {"clientInfo": {"name": "petlive", "title": "PetLive", "version": "0.1.0"}}
 _VERSION_TOKEN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"
-_BEHAVIOR_ALLOWED_ITEMS = frozenset(
-    {"userMessage", "agentMessage", "reasoning"}
-)
-_IMAGE_ALLOWED_ITEMS = frozenset(
-    {"userMessage", "agentMessage", "reasoning", "imageGeneration"}
-)
+_BEHAVIOR_ALLOWED_ITEMS = frozenset({"userMessage", "agentMessage", "reasoning"})
+_IMAGE_ALLOWED_ITEMS = frozenset({"userMessage", "agentMessage", "reasoning", "imageGeneration"})
 _BEHAVIOR_INSTRUCTIONS = (
     "Do not call tools, commands, files, URLs, MCP servers, subagents, or image "
     "generation. Return only the requested JSON object."
@@ -191,9 +185,7 @@ _IMAGE_INSTRUCTIONS = (
     "subagents."
 )
 _LOG = logging.getLogger(__name__)
-_PUBLIC_TURN_ERROR_MESSAGES: dict[
-    type[CodexRuntimeError], frozenset[str]
-] = {
+_PUBLIC_TURN_ERROR_MESSAGES: dict[type[CodexRuntimeError], frozenset[str]] = {
     CodexTurnTimeout: frozenset(
         {
             "Codex thread start timed out",
@@ -320,9 +312,7 @@ class _VersionOutputTooLarge(Exception):
     pass
 
 
-async def _read_bounded(
-    stream: asyncio.StreamReader | None, *, max_output_bytes: int
-) -> bytes:
+async def _read_bounded(stream: asyncio.StreamReader | None, *, max_output_bytes: int) -> bytes:
     if stream is None:
         return b""
     output = bytearray()
@@ -431,9 +421,7 @@ async def _run_version_command(
             assert isinstance(stdout, bytes)
             assert isinstance(stderr, bytes)
             assert isinstance(returncode, int)
-            return subprocess.CompletedProcess(
-                list(argv), returncode, stdout=stdout, stderr=stderr
-            )
+            return subprocess.CompletedProcess(list(argv), returncode, stdout=stdout, stderr=stderr)
     except BaseException as original:
         cleanup = asyncio.create_task(_cleanup_version_command(process, tasks))
         cleanup_outcome = await _drain_cleanup_task(cleanup)
@@ -626,17 +614,11 @@ class CodexRuntime:
             cleanup_cancellation, retired = await self._finalize_failed_start(
                 client, "startup_cancelled"
             )
-            self._finish_recovery_attempt(
-                automatic=automatic, succeeded=False, retired=retired
-            )
+            self._finish_recovery_attempt(automatic=automatic, succeeded=False, retired=retired)
             raise cleanup_cancellation or exc
         except _StartupFailure as exc:
-            cleanup_cancellation, retired = await self._finalize_failed_start(
-                client, exc.category
-            )
-            self._finish_recovery_attempt(
-                automatic=automatic, succeeded=False, retired=retired
-            )
+            cleanup_cancellation, retired = await self._finalize_failed_start(client, exc.category)
+            self._finish_recovery_attempt(automatic=automatic, succeeded=False, retired=retired)
             if cleanup_cancellation is not None:
                 raise cleanup_cancellation
             return
@@ -644,9 +626,7 @@ class CodexRuntime:
             cleanup_cancellation, retired = await self._finalize_failed_start(
                 client, "startup_failed"
             )
-            self._finish_recovery_attempt(
-                automatic=automatic, succeeded=False, retired=retired
-            )
+            self._finish_recovery_attempt(automatic=automatic, succeeded=False, retired=retired)
             if cleanup_cancellation is not None:
                 raise cleanup_cancellation
             return
@@ -655,9 +635,7 @@ class CodexRuntime:
             retired = await self._retire(client)
             confirmed_retired = retired and self._client is None
             self._state = RuntimeState.DEGRADED
-            self._last_error = (
-                "startup_superseded" if confirmed_retired else "shutdown_failed"
-            )
+            self._last_error = "startup_superseded" if confirmed_retired else "shutdown_failed"
             self._finish_recovery_attempt(
                 automatic=automatic,
                 succeeded=False,
@@ -670,9 +648,7 @@ class CodexRuntime:
         self._recovery_exhausted = False
         self._start_supervisor(client, generation)
 
-    def _finish_recovery_attempt(
-        self, *, automatic: bool, succeeded: bool, retired: bool
-    ) -> None:
+    def _finish_recovery_attempt(self, *, automatic: bool, succeeded: bool, retired: bool) -> None:
         if succeeded:
             self._recovery_available = False
             self._recovery_exhausted = False
@@ -704,9 +680,7 @@ class CodexRuntime:
             self._stopping_event.set()
             self._generation_abort.set()
             self._generation += 1
-            grace_deadline = (
-                asyncio.get_running_loop().time() + self._interrupt_grace_seconds
-            )
+            grace_deadline = asyncio.get_running_loop().time() + self._interrupt_grace_seconds
             cleanup = asyncio.create_task(
                 self._complete_close(
                     client=client,
@@ -715,10 +689,7 @@ class CodexRuntime:
                 )
             )
             cleanup_outcome = await _drain_cleanup_task(cleanup)
-            if (
-                cleanup_outcome.cleanup_cancelled
-                or cleanup_outcome.cleanup_exception is not None
-            ):
+            if cleanup_outcome.cleanup_cancelled or cleanup_outcome.cleanup_exception is not None:
                 self._state = RuntimeState.DEGRADED
                 self._initialized_at = None
                 self._last_error = "shutdown_failed"
@@ -954,9 +925,7 @@ class CodexRuntime:
         cancellation_args: tuple[object, ...] | None = None
         try:
             if task_kind == "image":
-                normalized_paths = self._normalize_image_paths(
-                    task_dir, local_image
-                )
+                normalized_paths = self._normalize_image_paths(task_dir, local_image)
                 if normalized_paths is None:
                     raise CodexTurnFailed("Codex turn failed")
                 task_dir, local_image = normalized_paths
@@ -1055,9 +1024,7 @@ class CodexRuntime:
         completed: CompletedTurn | None = None
         try:
             if context.task_kind == "behavior":
-                temporary_directory = tempfile.TemporaryDirectory(
-                    prefix="petlive-codex-"
-                )
+                temporary_directory = tempfile.TemporaryDirectory(prefix="petlive-codex-")
                 resources.temporary_directory = temporary_directory
                 resolved_task_dir = Path(temporary_directory.name).resolve()
             else:
@@ -1082,9 +1049,7 @@ class CodexRuntime:
             except TimeoutError as exc:
                 raise CodexTurnTimeout("Codex thread start timed out") from exc
             except CodexTransportError as exc:
-                await self._retire_generation(
-                    client, generation, "thread_start_transport_failed"
-                )
+                await self._retire_generation(client, generation, "thread_start_transport_failed")
                 raise CodexUnavailable("Codex generation retired") from exc
             except CodexAppServerError as exc:
                 raise CodexTurnFailed("Codex thread start failed") from exc
@@ -1117,50 +1082,36 @@ class CodexRuntime:
                 raise
             except TimeoutError as exc:
                 if receipt.is_set():
-                    await self._retire_generation(
-                        client, generation, "turn_start_timeout_unknown"
-                    )
+                    await self._retire_generation(client, generation, "turn_start_timeout_unknown")
                 raise CodexTurnTimeout("Codex turn start timed out") from exc
             except CodexTransportError as exc:
-                await self._retire_generation(
-                    client, generation, "turn_start_transport_failed"
-                )
+                await self._retire_generation(client, generation, "turn_start_transport_failed")
                 raise CodexUnavailable("Codex generation retired") from exc
             except CodexRpcError as exc:
                 raise CodexTurnFailed("Codex turn start failed") from exc
             except CodexProtocolError as exc:
                 if receipt.is_set():
-                    await self._retire_generation(
-                        client, generation, "turn_start_protocol_unknown"
-                    )
+                    await self._retire_generation(client, generation, "turn_start_protocol_unknown")
                 raise CodexTurnFailed("Codex turn start failed") from exc
             except CodexAppServerError as exc:
                 if receipt.is_set():
-                    await self._retire_generation(
-                        client, generation, "turn_start_unknown_failure"
-                    )
+                    await self._retire_generation(client, generation, "turn_start_unknown_failure")
                 raise CodexTurnFailed("Codex turn start failed") from exc
             except Exception:  # noqa: BLE001 - written unknown state must fail closed
                 if receipt.is_set():
-                    await self._retire_generation(
-                        client, generation, "turn_start_unknown_failure"
-                    )
+                    await self._retire_generation(client, generation, "turn_start_unknown_failure")
                 raise CodexTurnFailed("Codex turn start failed")
             try:
                 turn_id = self._nested_id(turn_response, "turn")
             except CodexProtocolError as exc:
-                await self._retire_generation(
-                    client, generation, "turn_start_response_unknown"
-                )
+                await self._retire_generation(client, generation, "turn_start_response_unknown")
                 raise CodexTurnFailed("Codex turn start returned an invalid ID") from exc
             context.turn_id = turn_id
             subscription.bind_turn_id(turn_id)
 
             wait_seconds = deadline.remaining(now=self._monotonic)
             allowed_items = (
-                _IMAGE_ALLOWED_ITEMS
-                if context.task_kind == "image"
-                else _BEHAVIOR_ALLOWED_ITEMS
+                _IMAGE_ALLOWED_ITEMS if context.task_kind == "image" else _BEHAVIOR_ALLOWED_ITEMS
             )
             business_task = asyncio.create_task(
                 subscription.wait_completed(
@@ -1189,9 +1140,7 @@ class CodexRuntime:
                 cleanup_owns_turn = True
                 raise CodexTurnTimeout("Codex turn deadline expired")
             try:
-                completed = await self._wait_for_business(
-                    active, deadline=deadline, abort=abort
-                )
+                completed = await self._wait_for_business(active, deadline=deadline, abort=abort)
             except TimeoutError as exc:
                 self._schedule_turn_cleanup(active)
                 cleanup_owns_turn = True
@@ -1207,9 +1156,7 @@ class CodexRuntime:
                 cleanup_owns_turn = True
                 raise
             except CodexTransportError as exc:
-                await self._retire_generation(
-                    client, generation, "turn_transport_failed"
-                )
+                await self._retire_generation(client, generation, "turn_transport_failed")
                 raise CodexUnavailable("Codex generation retired") from exc
             except CodexProtocolError as exc:
                 self._schedule_turn_cleanup(active)
@@ -1232,9 +1179,7 @@ class CodexRuntime:
         assert completed is not None
         return completed
 
-    async def _ensure_ready(
-        self, deadline: Deadline
-    ) -> tuple[_RuntimeClient, int, asyncio.Event]:
+    async def _ensure_ready(self, deadline: Deadline) -> tuple[_RuntimeClient, int, asyncio.Event]:
         if self._state is RuntimeState.STOPPING or self._stopping_event.is_set():
             raise CodexUnavailable("Codex runtime is unavailable")
         if (
@@ -1288,9 +1233,7 @@ class CodexRuntime:
         locks: list[asyncio.Lock] = []
         try:
             if self._global_lane is not None:
-                await self._acquire_lock(
-                    self._global_lane, deadline=deadline, abort=abort
-                )
+                await self._acquire_lock(self._global_lane, deadline=deadline, abort=abort)
                 locks.append(self._global_lane)
             lane = self._image_lane if task_kind == "image" else self._behavior_lane
             await self._acquire_lock(lane, deadline=deadline, abort=abort)
@@ -1315,9 +1258,7 @@ class CodexRuntime:
         if remaining <= 0:
             raise CodexTurnTimeout("Codex turn deadline expired")
         acquire_task = asyncio.create_task(lock.acquire())
-        abort_task = (
-            asyncio.create_task(abort.wait()) if abort is not None else None
-        )
+        abort_task = asyncio.create_task(abort.wait()) if abort is not None else None
         waiters: set[asyncio.Task[bool]] = {acquire_task}
         if abort_task is not None:
             waiters.add(abort_task)
@@ -1380,17 +1321,11 @@ class CodexRuntime:
         cap_seconds: float,
         abort: asyncio.Event,
     ) -> JsonObject:
-        timeout_seconds = min(
-            cap_seconds, deadline.remaining(now=self._monotonic)
-        )
+        timeout_seconds = min(cap_seconds, deadline.remaining(now=self._monotonic))
         if timeout_seconds <= 0:
             raise TimeoutError
-        operation = client.request(
-            method, params, timeout_seconds=timeout_seconds
-        )
-        return await self._await_operation(
-            operation, timeout_seconds=timeout_seconds, abort=abort
-        )
+        operation = client.request(method, params, timeout_seconds=timeout_seconds)
+        return await self._await_operation(operation, timeout_seconds=timeout_seconds, abort=abort)
 
     async def _turn_start_rpc(
         self,
@@ -1414,12 +1349,8 @@ class CodexRuntime:
             )
         else:
             write_receipt.set()
-            operation = client.request(
-                "turn/start", params, timeout_seconds=timeout_seconds
-            )
-        return await self._await_operation(
-            operation, timeout_seconds=timeout_seconds, abort=abort
-        )
+            operation = client.request("turn/start", params, timeout_seconds=timeout_seconds)
+        return await self._await_operation(operation, timeout_seconds=timeout_seconds, abort=abort)
 
     async def _await_operation(
         self,
@@ -1442,9 +1373,7 @@ class CodexRuntime:
                 raise TimeoutError
             result = operation_task.result()
         except BaseException as original:
-            cleanup = asyncio.create_task(
-                self._cancel_operation_tasks(operation_task, abort_task)
-            )
+            cleanup = asyncio.create_task(self._cancel_operation_tasks(operation_task, abort_task))
             outcome = await _drain_cleanup_task(cleanup)
             if outcome.caller_cancellation is not None and not isinstance(
                 original, asyncio.CancelledError
@@ -1493,13 +1422,9 @@ class CodexRuntime:
             await asyncio.gather(abort_task, return_exceptions=True)
 
     def _schedule_turn_cleanup(self, active: _ActiveTurn) -> None:
-        grace_deadline = (
-            asyncio.get_running_loop().time() + self._interrupt_grace_seconds
-        )
+        grace_deadline = asyncio.get_running_loop().time() + self._interrupt_grace_seconds
         cleanup = asyncio.create_task(
-            self._cleanup_interrupted_turn(
-                active, grace_deadline=grace_deadline
-            )
+            self._cleanup_interrupted_turn(active, grace_deadline=grace_deadline)
         )
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_done)
@@ -1538,9 +1463,7 @@ class CodexRuntime:
         finally:
             await self._finalize_active(active)
 
-    def _ensure_interrupt_task(
-        self, active: _ActiveTurn
-    ) -> asyncio.Task[JsonObject]:
+    def _ensure_interrupt_task(self, active: _ActiveTurn) -> asyncio.Task[JsonObject]:
         if active.interrupt_task is None:
             active.interrupt_task = asyncio.create_task(
                 active.client.request(
@@ -1557,9 +1480,7 @@ class CodexRuntime:
     async def _finalize_active(self, active: _ActiveTurn) -> None:
         if active.finalize_task is None:
             active.finalized = True
-            active.finalize_task = asyncio.create_task(
-                self._complete_active_finalization(active)
-            )
+            active.finalize_task = asyncio.create_task(self._complete_active_finalization(active))
         outcome = await _drain_cleanup_task(active.finalize_task)
         if outcome.caller_cancellation is not None:
             raise outcome.caller_cancellation
@@ -1607,9 +1528,9 @@ class CodexRuntime:
         )
         outcome = await _drain_cleanup_task(cleanup)
         if (
-            outcome.cleanup_cancelled or outcome.cleanup_exception is not None
-        ) and generation == self._generation and (
-            self._client is None or self._client is client
+            (outcome.cleanup_cancelled or outcome.cleanup_exception is not None)
+            and generation == self._generation
+            and (self._client is None or self._client is client)
         ):
             self._degrade_after_retirement(
                 retired=self._client is None,
@@ -1651,9 +1572,7 @@ class CodexRuntime:
         finally:
             self._lifecycle_lock.release()
 
-    def _degrade_after_retirement(
-        self, *, retired: bool, error_category: str
-    ) -> None:
+    def _degrade_after_retirement(self, *, retired: bool, error_category: str) -> None:
         confirmed_retired = retired and self._client is None
         self._state = RuntimeState.DEGRADED
         self._initialized_at = None
@@ -1661,9 +1580,7 @@ class CodexRuntime:
         self._recovery_available = confirmed_retired
         self._recovery_exhausted = not confirmed_retired
 
-    def _is_current_generation(
-        self, client: _RuntimeClient, generation: int
-    ) -> bool:
+    def _is_current_generation(self, client: _RuntimeClient, generation: int) -> bool:
         return (
             client is self._client
             and generation == self._generation
@@ -1686,9 +1603,7 @@ class CodexRuntime:
             "dynamicTools": [],
             "environments": [],
             "runtimeWorkspaceRoots": [str(task_dir)],
-            "developerInstructions": (
-                _IMAGE_INSTRUCTIONS if image else _BEHAVIOR_INSTRUCTIONS
-            ),
+            "developerInstructions": (_IMAGE_INSTRUCTIONS if image else _BEHAVIOR_INSTRUCTIONS),
         }
         if not image and model:
             params["model"] = model
@@ -1719,9 +1634,7 @@ class CodexRuntime:
             {"type": "text", "text": prompt},
         ]
         if local_image is not None:
-            inputs.append(
-                {"type": "localImage", "path": str(local_image), "detail": "original"}
-            )
+            inputs.append({"type": "localImage", "path": str(local_image), "detail": "original"})
         return {
             "threadId": thread_id,
             "input": inputs,
@@ -1840,11 +1753,7 @@ class CodexRuntime:
 
     @staticmethod
     def _controlled_environment() -> dict[str, str]:
-        return {
-            key: os.environ[key]
-            for key in _CONTROLLED_ENVIRONMENT_KEYS
-            if key in os.environ
-        }
+        return {key: os.environ[key] for key in _CONTROLLED_ENVIRONMENT_KEYS if key in os.environ}
 
     @staticmethod
     def _parse_cli_version(
@@ -1884,16 +1793,13 @@ class CodexRuntime:
     @staticmethod
     def _validate_capabilities(capabilities: Mapping[str, object]) -> bool:
         values = tuple(
-            capabilities.get(name)
-            for name in ("imageGeneration", "namespaceTools", "webSearch")
+            capabilities.get(name) for name in ("imageGeneration", "namespaceTools", "webSearch")
         )
         if any(type(value) is not bool for value in values) or values[0] is not True:
             raise _StartupFailure("capabilities_probe_failed")
         return True
 
-    def _validate_imagegen_skill(
-        self, result: Mapping[str, object]
-    ) -> _DiscoveredSkill:
+    def _validate_imagegen_skill(self, result: Mapping[str, object]) -> _DiscoveredSkill:
         data = result.get("data")
         if not isinstance(data, list):
             raise _StartupFailure("skills_probe_failed")
@@ -1916,7 +1822,11 @@ class CodexRuntime:
             raise _StartupFailure("skills_probe_failed")
         skill = matches[0]
         path = skill.get("path")
-        if skill.get("enabled") is not True or not isinstance(path, str) or not Path(path).is_absolute():
+        if (
+            skill.get("enabled") is not True
+            or not isinstance(path, str)
+            or not Path(path).is_absolute()
+        ):
             raise _StartupFailure("skills_probe_failed")
         return _DiscoveredSkill(name="imagegen", path=path)
 
@@ -1935,8 +1845,7 @@ class CodexRuntime:
             cleanup = asyncio.create_task(client.close())
         cleanup_outcome = await _drain_cleanup_task(cleanup)
         succeeded = not (
-            cleanup_outcome.cleanup_cancelled
-            or cleanup_outcome.cleanup_exception is not None
+            cleanup_outcome.cleanup_cancelled or cleanup_outcome.cleanup_exception is not None
         )
         if succeeded and self._client is client:
             self._client = None
@@ -1984,9 +1893,7 @@ class CodexRuntime:
             assert winner is not None
             winner.result()
             exit_category = (
-                "app_server_transport_retired"
-                if winner is transport_wait
-                else "app_server_exited"
+                "app_server_transport_retired" if winner is transport_wait else "app_server_exited"
             )
         except asyncio.CancelledError:
             return

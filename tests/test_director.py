@@ -133,9 +133,7 @@ async def test_invalid_compiled_plan_degrades_after_explicit_plan_validation(
         return original_compile(intent, available_props)
 
     monkeypatch.setattr(director_module, "compile_intent", compile_with_invalid_first_result)
-    director = Director(
-        FakeModel(payload=valid_settle_intent(target={"kind": "none", "id": ""}))
-    )
+    director = Director(FakeModel(payload=valid_settle_intent(target={"kind": "none", "id": ""})))
 
     result = await director.direct(confirmed_context(), set())
 
@@ -230,9 +228,7 @@ async def test_out_of_scope_target_degrades(
 @pytest.mark.parametrize("kind", ["none", "user"])
 @pytest.mark.asyncio
 async def test_empty_id_is_valid_for_non_resource_target(kind: str) -> None:
-    director = Director(
-        FakeModel(payload=valid_settle_intent(target={"kind": kind, "id": ""}))
-    )
+    director = Director(FakeModel(payload=valid_settle_intent(target={"kind": kind, "id": ""})))
 
     result = await director.direct(confirmed_context(), set())
 

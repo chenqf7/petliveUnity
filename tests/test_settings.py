@@ -8,10 +8,7 @@ from pet_companion.settings import Settings
 
 
 def test_settings_model_config_uses_dotenv_and_ignores_extra_values() -> None:
-    relevant_config = {
-        key: Settings.model_config[key]
-        for key in ("env_file", "extra")
-    }
+    relevant_config = {key: Settings.model_config[key] for key in ("env_file", "extra")}
 
     assert relevant_config == {"env_file": ".env", "extra": "ignore"}
 
@@ -38,7 +35,7 @@ def clear_codex_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "CODEX_DIRECTOR_TIMEOUT_SECONDS",
         "CODEX_IMAGE_TIMEOUT_SECONDS",
         "CODEX_MAX_CONCURRENT_TURNS",
-        ("GOOGLE_" "API_KEY"),
+        "GOOGLE" + "_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -75,7 +72,8 @@ def test_codex_settings_defaults() -> None:
     ],
 )
 def test_codex_timeouts_reject_non_positive_and_non_finite_values(
-    field: str, value: float,
+    field: str,
+    value: float,
 ) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{field: value})
@@ -96,7 +94,10 @@ def test_codex_timeouts_reject_values_above_their_limits(field: str, value: floa
 
 @pytest.mark.parametrize("value", [1, 2])
 def test_codex_max_concurrent_turns_accepts_one_or_two(value: int) -> None:
-    assert Settings(_env_file=None, codex_max_concurrent_turns=value).codex_max_concurrent_turns == value
+    assert (
+        Settings(_env_file=None, codex_max_concurrent_turns=value).codex_max_concurrent_turns
+        == value
+    )
 
 
 @pytest.mark.parametrize("value", [0, 3])
@@ -108,7 +109,7 @@ def test_codex_max_concurrent_turns_rejects_outside_one_or_two(value: int) -> No
 def test_legacy_google_api_key_environment_variable_is_ignored_and_not_exposed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    legacy_key = "GOOGLE_" "API_KEY"
+    legacy_key = "GOOGLE" + "_API_KEY"
     monkeypatch.setenv(legacy_key, "legacy-key")
 
     settings = Settings(_env_file=None)

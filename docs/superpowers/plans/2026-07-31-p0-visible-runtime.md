@@ -52,13 +52,7 @@ Append:
 
 ```python
 def test_avatar_view_owns_exactly_three_angle_renderers() -> None:
-    path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarView.cs"
-    )
+    path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarView.cs"
 
     assert path.is_file()
     source = path.read_text(encoding="utf-8")
@@ -193,27 +187,13 @@ Append a test that requires:
 
 ```python
 def test_action_runtime_drives_avatar_and_autonomous_actions() -> None:
-    runtime = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "ActionRuntime.cs"
-    ).read_text(encoding="utf-8")
-    life_loop = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AutonomousLifeLoop.cs"
-    ).read_text(encoding="utf-8")
-    presenter_path = (
-        PROJECT
-        / "Assets"
-        / "PetCompanion"
-        / "Runtime"
-        / "AvatarActionPresenter.cs"
+    runtime = (PROJECT / "Assets" / "PetCompanion" / "Runtime" / "ActionRuntime.cs").read_text(
+        encoding="utf-8"
     )
+    life_loop = (
+        PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AutonomousLifeLoop.cs"
+    ).read_text(encoding="utf-8")
+    presenter_path = PROJECT / "Assets" / "PetCompanion" / "Runtime" / "AvatarActionPresenter.cs"
 
     assert "public event Action<string> ActionChanged;" in runtime
     assert "internal void PlayLocalAction(string action)" in runtime

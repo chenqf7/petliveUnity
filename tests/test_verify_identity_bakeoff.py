@@ -46,12 +46,7 @@ def _jpeg_bytes(width: int = 4, height: int = 3) -> bytes:
 def _png_header_bytes(width: int, height: int) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
-        return (
-            struct.pack(">I", len(data))
-            + kind
-            + data
-            + struct.pack(">I", checksum)
-        )
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
 
     header = struct.pack(
         ">IIBBBBB",
@@ -63,11 +58,7 @@ def _png_header_bytes(width: int, height: int) -> bytes:
         0,
         0,
     )
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IEND", b"")
-    )
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IEND", b"")
 
 
 def _write_run(
@@ -251,13 +242,7 @@ def test_cli_reports_actual_pass_count_above_threshold(tmp_path: Path) -> None:
 
 
 def test_cli_uses_default_paths_without_arguments(tmp_path: Path) -> None:
-    source = (
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "identity"
-        / "synthetic-cat-source.png"
-    )
+    source = tmp_path / "tests" / "fixtures" / "identity" / "synthetic-cat-source.png"
     source_bytes = _png_bytes(width=6, height=4)
     source.parent.mkdir(parents=True)
     source.write_bytes(source_bytes)
@@ -351,8 +336,7 @@ def test_cli_rejects_artifact_and_csv_run_id_mismatch(
 
     _assert_invalid(
         result,
-        "run IDs differ: missing from CSV: run-5; missing from artifacts: "
-        "different-run",
+        "run IDs differ: missing from CSV: run-5; missing from artifacts: different-run",
     )
 
 
@@ -450,8 +434,7 @@ def test_cli_rejects_source_fixture_hash_mismatch(tmp_path: Path) -> None:
 
     _assert_invalid(
         result,
-        "source fixture sha256 does not match manifest source_sha256 "
-        f"{source_sha256}",
+        f"source fixture sha256 does not match manifest source_sha256 {source_sha256}",
     )
 
 
@@ -617,8 +600,7 @@ def test_cli_returns_one_below_twelve_passes(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert result.stdout == ""
     assert (
-        result.stderr
-        == "error: machine-checkable identity evidence requires at least "
+        result.stderr == "error: machine-checkable identity evidence requires at least "
         "12 passing reviews; "
         "found 11 of 15\n"
     )

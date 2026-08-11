@@ -186,10 +186,6 @@ def test_unity_script_dry_run_prints_complete_playmode_command(
     assert command[0] == str(missing_editor)
     assert command[command.index("-projectPath") + 1] == str(project_path)
     assert command[command.index("-testPlatform") + 1] == "playmode"
-    assert command[command.index("-testResults") + 1] == str(
-        results_path / "playmode.xml"
-    )
-    assert command[command.index("-logFile") + 1] == str(
-        results_path / "playmode.log"
-    )
+    assert command[command.index("-testResults") + 1] == str(results_path / "playmode.xml")
+    assert command[command.index("-logFile") + 1] == str(results_path / "playmode.log")
     assert "-quit" not in command

@@ -61,9 +61,7 @@ def _turn_ids(message: dict[str, Any]) -> tuple[str, str]:
     params = message.get("params")
     if not isinstance(params, dict):
         return "thread-fixture", "turn-fixture"
-    return str(params.get("threadId", "thread-fixture")), str(
-        params.get("turnId", "turn-fixture")
-    )
+    return str(params.get("threadId", "thread-fixture")), str(params.get("turnId", "turn-fixture"))
 
 
 def _handle_healthy(message: dict[str, Any]) -> None:
@@ -86,7 +84,9 @@ def _handle_healthy(message: dict[str, Any]) -> None:
         line_bytes = int(params["lineBytes"])
         prefix = b'{"method":"oversized","params":{"padding":"'
         suffix = b'"}}'
-        sys.stdout.buffer.write(prefix + b"A" * (line_bytes - len(prefix) - len(suffix)) + suffix + b"\n")
+        sys.stdout.buffer.write(
+            prefix + b"A" * (line_bytes - len(prefix) - len(suffix)) + suffix + b"\n"
+        )
         sys.stdout.buffer.flush()
         return
     _result(message, {"method": method, "params": message.get("params", {})})
@@ -154,7 +154,9 @@ def _handle_lifecycle(message: dict[str, Any]) -> None:
                         "skills": [
                             {
                                 "name": "imagegen",
-                                "path": str(Path(cwd) / ".codex" / "skills" / "imagegen" / "SKILL.md"),
+                                "path": str(
+                                    Path(cwd) / ".codex" / "skills" / "imagegen" / "SKILL.md"
+                                ),
                                 "enabled": True,
                             }
                         ],

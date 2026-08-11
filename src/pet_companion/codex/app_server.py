@@ -71,9 +71,7 @@ class TurnSubscription:
         if self._turn_id is not None:
             if self._turn_id != turn_id:
                 self._fail(
-                    CodexProtocolError(
-                        "Codex subscription was rebound to another turn"
-                    ),
+                    CodexProtocolError("Codex subscription was rebound to another turn"),
                     terminal=True,
                 )
             return
@@ -107,9 +105,7 @@ class TurnSubscription:
         future: asyncio.Future[JsonObject] = asyncio.get_running_loop().create_future()
         self._terminal_waiters.add(future)
         try:
-            return await asyncio.wait_for(
-                asyncio.shield(future), timeout=max(0.0, timeout_seconds)
-            )
+            return await asyncio.wait_for(asyncio.shield(future), timeout=max(0.0, timeout_seconds))
         finally:
             self._terminal_waiters.discard(future)
             if not future.done():
@@ -180,9 +176,7 @@ class TurnSubscription:
                 for embedded_item in embedded_items:
                     self._validate_item(embedded_item, allowed_item_types)
             if status != "completed":
-                raise _CodexTurnTerminalError(
-                    "Codex turn ended without business success"
-                )
+                raise _CodexTurnTerminalError("Codex turn ended without business success")
             return CompletedTurn(
                 thread_id=self._thread_id,
                 turn_id=turn_id,
@@ -194,9 +188,7 @@ class TurnSubscription:
             return
         self._closed = True
         self._unregister(self._thread_id, self)
-        self._fail(
-            CodexProtocolError("Codex turn subscription closed"), terminal=True
-        )
+        self._fail(CodexProtocolError("Codex turn subscription closed"), terminal=True)
 
     async def _next_entry(self, *, timeout_seconds: float) -> JsonObject:
         if self._failure is not None:
@@ -275,9 +267,7 @@ class TurnSubscription:
                 return
             if len(self._pending_policy_turn_ids) >= 256:
                 self._fail(
-                    CodexProtocolError(
-                        "Codex turn exceeded 256 pending server policy requests"
-                    )
+                    CodexProtocolError("Codex turn exceeded 256 pending server policy requests")
                 )
                 return
             self._pending_policy_turn_ids.add(turn_id)
@@ -467,9 +457,7 @@ class CodexAppServerClient:
         if self._subscriptions.get(thread_id) is subscription:
             del self._subscriptions[thread_id]
 
-    def register_server_request_handler(
-        self, method: str, handler: ServerRequestHandler
-    ) -> None:
+    def register_server_request_handler(self, method: str, handler: ServerRequestHandler) -> None:
         self._server_request_handlers[method] = handler
 
     async def close(self) -> None:
@@ -494,7 +482,9 @@ class CodexAppServerClient:
         *,
         write_receipt: asyncio.Event | None = None,
     ) -> None:
-        payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+        payload = (
+            json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+        )
         async with self._write_lock:
             if self._transport_error is not None:
                 raise self._transport_error
@@ -533,8 +523,7 @@ class CodexAppServerClient:
                 if len(content) > self._max_json_line_bytes:
                     await self._retire(
                         CodexProtocolError(
-                            "Codex app-server JSON line exceeds "
-                            f"{self._max_json_line_bytes} bytes"
+                            f"Codex app-server JSON line exceeds {self._max_json_line_bytes} bytes"
                         )
                     )
                     return

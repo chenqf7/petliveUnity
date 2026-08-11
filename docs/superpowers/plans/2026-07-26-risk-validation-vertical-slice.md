@@ -1095,7 +1095,9 @@ from pet_companion.contracts import load_fixture, validate_action_plan
 
 
 def test_approach_and_settle_compiles_to_bed_sequence() -> None:
-    plan = compile_intent(load_fixture("behavior-intent.valid.json"), available_props={"favorite_bed"})
+    plan = compile_intent(
+        load_fixture("behavior-intent.valid.json"), available_props={"favorite_bed"}
+    )
 
     validate_action_plan(plan)
     assert plan["steps"] == [
@@ -1444,8 +1446,7 @@ class GeminiIntentModel:
         prompt = (
             "You are a cat behavior director. Return one JSON object matching the supplied schema. "
             "Use only enum values from the schema. Never emit code, URLs, animation names, or "
-            "claims unsupported by reason_refs. Context: "
-            + json.dumps(context, ensure_ascii=False)
+            "claims unsupported by reason_refs. Context: " + json.dumps(context, ensure_ascii=False)
         )
         response = await self._client.aio.models.generate_content(
             model=self._model,
@@ -2167,9 +2168,9 @@ def test_direct_endpoint_returns_action_plan() -> None:
                     "id": "habit:observe_first",
                     "status": "confirmed",
                     "source_kind": "user",
-                    "confidence": 1.0
+                    "confidence": 1.0,
                 }
-            ]
+            ],
         },
     )
 
@@ -2375,9 +2376,7 @@ def generate_avatar_views(
         )
 
     manifest: dict[str, object] = {"schema_version": "1.0", "views": views}
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2)
-    )
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
     return manifest
 ```
 
