@@ -1516,6 +1516,122 @@ async def test_cancellation_during_failed_version_cleanup_takes_precedence(
     assert health.initialized_at is None
 
 
+class _FailingCleanupVersionProcess(_CancellationBlockingVersionProcess):
+    async def wait(self) -> int:
+        self.wait_count += 1
+        if self.wait_count == 1:
+            self.initial_wait_started.set()
+            await asyncio.Event().wait()
+        self.reap_wait_started.set()
+        await self.release_reap.wait()
+        self.returncode = -15
+        raise RuntimeError("/Users/private cleanup wait secret")
+
+
+@pytest.mark.asyncio
+async def test_cancellation_wins_when_failed_version_cleanup_also_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    process = _FailingCleanupVersionProcess()
+    process.stdout = _OversizedVersionStream()
+
+    async def create_process(*args: object, **kwargs: object) -> object:
+        return process
+
+    async def forbidden_client(**kwargs: object) -> _RecordingClient:
+        raise AssertionError("app-server must not spawn after a failed version probe")
+
+    monkeypatch.setattr(runtime_module.asyncio, "create_subprocess_exec", create_process)
+    runtime = runtime_module.CodexRuntime(
+        command="codex",
+        startup_timeout_seconds=5.0,
+        max_concurrent_turns=1,
+        probe_cwd=tmp_path.resolve(),
+        client_factory=forbidden_client,
+    )
+    start_task = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(process.reap_wait_started.wait(), timeout=1)
+
+    start_task.cancel()
+    process.release_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    health = runtime.health()
+    assert process.returncode == -15
+    assert process.wait_count == 2
+    assert health.state is RuntimeState.DEGRADED
+    assert health.last_error == "startup_cancelled"
+    assert "/Users/private" not in repr((health, runtime.__dict__))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cleanup_task_returns_outcome_without_spinning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleanup = asyncio.create_task(asyncio.Event().wait())
+    cleanup.cancel()
+    await asyncio.gather(cleanup, return_exceptions=True)
+    real_shield = runtime_module.asyncio.shield
+    shield_calls = 0
+
+    def guarded_shield(future: asyncio.Future[object]) -> asyncio.Future[object]:
+        nonlocal shield_calls
+        shield_calls += 1
+        if shield_calls > 1:
+            raise AssertionError("cleanup drain spun after its task was cancelled")
+        return real_shield(future)
+
+    monkeypatch.setattr(runtime_module.asyncio, "shield", guarded_shield)
+
+    outcome = await runtime_module._drain_cleanup_task(cleanup)
+
+    assert shield_calls <= 1
+    assert outcome.caller_cancellation is None
+    assert outcome.cleanup_cancelled
+    assert outcome.cleanup_exception is None
+
+
+class _SelfCancellingCloseClient(_RecordingClient):
+    async def close(self) -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_self_cancelled_client_close_fails_retirement_without_spinning(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _SelfCancellingCloseClient(events, probe_cwd=tmp_path.resolve())
+    runtime = _runtime_with_client(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    real_shield = runtime_module.asyncio.shield
+    shield_calls = 0
+
+    def guarded_shield(future: asyncio.Future[object]) -> asyncio.Future[object]:
+        nonlocal shield_calls
+        shield_calls += 1
+        if shield_calls > 1:
+            raise AssertionError("retirement spun after client.close() cancelled itself")
+        return real_shield(future)
+
+    monkeypatch.setattr(runtime_module.asyncio, "shield", guarded_shield)
+
+    retired = await runtime._retire(client)
+
+    assert not retired
+    assert shield_calls == 1
+    assert runtime._client is client
+    assert runtime.health().retire_count == 0
+
+
 class _ProcessLookupRaceProcess:
     def __init__(self, *, returncode: int | None) -> None:
         self.returncode = returncode

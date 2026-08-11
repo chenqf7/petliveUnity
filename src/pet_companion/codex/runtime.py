@@ -202,19 +202,38 @@ async def _stop_version_process(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
-async def _drain_cleanup_task(
-    cleanup: asyncio.Task[object],
-) -> asyncio.CancelledError | None:
-    cancellation: asyncio.CancelledError | None = None
-    while True:
+@dataclass(frozen=True)
+class _CleanupOutcome:
+    caller_cancellation: asyncio.CancelledError | None
+    cleanup_cancelled: bool
+    cleanup_exception: BaseException | None
+
+
+async def _drain_cleanup_task(cleanup: asyncio.Task[object]) -> _CleanupOutcome:
+    caller_cancellation: asyncio.CancelledError | None = None
+    while not cleanup.done():
         try:
             await asyncio.shield(cleanup)
-            return cancellation
         except asyncio.CancelledError as exc:
-            cancellation = exc
             current = asyncio.current_task()
-            if current is not None:
+            if current is not None and current.cancelling():
+                caller_cancellation = exc
                 current.uncancel()
+                continue
+            break
+        except Exception:  # noqa: BLE001 - outcome is inspected after task settlement
+            break
+    if cleanup.cancelled():
+        return _CleanupOutcome(
+            caller_cancellation=caller_cancellation,
+            cleanup_cancelled=True,
+            cleanup_exception=None,
+        )
+    return _CleanupOutcome(
+        caller_cancellation=caller_cancellation,
+        cleanup_cancelled=False,
+        cleanup_exception=cleanup.exception(),
+    )
 
 
 async def _cleanup_version_command(
@@ -266,11 +285,11 @@ async def _run_version_command(
             )
     except BaseException as original:
         cleanup = asyncio.create_task(_cleanup_version_command(process, tasks))
-        cleanup_cancellation = await _drain_cleanup_task(cleanup)
-        if cleanup_cancellation is not None and not isinstance(
+        cleanup_outcome = await _drain_cleanup_task(cleanup)
+        if cleanup_outcome.caller_cancellation is not None and not isinstance(
             original, asyncio.CancelledError
         ):
-            raise cleanup_cancellation
+            raise cleanup_outcome.caller_cancellation
         raise
 
 
@@ -438,9 +457,13 @@ class CodexRuntime:
             self._state = RuntimeState.STOPPING
             self._generation += 1
             cleanup = asyncio.create_task(self._complete_close())
-            cancellation = await _drain_cleanup_task(cleanup)
-            if cancellation is not None:
-                raise cancellation
+            cleanup_outcome = await _drain_cleanup_task(cleanup)
+            if cleanup_outcome.cleanup_cancelled or cleanup_outcome.cleanup_exception:
+                self._state = RuntimeState.DEGRADED
+                self._initialized_at = None
+                self._last_error = "shutdown_failed"
+            if cleanup_outcome.caller_cancellation is not None:
+                raise cleanup_outcome.caller_cancellation
 
     async def _complete_close(self) -> None:
         supervisor = self._supervisor_task
@@ -600,28 +623,16 @@ class CodexRuntime:
         if client is None:
             return True
         cleanup = asyncio.create_task(client.close())
-        cancellation: asyncio.CancelledError | None = None
-        succeeded = True
-        try:
-            while True:
-                try:
-                    await asyncio.shield(cleanup)
-                    break
-                except asyncio.CancelledError as exc:
-                    cancellation = exc
-                    current = asyncio.current_task()
-                    if current is not None:
-                        current.uncancel()
-                except Exception:  # noqa: BLE001 - cleanup errors are redacted and fail closed
-                    succeeded = False
-                    break
-        finally:
-            if succeeded and self._client is client:
-                self._client = None
-                self._imagegen_skill = None
-                self._retire_count += 1
-        if cancellation is not None:
-            raise cancellation
+        cleanup_outcome = await _drain_cleanup_task(cleanup)
+        succeeded = not (
+            cleanup_outcome.cleanup_cancelled or cleanup_outcome.cleanup_exception
+        )
+        if succeeded and self._client is client:
+            self._client = None
+            self._imagegen_skill = None
+            self._retire_count += 1
+        if cleanup_outcome.caller_cancellation is not None:
+            raise cleanup_outcome.caller_cancellation
         return succeeded
 
     def _start_supervisor(self, client: _RuntimeClient, generation: int) -> None:
