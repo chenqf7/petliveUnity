@@ -12,6 +12,8 @@ from pet_companion.codex.app_server import (
     CodexProtocolError,
     CodexRpcError,
     CodexTransportError,
+    _CodexTurnPolicyError,
+    _CodexTurnTerminalError,
 )
 
 FAKE = Path("tests/fakes/codex_app_server.py")
@@ -582,7 +584,9 @@ async def test_forbidden_started_item_fails_immediately_without_completion(
     try:
         client._route_message(item_event("item/started", item_type=item_type))
 
-        with pytest.raises(CodexProtocolError, match=item_type):
+        with pytest.raises(
+            CodexProtocolError, match="^Codex turn item type is not allowed$"
+        ):
             await subscription.wait_completed(
                 timeout_seconds=0.1, allowed_item_types={"agentMessage"}
             )
@@ -622,7 +626,12 @@ async def test_only_completed_terminal_status_is_business_success(status: object
             del event["params"]["turn"]["status"]
         client._route_message(event)
 
-        with pytest.raises(CodexProtocolError):
+        expected_error = (
+            _CodexTurnTerminalError
+            if status in {"failed", "interrupted"}
+            else CodexProtocolError
+        )
+        with pytest.raises(expected_error):
             await subscription.wait_completed(
                 timeout_seconds=0.1, allowed_item_types={"agentMessage"}
             )
@@ -673,7 +682,9 @@ async def test_terminal_embedded_item_is_validated_against_allowlist() -> None:
             )
         )
 
-        with pytest.raises(CodexProtocolError, match="commandExecution"):
+        with pytest.raises(
+            CodexProtocolError, match="^Codex turn item type is not allowed$"
+        ):
             await subscription.wait_completed(
                 timeout_seconds=0.1, allowed_item_types={"agentMessage"}
             )
@@ -1142,3 +1153,227 @@ def test_image_fixture_uses_cli_0146_image_generation_shape() -> None:
     assert item["result"] == "QUFBQQ=="
     assert item["savedPath"] == "/tmp/petlive-fixture/generated.png"
     assert "path" not in item
+
+
+@pytest.mark.asyncio
+async def test_terminal_authority_wait_survives_policy_failure_without_consuming_events() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-terminal-authority")
+    subscription.bind_turn_id("turn-terminal-authority")
+    terminal_wait = asyncio.create_task(
+        subscription.wait_terminal(timeout_seconds=0.5)
+    )
+    try:
+        client._route_message(
+            {
+                "id": 91_001,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "thread-terminal-authority",
+                    "turnId": "turn-terminal-authority",
+                },
+            }
+        )
+        with pytest.raises(CodexProtocolError, match="server policy request"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1,
+                allowed_item_types={"agentMessage"},
+            )
+
+        event = terminal_event(
+            thread_id="thread-terminal-authority",
+            turn_id="turn-terminal-authority",
+        )
+        client._route_message(event)
+
+        assert await terminal_wait == event
+    finally:
+        if not terminal_wait.done():
+            terminal_wait.cancel()
+            await asyncio.gather(terminal_wait, return_exceptions=True)
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_authority_wait_is_failed_by_transport_retirement() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-terminal-transport")
+    subscription.bind_turn_id("turn-terminal-transport")
+    terminal_wait = asyncio.create_task(
+        subscription.wait_terminal(timeout_seconds=1)
+    )
+    await asyncio.sleep(0)
+
+    await client.close()
+
+    with pytest.raises(CodexTransportError):
+        await terminal_wait
+    subscription.close()
+
+
+@pytest.mark.asyncio
+async def test_internal_write_receipt_distinguishes_before_and_after_jsonl_write() -> None:
+    client = await spawn_fake("hang-turn-start")
+    before_write = asyncio.Event()
+    after_write = asyncio.Event()
+    await client._write_lock.acquire()
+    blocked = asyncio.create_task(
+        client._request_with_write_receipt(
+            "turn/start",
+            {"threadId": "thread-before-write"},
+            timeout_seconds=1,
+            write_receipt=before_write,
+        )
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(blocked, timeout=0.02)
+        assert not before_write.is_set()
+    finally:
+        client._write_lock.release()
+
+    written = asyncio.create_task(
+        client._request_with_write_receipt(
+            "turn/start",
+            {"threadId": "thread-after-write"},
+            timeout_seconds=0.02,
+            write_receipt=after_write,
+        )
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            await written
+        assert after_write.is_set()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_authority_prebind_filters_mismatched_turn() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-terminal-prebind")
+    wrong = terminal_event(
+        thread_id="thread-terminal-prebind", turn_id="turn-wrong"
+    )
+    target = terminal_event(
+        thread_id="thread-terminal-prebind", turn_id="turn-target"
+    )
+    client._route_message(wrong)
+    client._route_message(target)
+    subscription.bind_turn_id("turn-target")
+    try:
+        assert await subscription.wait_terminal(timeout_seconds=0.1) == target
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_authority_ignores_mismatched_nested_turn_id() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-terminal-nested")
+    subscription.bind_turn_id("turn-terminal-nested")
+    wrong = terminal_event(
+        thread_id="thread-terminal-nested", turn_id="turn-terminal-nested"
+    )
+    wrong["params"]["turn"]["id"] = "turn-nested-wrong"
+    target = terminal_event(
+        thread_id="thread-terminal-nested", turn_id="turn-terminal-nested"
+    )
+    terminal_wait = asyncio.create_task(
+        subscription.wait_terminal(timeout_seconds=0.2)
+    )
+    try:
+        client._route_message(wrong)
+        await asyncio.sleep(0)
+        assert not terminal_wait.done()
+        client._route_message(target)
+        assert await terminal_wait == target
+    finally:
+        if not terminal_wait.done():
+            terminal_wait.cancel()
+            await asyncio.gather(terminal_wait, return_exceptions=True)
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_policy_and_unsuccessful_terminal_have_typed_internal_reasons() -> None:
+    client = await spawn_fake("hang-turn")
+    policy = client.register_turn("thread-typed-policy")
+    policy.bind_turn_id("turn-typed-policy")
+    terminal = client.register_turn("thread-typed-terminal")
+    terminal.bind_turn_id("turn-typed-terminal")
+    try:
+        client._route_message(
+            item_event(
+                "item/started",
+                thread_id="thread-typed-policy",
+                turn_id="turn-typed-policy",
+                item_type="commandExecution",
+            )
+        )
+        with pytest.raises(_CodexTurnPolicyError):
+            await policy.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+
+        failed = terminal_event(
+            thread_id="thread-typed-terminal",
+            turn_id="turn-typed-terminal",
+            status="failed",
+        )
+        client._route_message(failed)
+        with pytest.raises(_CodexTurnTerminalError):
+            await terminal.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        policy.close()
+        terminal.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_typed_turn_failure_messages_never_echo_untrusted_type_or_status() -> None:
+    client = await spawn_fake("hang-turn")
+    policy = client.register_turn("thread-redacted-policy")
+    policy.bind_turn_id("turn-redacted-policy")
+    terminal = client.register_turn("thread-redacted-terminal")
+    terminal.bind_turn_id("turn-redacted-terminal")
+    policy_secret = "commandExecution-person@example.invalid-/Users/private"
+    status_secret = "failed-person@example.invalid-/Users/private"
+    try:
+        client._route_message(
+            item_event(
+                "item/started",
+                thread_id="thread-redacted-policy",
+                turn_id="turn-redacted-policy",
+                item_type=policy_secret,
+            )
+        )
+        with pytest.raises(_CodexTurnPolicyError) as policy_error:
+            await policy.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+        client._route_message(
+            terminal_event(
+                thread_id="thread-redacted-terminal",
+                turn_id="turn-redacted-terminal",
+                status=status_secret,
+            )
+        )
+        with pytest.raises(_CodexTurnTerminalError) as terminal_error:
+            await terminal.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+
+        retained = repr((policy_error.value, terminal_error.value))
+        assert policy_secret not in retained
+        assert status_secret not in retained
+        assert "/Users/private" not in retained
+    finally:
+        policy.close()
+        terminal.close()
+        await client.close()

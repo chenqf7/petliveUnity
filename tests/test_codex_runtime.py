@@ -1,9 +1,12 @@
 import asyncio
 import dataclasses
+import hashlib
 import importlib
 import inspect
+import json
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -33,6 +36,11 @@ from pet_companion.codex import (
     SecurityCanaryResult,
 )
 from pet_companion.codex import runtime as runtime_module
+from pet_companion.codex.app_server import (
+    CodexAppServerClient,
+    _CodexTurnPolicyError,
+    _CodexTurnTerminalError,
+)
 from pet_companion.settings import Settings
 
 
@@ -1659,3 +1667,1880 @@ async def test_version_cleanup_always_reaps_exit_and_process_lookup_races(
 
     assert process.wait_count == 1
     assert process.terminate_count == (1 if returncode is None else 0)
+
+
+class _A5ManualClock:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+class _A5TurnScript:
+    def __init__(
+        self,
+        *,
+        outcome: str = "completed",
+        delay: float = 0.02,
+        thread_start_phase: str = "return",
+        turn_start_phase: str = "return",
+        terminal_on_interrupt: bool = False,
+        request_advances: Mapping[str, float] | None = None,
+        turn_response: object | None = None,
+        turn_exception: BaseException | None = None,
+    ) -> None:
+        self.outcome = outcome
+        self.delay = delay
+        self.thread_start_phase = thread_start_phase
+        self.turn_start_phase = turn_start_phase
+        self.terminal_on_interrupt = terminal_on_interrupt
+        self.request_advances = dict(request_advances or {})
+        self.turn_response = turn_response
+        self.turn_exception = turn_exception
+        self.business_started = asyncio.Event()
+        self.terminal_started = asyncio.Event()
+        self.interrupt_seen = asyncio.Event()
+        self.write_seen = asyncio.Event()
+        self.terminal = asyncio.Event()
+
+
+class _A5Subscription:
+    def __init__(
+        self,
+        client: "_A5TurnClient",
+        thread_id: str,
+        kind: str,
+    ) -> None:
+        self.client = client
+        self.thread_id = thread_id
+        self.kind = kind
+        self.turn_id: str | None = None
+        self.script: _A5TurnScript | None = None
+        self.closed = False
+
+    def bind_turn_id(self, turn_id: str) -> None:
+        self.client.events.append(("bind", self.thread_id, turn_id))
+        self.turn_id = turn_id
+
+    async def wait_completed(
+        self,
+        *,
+        timeout_seconds: float,
+        allowed_item_types: set[str] | frozenset[str],
+    ) -> CompletedTurn:
+        script = self.script
+        assert script is not None
+        assert self.turn_id is not None
+        self.client.events.append(
+            ("wait_completed", self.kind, timeout_seconds, frozenset(allowed_item_types))
+        )
+        script.business_started.set()
+        self.client.active[self.kind] += 1
+        self.client.max_active[self.kind] = max(
+            self.client.max_active[self.kind], self.client.active[self.kind]
+        )
+        self.client.max_total_active = max(
+            self.client.max_total_active, sum(self.client.active.values())
+        )
+        if all(self.client.active.values()):
+            self.client.cross_lane_overlap.set()
+        try:
+            if script.outcome == "hang":
+                await script.terminal.wait()
+            else:
+                await asyncio.sleep(script.delay)
+            if script.outcome == "policy":
+                raise _CodexTurnPolicyError("synthetic typed policy")
+            if script.outcome == "failed":
+                script.terminal.set()
+                raise _CodexTurnTerminalError("synthetic typed terminal")
+            script.terminal.set()
+            item_type = "imageGeneration" if self.kind == "image" else "agentMessage"
+            return CompletedTurn(
+                self.thread_id,
+                self.turn_id,
+                ({"id": f"item-{self.turn_id}", "type": item_type},),
+            )
+        finally:
+            self.client.active[self.kind] -= 1
+
+    async def wait_terminal(self, *, timeout_seconds: float) -> dict[str, Any]:
+        script = self.script
+        assert script is not None
+        assert self.turn_id is not None
+        self.client.events.append(
+            ("wait_terminal", self.kind, timeout_seconds, self.turn_id)
+        )
+        script.terminal_started.set()
+        await asyncio.wait_for(
+            asyncio.shield(script.terminal.wait()), timeout=timeout_seconds
+        )
+        return {
+            "method": "turn/completed",
+            "params": {
+                "threadId": self.thread_id,
+                "turnId": self.turn_id,
+                "turn": {"status": "completed"},
+            },
+        }
+
+    def close(self) -> None:
+        self.closed = True
+        self.client.events.append(("subscription_close", self.thread_id))
+
+
+class _A5TurnClient(_RecordingClient):
+    def __init__(
+        self,
+        events: list[tuple[object, ...]],
+        *,
+        probe_cwd: Path,
+        scripts: Sequence[_A5TurnScript] = (),
+        clock: _A5ManualClock | None = None,
+        overrides: Mapping[str, object] | None = None,
+        thread_response: object | None = None,
+    ) -> None:
+        super().__init__(events, probe_cwd=probe_cwd, overrides=overrides)
+        self.events = events
+        self.scripts = list(scripts)
+        self.clock = clock
+        self.thread_response = thread_response
+        self.thread_count = 0
+        self.turn_start_count = 0
+        self.interrupt_count = 0
+        self.terminate_count = 0
+        self.subscriptions: dict[str, _A5Subscription] = {}
+        self.thread_kinds: dict[str, str] = {}
+        self.active = {"behavior": 0, "image": 0}
+        self.max_active = {"behavior": 0, "image": 0}
+        self.max_total_active = 0
+        self.cross_lane_overlap = asyncio.Event()
+        self.background: set[asyncio.Task[None]] = set()
+
+    async def request(
+        self,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        if method not in {"thread/start", "turn/interrupt"}:
+            return await super().request(method, params, timeout_seconds=timeout_seconds)
+        self.events.append(("request", method, dict(params), timeout_seconds))
+        if method == "thread/start":
+            self.thread_count += 1
+            script = self.scripts[self.thread_count - 1]
+            sandbox = params.get("sandbox")
+            kind = "image" if sandbox == "workspace-write" else "behavior"
+            thread_id = f"thread-{self.thread_count}-{kind}"
+            self.thread_kinds[thread_id] = kind
+            if self.clock is not None:
+                self.clock.value += script.request_advances.get("thread/start", 0.0)
+            if script.thread_start_phase == "hang":
+                await asyncio.Event().wait()
+            if self.thread_response is not None:
+                assert isinstance(self.thread_response, dict)
+                return self.thread_response
+            return {"thread": {"id": thread_id}}
+
+        self.interrupt_count += 1
+        thread_id = params.get("threadId")
+        turn_id = params.get("turnId")
+        assert isinstance(thread_id, str)
+        subscription = self.subscriptions[thread_id]
+        assert subscription.turn_id == turn_id
+        script = subscription.script
+        assert script is not None
+        script.interrupt_seen.set()
+        if script.terminal_on_interrupt:
+            task = asyncio.create_task(self._complete_after_interrupt(script))
+            self.background.add(task)
+            task.add_done_callback(self.background.discard)
+        return {}
+
+    async def _request_with_write_receipt(
+        self,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        timeout_seconds: float,
+        write_receipt: asyncio.Event,
+    ) -> dict[str, Any]:
+        assert method == "turn/start"
+        self.turn_start_count += 1
+        self.events.append(("request", method, dict(params), timeout_seconds))
+        script = self.scripts[self.turn_start_count - 1]
+        thread_id = params.get("threadId")
+        assert isinstance(thread_id, str)
+        subscription = self.subscriptions[thread_id]
+        subscription.script = script
+        if self.clock is not None:
+            self.clock.value += script.request_advances.get("turn/start", 0.0)
+        if script.turn_start_phase == "before_write":
+            await asyncio.Event().wait()
+        write_receipt.set()
+        script.write_seen.set()
+        if script.turn_start_phase == "after_write":
+            await asyncio.Event().wait()
+        if script.turn_exception is not None:
+            raise script.turn_exception
+        if script.turn_response is not None:
+            assert isinstance(script.turn_response, dict)
+            return script.turn_response
+        return {"turn": {"id": f"turn-{self.turn_start_count}"}}
+
+    def register_turn(self, thread_id: str) -> _A5Subscription:
+        kind = self.thread_kinds[thread_id]
+        subscription = _A5Subscription(self, thread_id, kind)
+        self.subscriptions[thread_id] = subscription
+        self.events.append(("register", thread_id))
+        return subscription
+
+    async def _complete_after_interrupt(self, script: _A5TurnScript) -> None:
+        await asyncio.sleep(script.delay)
+        script.terminal.set()
+
+    async def close(self) -> None:
+        await super().close()
+        for task in tuple(self.background):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tuple(self.background), return_exceptions=True)
+
+    async def terminate(self, *, grace_seconds: float) -> None:
+        self.events.append(("terminate", grace_seconds))
+        self.terminate_count += 1
+        await self.close()
+
+
+def _a5_runtime(
+    client_factory: Callable[..., Awaitable[_RecordingClient]],
+    *,
+    probe_cwd: Path,
+    max_concurrent_turns: int = 2,
+    observation_sink: Callable[[object], None] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    interrupt_grace_seconds: float = 0.05,
+) -> Any:
+    async def healthy_version(
+        **kwargs: object,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return _completed_version()
+
+    return runtime_module.CodexRuntime(
+        command="codex",
+        startup_timeout_seconds=1.0,
+        max_concurrent_turns=max_concurrent_turns,
+        probe_cwd=probe_cwd,
+        version_runner=healthy_version,
+        client_factory=client_factory,
+        monotonic=monotonic,
+        observation_sink=observation_sink,
+        interrupt_grace_seconds=interrupt_grace_seconds,
+    )
+
+
+def test_deadline_uses_injected_monotonic_clock_and_clamps_at_zero() -> None:
+    clock = _A5ManualClock()
+    deadline = runtime_module.Deadline.after(7.5, now=clock)
+
+    assert deadline.expires_at == 7.5
+    assert deadline.remaining(now=clock) == 7.5
+    clock.value = 2.25
+    assert deadline.remaining(now=clock) == 5.25
+    clock.value = 99
+    assert deadline.remaining(now=clock) == 0
+
+
+def test_turn_observation_is_frozen_with_the_exact_safe_contract() -> None:
+    value = runtime_module.TurnObservation(
+        request_id=7,
+        task_kind="behavior",
+        thread_id_digest="0123456789ab",
+        turn_id_digest="abcdef012345",
+        elapsed_ms=12.5,
+        outcome="completed",
+        error_category=None,
+    )
+
+    assert dataclasses.is_dataclass(value)
+    assert value.__dataclass_params__.frozen
+    assert tuple(value.__dataclass_fields__) == (
+        "request_id",
+        "task_kind",
+        "thread_id_digest",
+        "turn_id_digest",
+        "elapsed_ms",
+        "outcome",
+        "error_category",
+    )
+
+
+@pytest.mark.asyncio
+async def test_structured_turn_uses_exact_0146_shapes_shared_budget_and_caps(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    clock = _A5ManualClock()
+    script = _A5TurnScript(
+        request_advances={"thread/start": 4.0, "turn/start": 3.0}
+    )
+    client = _A5TurnClient(
+        events, probe_cwd=tmp_path.resolve(), scripts=[script], clock=clock
+    )
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+        monotonic=clock,
+    )
+    await runtime.start()
+
+    result = await runtime.run_structured_turn(
+        prompt="return synthetic JSON",
+        output_schema={"type": "object"},
+        timeout_seconds=30,
+        model="",
+    )
+
+    thread_request = next(
+        event for event in events if event[:2] == ("request", "thread/start")
+    )
+    turn_request = next(
+        event for event in events if event[:2] == ("request", "turn/start")
+    )
+    wait = next(event for event in events if event[0] == "wait_completed")
+    thread_params = thread_request[2]
+    assert isinstance(thread_params, dict)
+    task_root = Path(thread_params["cwd"])
+    assert thread_params == {
+        "cwd": str(task_root),
+        "ephemeral": True,
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "dynamicTools": [],
+        "environments": [],
+        "runtimeWorkspaceRoots": [str(task_root)],
+        "developerInstructions": (
+            "Do not call tools, commands, files, URLs, MCP servers, subagents, "
+            "or image generation. Return only the requested JSON object."
+        ),
+    }
+    assert "model" not in thread_params
+    assert thread_request[3] == 15
+    assert turn_request[2] == {
+        "threadId": result.thread_id,
+        "input": [{"type": "text", "text": "return synthetic JSON"}],
+        "outputSchema": {"type": "object"},
+        "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+    }
+    assert turn_request[3] == 10
+    assert wait[2] == pytest.approx(23.05)
+    assert wait[3] == frozenset({"userMessage", "agentMessage", "reasoning"})
+    assert not task_root.exists()
+    assert len(observations) == 1
+    observation = observations[0]
+    assert observation.outcome == "completed"
+    assert observation.thread_id_digest == hashlib.sha256(
+        result.thread_id.encode()
+    ).hexdigest()[:12]
+    assert observation.turn_id_digest == hashlib.sha256(
+        result.turn_id.encode()
+    ).hexdigest()[:12]
+    assert result.thread_id not in repr(observation)
+    assert result.turn_id not in repr(observation)
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_structured_nonempty_model_is_sent_and_response_ids_fail_closed(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    scripts = [_A5TurnScript(turn_response={"turn": {"id": ""}})]
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=scripts)
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="bad ID",
+            output_schema={},
+            timeout_seconds=0.2,
+            model="gpt-codex-local",
+        )
+
+    thread_params = next(
+        event[2]
+        for event in events
+        if event[:2] == ("request", "thread/start")
+    )
+    assert thread_params["model"] == "gpt-codex-local"
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert client.terminate_count == 1
+    assert client.turn_start_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_image_turn_uses_discovered_skill_and_exact_workspace_policy(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript()],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    task_dir = tmp_path / "image task"
+    task_dir.mkdir()
+    local_image = task_dir / "reference.png"
+    local_image.write_bytes(b"synthetic")
+
+    result = await runtime.run_image_turn(
+        prompt="draw a synthetic pet",
+        task_dir=task_dir,
+        local_image=local_image,
+        timeout_seconds=0.2,
+    )
+
+    thread_request = next(
+        event for event in events if event[:2] == ("request", "thread/start")
+    )
+    turn_request = next(
+        event for event in events if event[:2] == ("request", "turn/start")
+    )
+    resolved_root = task_dir.resolve()
+    skill_path = tmp_path.resolve() / "skills" / "imagegen" / "SKILL.md"
+    assert thread_request[2] == {
+        "cwd": str(resolved_root),
+        "ephemeral": True,
+        "approvalPolicy": "never",
+        "sandbox": "workspace-write",
+        "dynamicTools": [],
+        "environments": [],
+        "runtimeWorkspaceRoots": [str(resolved_root)],
+        "developerInstructions": (
+            "Use only the selected native imagegen capability; do not run commands, "
+            "change files through agent tools, access URLs/MCP, invoke dynamic tools "
+            "or create subagents."
+        ),
+    }
+    assert turn_request[2] == {
+        "threadId": result.thread_id,
+        "input": [
+            {"type": "skill", "name": "imagegen", "path": str(skill_path)},
+            {"type": "text", "text": "draw a synthetic pet"},
+            {"type": "localImage", "path": str(local_image.resolve()), "detail": "original"},
+        ],
+        "sandboxPolicy": {
+            "type": "workspaceWrite",
+            "writableRoots": [str(resolved_root)],
+            "networkAccess": False,
+            "excludeSlashTmp": True,
+            "excludeTmpdirEnvVar": True,
+        },
+    }
+    wait = next(event for event in events if event[0] == "wait_completed")
+    assert wait[3] == frozenset(
+        {"userMessage", "agentMessage", "reasoning", "imageGeneration"}
+    )
+    await runtime.close()
+
+
+async def _wait_for_runtime_state(
+    runtime: Any, state: RuntimeState, *, timeout: float = 0.4
+) -> None:
+    async with asyncio.timeout(timeout):
+        while runtime.health().state is not state:
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_behavior_deadline_returns_immediately_and_cleanup_owns_cwd_and_lane(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    scripts = [_A5TurnScript(outcome="hang"), _A5TurnScript()]
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=scripts)
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+        interrupt_grace_seconds=0.08,
+    )
+    await runtime.start()
+
+    started = time.monotonic()
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="deadline secret prompt",
+            output_schema={},
+            timeout_seconds=0.02,
+        )
+    elapsed = time.monotonic() - started
+    task_root = Path(
+        next(
+            event[2]["cwd"]
+            for event in events
+            if event[:2] == ("request", "thread/start")
+        )
+    )
+    assert elapsed < 0.07
+    assert task_root.exists()
+    assert runtime._cleanup_tasks
+    await asyncio.wait_for(scripts[0].interrupt_seen.wait(), timeout=0.05)
+    assert client.interrupt_count == 1
+    interrupt = next(
+        event for event in events if event[:2] == ("request", "turn/interrupt")
+    )
+    assert interrupt[2] == {
+        "threadId": "thread-1-behavior",
+        "turnId": "turn-1",
+    }
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="must wait for same lane",
+            output_schema={},
+            timeout_seconds=0.02,
+        )
+    assert client.thread_count == 1
+
+    await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+    await asyncio.sleep(0)
+    assert client.terminate_count == 1
+    assert not task_root.exists()
+    assert not runtime._cleanup_tasks
+    assert len(observations) == 2
+    assert [observation.request_id for observation in observations] == [1, 2]
+    assert all(observation.outcome == "timeout" for observation in observations)
+    assert all(
+        observation.error_category == "deadline_exceeded"
+        for observation in observations
+    )
+    assert "deadline secret prompt" not in repr(observations)
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_interrupt_terminal_keeps_runtime_ready_and_releases_lane(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    scripts = [
+        _A5TurnScript(
+            outcome="policy", delay=0.02, terminal_on_interrupt=True
+        ),
+        _A5TurnScript(),
+    ]
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=scripts)
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+        interrupt_grace_seconds=0.08,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexPolicyViolation):
+        await runtime.run_structured_turn(
+            prompt="forbidden",
+            output_schema={},
+            timeout_seconds=0.2,
+    )
+    await asyncio.wait_for(scripts[0].terminal.wait(), timeout=0.1)
+    async with asyncio.timeout(0.05):
+        while runtime._cleanup_tasks:
+            await asyncio.sleep(0)
+    assert runtime.health().state is RuntimeState.READY
+    assert runtime.health().retire_count == 0
+    assert len(observations) == 1
+    assert observations[0].outcome == "policy_violation"
+    assert observations[0].error_category == "policy_violation"
+
+    completed = await runtime.run_structured_turn(
+        prompt="next turn",
+        output_schema={},
+        timeout_seconds=0.2,
+    )
+    assert completed.turn_id == "turn-2"
+    assert client.thread_count == 2
+    assert len(observations) == 2
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_without_terminal_retires_generation_after_grace(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    script = _A5TurnScript(outcome="policy", delay=0.02)
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=[script])
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexPolicyViolation):
+        await runtime.run_structured_turn(
+            prompt="forbidden started only",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+    assert runtime.health().state is RuntimeState.READY
+    await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+    assert client.interrupt_count == 1
+    assert client.terminate_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_start_timeout_retires_only_when_jsonl_was_written(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    scripts = [
+        _A5TurnScript(turn_start_phase="before_write"),
+        _A5TurnScript(),
+        _A5TurnScript(turn_start_phase="after_write"),
+    ]
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=scripts)
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="pre-write timeout", output_schema={}, timeout_seconds=0.02
+        )
+    assert runtime.health().state is RuntimeState.READY
+    assert client.terminate_count == 0
+
+    completed = await runtime.run_structured_turn(
+        prompt="still healthy", output_schema={}, timeout_seconds=0.2
+    )
+    assert completed.turn_id == "turn-2"
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="post-write timeout", output_schema={}, timeout_seconds=0.02
+        )
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert client.terminate_count == 1
+    assert client.turn_start_count == 3
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_image_timeout_cleanup_never_depends_on_caller_owned_paths(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(outcome="hang")],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+    task_dir = tmp_path / "caller-owned"
+    task_dir.mkdir()
+    local_image = task_dir / "input.png"
+    local_image.write_bytes(b"x")
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_image_turn(
+            prompt="image timeout",
+            task_dir=task_dir,
+            local_image=local_image,
+            timeout_seconds=0.02,
+        )
+    local_image.unlink()
+    task_dir.rmdir()
+
+    await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+    assert not runtime._cleanup_tasks
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_behavior_and_image_lanes_overlap_but_same_lane_serializes(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    first_behavior = _A5TurnScript(outcome="hang")
+    image = _A5TurnScript(outcome="hang")
+    second_behavior = _A5TurnScript()
+    client = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[first_behavior, image, second_behavior],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    image_dir = tmp_path / "overlap-image"
+    image_dir.mkdir()
+
+    behavior_task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="behavior one", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(first_behavior.business_started.wait(), timeout=0.1)
+    image_task = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="image one",
+            task_dir=image_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.wait_for(image.business_started.wait(), timeout=0.1)
+    assert client.cross_lane_overlap.is_set()
+
+    queued_behavior = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="behavior two", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert not second_behavior.business_started.is_set()
+    assert client.thread_count == 2
+
+    first_behavior.terminal.set()
+    await behavior_task
+    await asyncio.wait_for(second_behavior.business_started.wait(), timeout=0.1)
+    image.terminal.set()
+    await asyncio.gather(image_task, queued_behavior)
+
+    assert client.max_active == {"behavior": 1, "image": 1}
+    assert client.max_total_active == 2
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_global_compatibility_concurrency_one_serializes_both_lanes(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    behavior = _A5TurnScript(outcome="hang")
+    image = _A5TurnScript()
+    client = _A5TurnClient(
+        events, probe_cwd=tmp_path.resolve(), scripts=[behavior, image]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        max_concurrent_turns=1,
+    )
+    await runtime.start()
+    image_dir = tmp_path / "global-one"
+    image_dir.mkdir()
+
+    behavior_task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="behavior", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(behavior.business_started.wait(), timeout=0.1)
+    image_task = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="image",
+            task_dir=image_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert not image.business_started.is_set()
+    assert client.thread_count == 1
+
+    behavior.terminal.set()
+    await behavior_task
+    await asyncio.wait_for(image.business_started.wait(), timeout=0.1)
+    await image_task
+    assert client.max_total_active == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_sends_interrupt_then_reraises_and_cleans_in_background(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    script = _A5TurnScript(
+        outcome="hang", delay=0.02, terminal_on_interrupt=True
+    )
+    client = _A5TurnClient(events, probe_cwd=tmp_path.resolve(), scripts=[script])
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+    turn = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="cancel secret", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(script.business_started.wait(), timeout=0.1)
+
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    await asyncio.wait_for(script.interrupt_seen.wait(), timeout=0.05)
+    assert len(observations) == 1
+    assert observations[0].outcome == "cancelled"
+    await asyncio.wait_for(script.terminal.wait(), timeout=0.1)
+    async with asyncio.timeout(0.05):
+        while runtime._cleanup_tasks:
+            await asyncio.sleep(0)
+    assert runtime.health().state is RuntimeState.READY
+    assert len(observations) == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_interrupts_both_lanes_with_one_grace_and_no_pending_tasks(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    behavior = _A5TurnScript(outcome="hang")
+    image = _A5TurnScript(outcome="hang")
+    client = _A5TurnClient(
+        events, probe_cwd=tmp_path.resolve(), scripts=[behavior, image]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+    image_dir = tmp_path / "shutdown-image"
+    image_dir.mkdir()
+    tasks = [
+        asyncio.create_task(
+            runtime.run_structured_turn(
+                prompt="behavior", output_schema={}, timeout_seconds=0.5
+            )
+        ),
+        asyncio.create_task(
+            runtime.run_image_turn(
+                prompt="image",
+                task_dir=image_dir,
+                local_image=None,
+                timeout_seconds=0.5,
+            )
+        ),
+    ]
+    await asyncio.gather(
+        behavior.business_started.wait(), image.business_started.wait()
+    )
+
+    await runtime.close()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert client.interrupt_count == 2
+    assert client.terminate_count == 1
+    assert all(isinstance(result, CodexUnavailable) for result in results)
+    assert runtime.health().state is RuntimeState.STOPPED
+    assert not runtime._active_turns
+    assert not runtime._cleanup_tasks
+
+
+@pytest.mark.asyncio
+async def test_behavior_retirement_explicitly_fails_overlapping_image_generation(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    behavior = _A5TurnScript(outcome="hang")
+    image = _A5TurnScript(outcome="hang")
+    client = _A5TurnClient(
+        events, probe_cwd=tmp_path.resolve(), scripts=[behavior, image]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+    image_dir = tmp_path / "retire-image"
+    image_dir.mkdir()
+    behavior_task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="will time out", output_schema={}, timeout_seconds=0.02
+        )
+    )
+    image_task = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="must fail explicitly",
+            task_dir=image_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.wait_for(image.business_started.wait(), timeout=0.1)
+
+    with pytest.raises(CodexTurnTimeout):
+        await behavior_task
+    with pytest.raises(CodexUnavailable):
+        await image_task
+
+    await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert client.terminate_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_automatic_recovery_is_consumed_once_and_operator_cycle_resets_it(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    first = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(turn_start_phase="after_write")],
+    )
+    failed_recovery = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        overrides={"account/read": RuntimeError("private recovery failure")},
+    )
+    operator_started = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript()],
+    )
+    clients = [first, failed_recovery, operator_started]
+    factory_calls = 0
+    observations: list[object] = []
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(
+        client_factory,
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="unknown state", output_schema={}, timeout_seconds=0.02
+        )
+    assert first.turn_start_count == 1
+
+    with pytest.raises(CodexUnavailable):
+        await runtime.run_structured_turn(
+            prompt="consume recovery", output_schema={}, timeout_seconds=0.2
+        )
+    for _ in range(2):
+        with pytest.raises(CodexUnavailable):
+            await runtime.run_structured_turn(
+                prompt="fast fail", output_schema={}, timeout_seconds=0.2
+            )
+    await runtime.start()
+    assert factory_calls == 2
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert [observation.outcome for observation in observations] == [
+        "timeout",
+        "transport_error",
+        "transport_error",
+        "transport_error",
+    ]
+    assert [observation.request_id for observation in observations] == [1, 2, 3, 4]
+    assert all(
+        observation.error_category
+        in {"deadline_exceeded", "runtime_unavailable"}
+        for observation in observations
+    )
+
+    await runtime.close()
+    await runtime.start()
+    completed = await runtime.run_structured_turn(
+        prompt="operator reset", output_schema={}, timeout_seconds=0.2
+    )
+    assert completed.turn_id == "turn-1"
+    assert factory_calls == 3
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_successful_recovery_rearms_only_after_recovered_generation_retires(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    clients = [
+        _A5TurnClient(
+            events,
+            probe_cwd=tmp_path.resolve(),
+            scripts=[_A5TurnScript(turn_start_phase="after_write")],
+        ),
+        _A5TurnClient(
+            events,
+            probe_cwd=tmp_path.resolve(),
+            scripts=[
+                _A5TurnScript(),
+                _A5TurnScript(turn_start_phase="after_write"),
+            ],
+        ),
+        _A5TurnClient(
+            events,
+            probe_cwd=tmp_path.resolve(),
+            scripts=[_A5TurnScript()],
+        ),
+    ]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="retire generation one", output_schema={}, timeout_seconds=0.02
+        )
+
+    recovered = await runtime.run_structured_turn(
+        prompt="recover once", output_schema={}, timeout_seconds=0.2
+    )
+    assert recovered.turn_id == "turn-1"
+    assert factory_calls == 2
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="retire recovered generation", output_schema={}, timeout_seconds=0.02
+        )
+    final = await runtime.run_structured_turn(
+        prompt="second armed recovery", output_schema={}, timeout_seconds=0.2
+    )
+    assert final.turn_id == "turn-1"
+    assert factory_calls == 3
+    await runtime.close()
+
+
+class _FalseyCleanupError(RuntimeError):
+    def __bool__(self) -> bool:
+        return False
+
+
+class _FalseyCleanupClient(_RecordingClient):
+    async def close(self) -> None:
+        raise _FalseyCleanupError("must still count as cleanup failure")
+
+
+@pytest.mark.asyncio
+async def test_falsey_cleanup_exception_is_never_treated_as_success(
+    tmp_path: Path,
+) -> None:
+    client = _FalseyCleanupClient([], probe_cwd=tmp_path.resolve())
+    runtime = _runtime_with_client(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    retired = await runtime._retire(client)
+
+    assert not retired
+    assert runtime._client is client
+    assert runtime.health().retire_count == 0
+
+
+@pytest.mark.asyncio
+async def test_invalid_thread_id_fails_current_call_without_retiring_generation(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript()],
+        thread_response={"thread": {"id": ""}},
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="invalid thread", output_schema={}, timeout_seconds=0.2
+        )
+
+    assert runtime.health().state is RuntimeState.READY
+    assert client.turn_start_count == 0
+    assert client.terminate_count == 0
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before_write", "after_write"])
+async def test_turn_start_cancellation_retires_iff_request_was_written(
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    script = _A5TurnScript(turn_start_phase=phase)
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="cancel turn start", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    if phase == "after_write":
+        await asyncio.wait_for(script.write_seen.wait(), timeout=0.1)
+    else:
+        async with asyncio.timeout(0.1):
+            while client.turn_start_count == 0:
+                await asyncio.sleep(0)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.health().state is (
+        RuntimeState.DEGRADED if phase == "after_write" else RuntimeState.READY
+    )
+    assert client.terminate_count == (1 if phase == "after_write" else 0)
+    assert client.interrupt_count == 0
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_authoritative_failed_terminal_maps_to_turn_failed_without_retirement(
+    tmp_path: Path,
+) -> None:
+    script = _A5TurnScript(outcome="failed")
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="terminal secret status", output_schema={}, timeout_seconds=0.2
+        )
+
+    assert runtime.health().state is RuntimeState.READY
+    assert client.interrupt_count == 0
+    assert client.terminate_count == 0
+    assert len(observations) == 1
+    assert observations[0].outcome == "failed"
+    assert observations[0].error_category == "turn_failed"
+    assert "secret" not in repr(observations[0])
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_observation_sink_failure_never_overrides_completed_business_result(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    sink_calls = 0
+
+    def broken_sink(observation: object) -> None:
+        nonlocal sink_calls
+        sink_calls += 1
+        raise RuntimeError("private sink failure")
+
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=broken_sink,
+    )
+    await runtime.start()
+
+    result = await runtime.run_structured_turn(
+        prompt="sink failure must not matter",
+        output_schema={},
+        timeout_seconds=0.2,
+    )
+
+    assert result.turn_id == "turn-1"
+    assert sink_calls == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_real_fake_forbidden_started_only_is_policy_violation_and_never_replayed(
+    tmp_path: Path,
+) -> None:
+    capture = tmp_path / "runtime-capture.jsonl"
+
+    async def client_factory(**kwargs: object) -> CodexAppServerClient:
+        return await CodexAppServerClient.spawn(
+            [
+                sys.executable,
+                "tests/fakes/codex_app_server.py",
+                "--scenario",
+                "runtime-forbidden-tool",
+                "--capture",
+                str(capture),
+            ],
+            env={},
+        )
+
+    runtime = _a5_runtime(
+        client_factory,
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexPolicyViolation):
+        await runtime.run_structured_turn(
+            prompt="must never reach capture",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+    await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+
+    records = [
+        json.loads(line)
+        for line in capture.read_text(encoding="utf-8").splitlines()
+    ]
+    methods = [record["method"] for record in records]
+    assert methods.count("turn/start") == 1
+    assert methods.count("turn/interrupt") == 1
+    assert "must never reach capture" not in capture.read_text(encoding="utf-8")
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_two_image_turns_serialize_on_the_image_lane(tmp_path: Path) -> None:
+    first = _A5TurnScript(outcome="hang")
+    second = _A5TurnScript()
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[first, second]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    first_dir = tmp_path / "image-first"
+    second_dir = tmp_path / "image-second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_task = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="first",
+            task_dir=first_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.wait_for(first.business_started.wait(), timeout=0.1)
+    second_task = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="second",
+            task_dir=second_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert client.thread_count == 1
+    assert not second.business_started.is_set()
+
+    first.terminal.set()
+    await first_task
+    await asyncio.wait_for(second.business_started.wait(), timeout=0.1)
+    await second_task
+    assert client.max_active["image"] == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_thread_start_hang_uses_remaining_total_budget_and_never_starts_turn(
+    tmp_path: Path,
+) -> None:
+    script = _A5TurnScript(thread_start_phase="hang")
+    events: list[tuple[object, ...]] = []
+    client = _A5TurnClient(
+        events, probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="thread hang", output_schema={}, timeout_seconds=0.02
+        )
+
+    request = next(
+        event for event in events if event[:2] == ("request", "thread/start")
+    )
+    assert 0 < request[3] <= 0.02
+    assert client.turn_start_count == 0
+    assert client.terminate_count == 0
+    assert runtime.health().state is RuntimeState.READY
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_initial_startup_failure_arms_one_atomic_concurrent_recovery(
+    tmp_path: Path,
+) -> None:
+    failed = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        overrides={"account/read": RuntimeError("initial private failure")},
+    )
+    recovered = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(), _A5TurnScript()],
+    )
+    clients = [failed, recovered]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    assert runtime.health().state is RuntimeState.DEGRADED
+
+    results = await asyncio.gather(
+        runtime.run_structured_turn(
+            prompt="concurrent one", output_schema={}, timeout_seconds=0.3
+        ),
+        runtime.run_structured_turn(
+            prompt="concurrent two", output_schema={}, timeout_seconds=0.3
+        ),
+    )
+
+    assert [result.turn_id for result in results] == ["turn-1", "turn-2"]
+    assert factory_calls == 2
+    assert runtime.health().start_count == 2
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"thread": {}},
+        {"thread": {"id": ""}},
+        {"thread": {"id": 7}},
+        {"thread": {"id": True}},
+        {"id": "flat-thread"},
+    ],
+)
+async def test_thread_start_accepts_only_exact_nonempty_nested_string_id(
+    tmp_path: Path,
+    response: dict[str, object],
+) -> None:
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript()],
+        thread_response=response,
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="bad thread ID", output_schema={}, timeout_seconds=0.2
+        )
+    assert runtime.health().state is RuntimeState.READY
+    assert client.terminate_count == 0
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"turn": {}},
+        {"turn": {"id": ""}},
+        {"turn": {"id": 7}},
+        {"turn": {"id": True}},
+        {"id": "flat-turn"},
+    ],
+)
+async def test_written_turn_start_invalid_id_retires_without_replay(
+    tmp_path: Path,
+    response: dict[str, object],
+) -> None:
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(turn_response=response)],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="bad turn ID", output_schema={}, timeout_seconds=0.2
+        )
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert client.terminate_count == 1
+    assert client.turn_start_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_generation_retirement_outranks_simultaneous_business_completion(
+    tmp_path: Path,
+) -> None:
+    script = _A5TurnScript(outcome="hang")
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="race", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(script.business_started.wait(), timeout=0.1)
+
+    retirement = asyncio.create_task(
+        runtime._retire_generation(
+            client, runtime._generation, "synthetic_retirement"
+        )
+    )
+    script.terminal.set()
+    await retirement
+
+    with pytest.raises(CodexUnavailable):
+        await task
+    assert runtime.health().state is RuntimeState.DEGRADED
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_deadline_exhausted_after_valid_turn_id_still_interrupts_authoritative_turn(
+    tmp_path: Path,
+) -> None:
+    clock = _A5ManualClock()
+    script = _A5TurnScript(
+        outcome="hang",
+        terminal_on_interrupt=True,
+        request_advances={"turn/start": 0.02},
+    )
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[script],
+        clock=clock,
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        monotonic=clock,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnTimeout):
+        await runtime.run_structured_turn(
+            prompt="expires on response", output_schema={}, timeout_seconds=0.02
+        )
+
+    await asyncio.wait_for(script.interrupt_seen.wait(), timeout=0.05)
+    await asyncio.wait_for(script.terminal.wait(), timeout=0.05)
+    await asyncio.sleep(0)
+    assert client.interrupt_count == 1
+    assert runtime.health().state is RuntimeState.READY
+    async with asyncio.timeout(0.05):
+        while runtime._active_turns:
+            await asyncio.sleep(0)
+    assert not runtime._active_turns
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_lane_acquire_cancellation_same_tick_never_leaks_lock(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient([], probe_cwd=tmp_path.resolve())
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    for _ in range(20):
+        lock = asyncio.Lock()
+        await lock.acquire()
+        waiter = asyncio.create_task(
+            runtime._acquire_lock(
+                lock,
+                deadline=runtime_module.Deadline.after(1, now=time.monotonic),
+                abort=None,
+            )
+        )
+        await asyncio.sleep(0)
+        lock.release()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not lock.locked()
+        await asyncio.wait_for(lock.acquire(), timeout=0.05)
+        lock.release()
+
+
+@pytest.mark.asyncio
+async def test_close_immediately_rejects_lane_queued_caller_before_grace_finishes(
+    tmp_path: Path,
+) -> None:
+    first = _A5TurnScript(outcome="hang")
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[first]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.1,
+    )
+    await runtime.start()
+    running = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="running", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(first.business_started.wait(), timeout=0.1)
+    queued = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="queued", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.sleep(0)
+
+    closing = asyncio.create_task(runtime.close())
+    with pytest.raises(CodexUnavailable):
+        await asyncio.wait_for(queued, timeout=0.05)
+    assert not closing.done()
+    assert client.thread_count == 1
+
+    await closing
+    with pytest.raises(CodexUnavailable):
+        await running
+    assert runtime.health().state is RuntimeState.STOPPED
+
+
+class _A5BlockingTerminateClient(_A5TurnClient):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.terminate_started = asyncio.Event()
+        self.release_terminate = asyncio.Event()
+
+    async def terminate(self, *, grace_seconds: float) -> None:
+        self.terminate_started.set()
+        await self.release_terminate.wait()
+        await super().terminate(grace_seconds=grace_seconds)
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_drains_post_write_generation_retirement(
+    tmp_path: Path,
+) -> None:
+    script = _A5TurnScript(turn_start_phase="after_write")
+    client = _A5BlockingTerminateClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="repeat cancel", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(script.write_seen.wait(), timeout=0.1)
+
+    task.cancel()
+    await asyncio.wait_for(client.terminate_started.wait(), timeout=0.1)
+    task.cancel()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    client.release_terminate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert not runtime.health().process_alive
+    assert client.terminate_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turn_error", "expected_state", "expected_terminate_count"),
+    [
+        (
+            CodexProtocolError("malformed-person@example.invalid-/Users/private"),
+            RuntimeState.DEGRADED,
+            1,
+        ),
+        (
+            CodexRpcError(-32042, "rejected-person@example.invalid-/Users/private"),
+            RuntimeState.READY,
+            0,
+        ),
+    ],
+)
+async def test_written_turn_protocol_failure_retires_but_rpc_rejection_is_authoritative(
+    tmp_path: Path,
+    turn_error: BaseException,
+    expected_state: RuntimeState,
+    expected_terminate_count: int,
+) -> None:
+    observations: list[object] = []
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(turn_exception=turn_error)],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="RPC message secret prompt",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+
+    assert runtime.health().state is expected_state
+    assert client.terminate_count == expected_terminate_count
+    assert len(observations) == 1
+    assert observations[0].outcome == "failed"
+    retained = repr((runtime.health(), observations))
+    assert "person@example.invalid" not in retained
+    assert "/Users/private" not in retained
+    assert "RPC message secret prompt" not in retained
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_real_client_malformed_turn_result_retires_written_generation(
+    tmp_path: Path,
+) -> None:
+    capture = tmp_path / "malformed-runtime-capture.jsonl"
+
+    async def client_factory(**kwargs: object) -> CodexAppServerClient:
+        return await CodexAppServerClient.spawn(
+            [
+                sys.executable,
+                "tests/fakes/codex_app_server.py",
+                "--scenario",
+                "runtime-malformed-turn-result",
+                "--capture",
+                str(capture),
+            ],
+            env={},
+        )
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="not captured malformed prompt",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert runtime.health().retire_count == 1
+    methods = [
+        json.loads(line)["method"]
+        for line in capture.read_text(encoding="utf-8").splitlines()
+    ]
+    assert methods.count("turn/start") == 1
+    assert "not captured malformed prompt" not in capture.read_text(encoding="utf-8")
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_prewrite_cancellation_cannot_late_write_or_leak_lane(
+    tmp_path: Path,
+) -> None:
+    first = _A5TurnScript(turn_start_phase="before_write")
+    second = _A5TurnScript()
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[first, second]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+    task = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="prewrite repeat cancel", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    async with asyncio.timeout(0.1):
+        while client.turn_start_count == 0:
+            await asyncio.sleep(0)
+
+    task.cancel()
+    task.cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.03)
+
+    assert not first.write_seen.is_set()
+    assert client.terminate_count == 0
+    assert runtime.health().state is RuntimeState.READY
+    completed = await runtime.run_structured_turn(
+        prompt="lane remains usable", output_schema={}, timeout_seconds=0.2
+    )
+    assert completed.turn_id == "turn-2"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_during_terminal_finalization_releases_owned_resources(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[object, ...]] = []
+    client = _A5TurnClient(
+        events,
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(), _A5TurnScript()],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    original_finalize = runtime._complete_active_finalization
+    finalize_started = asyncio.Event()
+    release_finalize = asyncio.Event()
+
+    async def gated_finalize(active: object) -> None:
+        finalize_started.set()
+        await release_finalize.wait()
+        await original_finalize(active)
+
+    runtime._complete_active_finalization = gated_finalize
+    await runtime.start()
+    caller = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="cancel finalization", output_schema={}, timeout_seconds=0.2
+        )
+    )
+    await asyncio.wait_for(finalize_started.wait(), timeout=0.1)
+    task_root = Path(
+        next(
+            event[2]["cwd"]
+            for event in events
+            if event[:2] == ("request", "thread/start")
+        )
+    )
+
+    caller.cancel()
+    caller.cancel()
+    await asyncio.sleep(0)
+    assert not caller.done()
+    release_finalize.set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    assert not task_root.exists()
+    assert not runtime._active_turns
+    completed = await runtime.run_structured_turn(
+        prompt="after finalization", output_schema={}, timeout_seconds=0.2
+    )
+    assert completed.turn_id == "turn-2"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_close_cancellation_with_active_turn_finishes_all_cleanup(
+    tmp_path: Path,
+) -> None:
+    script = _A5TurnScript(outcome="hang")
+    client = _A5BlockingTerminateClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[script]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        interrupt_grace_seconds=0.05,
+    )
+    await runtime.start()
+    turn = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="active close cancel", output_schema={}, timeout_seconds=0.5
+        )
+    )
+    await asyncio.wait_for(script.business_started.wait(), timeout=0.1)
+    closing = asyncio.create_task(runtime.close())
+    await asyncio.wait_for(client.terminate_started.wait(), timeout=0.1)
+
+    closing.cancel()
+    closing.cancel()
+    await asyncio.sleep(0)
+    assert not closing.done()
+    client.release_terminate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    with pytest.raises(CodexUnavailable):
+        await turn
+
+    assert runtime.health().state is RuntimeState.STOPPED
+    assert not runtime._active_turns
+    assert not runtime._cleanup_tasks
+    assert client.terminate_count == 1

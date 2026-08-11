@@ -23,6 +23,8 @@ SCENARIOS = (
     "ignore-interrupt",
     "crash-after-turn-start",
     "forbidden-tool",
+    "runtime-forbidden-tool",
+    "runtime-malformed-turn-result",
     "failed-turn",
     "multiple-images",
     "server-request-nested",
@@ -167,11 +169,27 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
         return True
     thread_id, turn_id = _turn_ids(message)
     event_thread = "thread-mismatch" if scenario == "mismatched-turn" else thread_id
-    if scenario == "hang-thread-start" and method == "thread/start":
+    if method == "thread/start":
+        if scenario == "hang-thread-start":
+            return True
+        _result(message, {"thread": {"id": "thread-fixture"}})
         return True
-    if scenario == "hang-turn-start" and method == "turn/start":
+    if method == "turn/interrupt":
+        if scenario != "ignore-interrupt":
+            _result(message, {})
         return True
-    if scenario in {"hang-turn", "ignore-interrupt"}:
+    if method != "turn/start":
+        return True
+    if scenario == "hang-turn-start":
+        return True
+    if scenario == "hang-turn":
+        params = message.get("params")
+        if not isinstance(params, dict) or "threadId" not in params:
+            return True
+        _result(message, {"turn": {"id": turn_id}})
+        return True
+    if scenario == "ignore-interrupt":
+        _result(message, {"turn": {"id": turn_id}})
         return True
     if scenario == "crash-after-turn-start" and method == "turn/start":
         _result(message, {"turn": {"id": turn_id}})
@@ -359,6 +377,31 @@ def main() -> int:
             continue
         if scenario == "healthy-lifecycle":
             _handle_lifecycle(message)
+            continue
+        if scenario == "runtime-forbidden-tool":
+            if message.get("method") in {
+                "initialize",
+                "account/read",
+                "modelProvider/capabilities/read",
+                "skills/list",
+            }:
+                _handle_lifecycle(message)
+            elif not _handle_turn_scenario("forbidden-tool", message):
+                return 23
+            continue
+        if scenario == "runtime-malformed-turn-result":
+            method = message.get("method")
+            if method in {
+                "initialize",
+                "account/read",
+                "modelProvider/capabilities/read",
+                "skills/list",
+            }:
+                _handle_lifecycle(message)
+            elif method == "turn/start" and "id" in message:
+                _emit({"id": message["id"], "result": []})
+            elif not _handle_turn_scenario("hang-turn", message):
+                return 23
             continue
         if scenario == "healthy-structured":
             _handle_healthy(message)

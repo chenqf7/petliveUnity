@@ -34,6 +34,14 @@ class CodexRpcError(CodexAppServerError):
         self.message = message
 
 
+class _CodexTurnPolicyError(CodexProtocolError):
+    """Internal typed reason for a turn-level policy rejection."""
+
+
+class _CodexTurnTerminalError(CodexProtocolError):
+    """Internal typed reason for an authoritative unsuccessful terminal turn."""
+
+
 _SubscriptionEntry = JsonObject | CodexAppServerError
 
 
@@ -51,6 +59,9 @@ class TurnSubscription:
         self._events: asyncio.Queue[_SubscriptionEntry] = asyncio.Queue(maxsize=256)
         self._failure: CodexAppServerError | None = None
         self._pending_policy_turn_ids: set[str | None] = set()
+        self._terminal_event: JsonObject | None = None
+        self._terminal_error: CodexAppServerError | None = None
+        self._terminal_waiters: set[asyncio.Future[JsonObject]] = set()
         self._wait_claimed = False
         self._closed = False
 
@@ -59,7 +70,12 @@ class TurnSubscription:
             raise CodexProtocolError("Codex turn ID must be a string")
         if self._turn_id is not None:
             if self._turn_id != turn_id:
-                self._fail(CodexProtocolError("Codex subscription was rebound to another turn"))
+                self._fail(
+                    CodexProtocolError(
+                        "Codex subscription was rebound to another turn"
+                    ),
+                    terminal=True,
+                )
             return
         self._turn_id = turn_id
 
@@ -74,9 +90,30 @@ class TurnSubscription:
                 retained.append(entry)
         for entry in retained:
             self._events.put_nowait(entry)
+            if isinstance(entry, dict):
+                self._publish_terminal(entry)
         if None in self._pending_policy_turn_ids or turn_id in self._pending_policy_turn_ids:
-            self._fail(CodexProtocolError("Codex turn emitted a server policy request"))
+            self._fail(_CodexTurnPolicyError("Codex turn emitted a server policy request"))
         self._pending_policy_turn_ids.clear()
+
+    async def wait_terminal(self, *, timeout_seconds: float) -> JsonObject:
+        """Wait for the bound terminal event independently of business validation."""
+        if self._turn_id is None:
+            raise CodexProtocolError("Codex turn subscription is not bound")
+        if self._terminal_event is not None:
+            return self._terminal_event
+        if self._terminal_error is not None:
+            raise self._terminal_error
+        future: asyncio.Future[JsonObject] = asyncio.get_running_loop().create_future()
+        self._terminal_waiters.add(future)
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(future), timeout=max(0.0, timeout_seconds)
+            )
+        finally:
+            self._terminal_waiters.discard(future)
+            if not future.done():
+                future.cancel()
 
     async def wait_completed(
         self,
@@ -143,8 +180,8 @@ class TurnSubscription:
                 for embedded_item in embedded_items:
                     self._validate_item(embedded_item, allowed_item_types)
             if status != "completed":
-                raise CodexProtocolError(
-                    f"Codex turn ended without business success: {status}"
+                raise _CodexTurnTerminalError(
+                    "Codex turn ended without business success"
                 )
             return CompletedTurn(
                 thread_id=self._thread_id,
@@ -157,7 +194,9 @@ class TurnSubscription:
             return
         self._closed = True
         self._unregister(self._thread_id, self)
-        self._fail(CodexProtocolError("Codex turn subscription closed"))
+        self._fail(
+            CodexProtocolError("Codex turn subscription closed"), terminal=True
+        )
 
     async def _next_entry(self, *, timeout_seconds: float) -> JsonObject:
         if self._failure is not None:
@@ -191,7 +230,7 @@ class TurnSubscription:
         if not isinstance(item_id, str) or not isinstance(item_type, str):
             raise CodexProtocolError("Codex turn item ID and type must be strings")
         if item_type not in allowed_item_types:
-            raise CodexProtocolError(f"Codex turn item type is not allowed: {item_type}")
+            raise _CodexTurnPolicyError("Codex turn item type is not allowed")
         return value
 
     @staticmethod
@@ -210,7 +249,7 @@ class TurnSubscription:
         return turn_id if isinstance(turn_id, str) else None
 
     def _publish(self, event: JsonObject) -> None:
-        if self._failure is not None or self._closed:
+        if self._closed:
             return
         event_turn_id = self._event_turn_id(event)
         if (
@@ -218,6 +257,9 @@ class TurnSubscription:
             and event_turn_id is not None
             and event_turn_id != self._turn_id
         ):
+            return
+        self._publish_terminal(event)
+        if self._failure is not None:
             return
         if self._events.full():
             self._fail(CodexProtocolError("Codex turn exceeded 256 queued lifecycle events"))
@@ -242,13 +284,46 @@ class TurnSubscription:
             return
         if turn_id is not None and turn_id != self._turn_id:
             return
-        self._fail(CodexProtocolError("Codex turn emitted a server policy request"))
+        self._fail(_CodexTurnPolicyError("Codex turn emitted a server policy request"))
 
-    def _fail(self, error: CodexAppServerError) -> None:
+    def _publish_terminal(self, event: JsonObject) -> None:
+        if self._turn_id is None or event.get("method") != "turn/completed":
+            return
+        params = event.get("params")
+        if (
+            not isinstance(params, dict)
+            or params.get("threadId") != self._thread_id
+            or params.get("turnId") != self._turn_id
+            or not isinstance(params.get("turn"), dict)
+            or not isinstance(params["turn"].get("status"), str)
+        ):
+            return
+        turn = params["turn"]
+        if "id" in turn:
+            nested_turn_id = turn["id"]
+            if not isinstance(nested_turn_id, str) or nested_turn_id != self._turn_id:
+                return
+        if self._terminal_event is not None or self._terminal_error is not None:
+            return
+        self._terminal_event = event
+        waiters = tuple(self._terminal_waiters)
+        self._terminal_waiters.clear()
+        for future in waiters:
+            if not future.done():
+                future.set_result(event)
+
+    def _fail(self, error: CodexAppServerError, *, terminal: bool = False) -> None:
         if self._failure is None:
             self._failure = error
             if not self._events.full():
                 self._events.put_nowait(error)
+        if terminal and self._terminal_event is None and self._terminal_error is None:
+            self._terminal_error = error
+            waiters = tuple(self._terminal_waiters)
+            self._terminal_waiters.clear()
+            for future in waiters:
+                if not future.done():
+                    future.set_exception(error)
 
 
 ServerRequestHandler = Callable[[JsonObject], Awaitable[JsonObject]]
@@ -325,6 +400,36 @@ class CodexAppServerClient:
         *,
         timeout_seconds: float,
     ) -> JsonObject:
+        return await self._request(
+            method,
+            params,
+            timeout_seconds=timeout_seconds,
+            write_receipt=None,
+        )
+
+    async def _request_with_write_receipt(
+        self,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        timeout_seconds: float,
+        write_receipt: asyncio.Event,
+    ) -> JsonObject:
+        return await self._request(
+            method,
+            params,
+            timeout_seconds=timeout_seconds,
+            write_receipt=write_receipt,
+        )
+
+    async def _request(
+        self,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        timeout_seconds: float,
+        write_receipt: asyncio.Event | None,
+    ) -> JsonObject:
         if self._transport_error is not None:
             raise self._transport_error
         request_id = self._next_id
@@ -332,7 +437,10 @@ class CodexAppServerClient:
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._send({"id": request_id, "method": method, "params": dict(params)})
+            await self._send(
+                {"id": request_id, "method": method, "params": dict(params)},
+                write_receipt=write_receipt,
+            )
             return await asyncio.wait_for(asyncio.shield(future), timeout=timeout_seconds)
         except BaseException:
             if self._pending.pop(request_id, None) is future and not future.done():
@@ -352,7 +460,7 @@ class CodexAppServerClient:
         subscription = TurnSubscription(thread_id, self._unregister_turn)
         self._subscriptions[thread_id] = subscription
         if self._transport_error is not None:
-            subscription._fail(self._transport_error)
+            subscription._fail(self._transport_error, terminal=True)
         return subscription
 
     def _unregister_turn(self, thread_id: str, subscription: TurnSubscription) -> None:
@@ -380,7 +488,12 @@ class CodexAppServerClient:
         )
         await self._await_shutdown(shutdown)
 
-    async def _send(self, message: JsonObject) -> None:
+    async def _send(
+        self,
+        message: JsonObject,
+        *,
+        write_receipt: asyncio.Event | None = None,
+    ) -> None:
         payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
         async with self._write_lock:
             if self._transport_error is not None:
@@ -392,6 +505,8 @@ class CodexAppServerClient:
                 raise error
             try:
                 stdin.write(payload)
+                if write_receipt is not None:
+                    write_receipt.set()
                 await stdin.drain()
             except (BrokenPipeError, ConnectionError) as exc:
                 error = CodexTransportError("Codex app-server stdin write failed")
@@ -576,7 +691,7 @@ class CodexAppServerClient:
                 if not future.done():
                     future.set_exception(error)
             for subscription in subscriptions:
-                subscription._fail(error)
+                subscription._fail(error, terminal=True)
 
     async def _stop_process(self, *, grace_seconds: float) -> None:
         if self._process.returncode is not None:
