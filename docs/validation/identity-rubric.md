@@ -1,5 +1,13 @@
 # Identity Bake-off Rubric
 
+## Engineering prerequisite
+
+Run the identity fixture and bake-off commands as the same local user who has
+completed `codex login`. No model credential belongs in the project environment
+or repository. Before human scoring begins, retain the generated source, all
+five complete run directories, and their manifests in the access-controlled
+evidence set.
+
 ## Review procedure
 
 For each run, compare the same source image with all three generated views:

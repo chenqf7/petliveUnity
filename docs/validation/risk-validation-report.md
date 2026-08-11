@@ -12,7 +12,8 @@ missing validation work.
 
 **Status: NOT RUN / BLOCKED**
 
-- `GOOGLE_API_KEY` is unset.
+- The engineering model prerequisite is a successful same-user `codex login`;
+  no model credential is stored in project configuration.
 - `tests/fixtures/identity/synthetic-cat-source.png` is absent.
 - `artifacts/identity-bakeoff/` contains no generated runs: **0/5 runs**.
 - `docs/validation/identity-scores.csv` is intentionally header-only:
@@ -137,13 +138,14 @@ the Unity validation scene.
 
 ### Gate 1
 
-1. Provide `GOOGLE_API_KEY` through the runtime environment; do not place it in
-   the repository.
+1. As the same local user who will run validation, complete `codex login`, then
+   run `uv run python scripts/check_codex_compatibility.py` with fresh
+   `--output` and `--image-output` paths. Require exit code 0 before generation.
 2. Run `uv run python scripts/generate_identity_fixture.py` and verify that
    `tests/fixtures/identity/synthetic-cat-source.png` is a valid source image.
-3. Run `uv run python scripts/run_identity_bakeoff.py` exactly five times and
-   retain each complete front/three-quarter/side artifact bundle and manifest
-   in the access-controlled evidence set.
+3. Run `uv run python scripts/run_identity_bakeoff.py` once and confirm that it
+   publishes exactly five complete front/three-quarter/side run directories.
+   Retain every view and manifest in the access-controlled evidence set.
 4. Assign the same three real people to all five runs. Have them review every
    run independently and blind, using
    `docs/validation/identity-rubric.md`.

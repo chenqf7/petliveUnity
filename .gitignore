@@ -10,6 +10,7 @@ __pycache__/
 .DS_Store
 artifacts/*
 !artifacts/.gitkeep
+tests/fixtures/identity/synthetic-cat-source.png
 clients/unity/PetCompanion/Library/
 clients/unity/PetCompanion/Logs/
 clients/unity/PetCompanion/Temp/
