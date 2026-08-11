@@ -1,10 +1,18 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Self
 
 JsonObject = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class CompletedTurn:
+    thread_id: str
+    turn_id: str
+    completed_items: tuple[JsonObject, ...]
 
 
 class CodexAppServerError(RuntimeError):
@@ -30,28 +38,180 @@ _SubscriptionEntry = JsonObject | CodexAppServerError
 
 
 class TurnSubscription:
-    """Minimal per-thread notification stream used by the transport router."""
+    """Fail-closed lifecycle stream for one thread and, once known, one turn."""
 
-    def __init__(self) -> None:
-        self._events: asyncio.Queue[_SubscriptionEntry] = asyncio.Queue()
+    def __init__(
+        self,
+        thread_id: str,
+        unregister: Callable[[str, Self], None],
+    ) -> None:
+        self._thread_id = thread_id
+        self._unregister = unregister
+        self._turn_id: str | None = None
+        self._events: asyncio.Queue[_SubscriptionEntry] = asyncio.Queue(maxsize=256)
         self._failure: CodexAppServerError | None = None
+        self._closed = False
 
-    async def next_event(self, *, timeout_seconds: float) -> JsonObject:
-        if self._failure is not None and self._events.empty():
+    def bind_turn_id(self, turn_id: str) -> None:
+        if not isinstance(turn_id, str):
+            raise CodexProtocolError("Codex turn ID must be a string")
+        if self._turn_id is not None:
+            if self._turn_id != turn_id:
+                self._fail(CodexProtocolError("Codex subscription was rebound to another turn"))
+            return
+        self._turn_id = turn_id
+
+        retained: list[_SubscriptionEntry] = []
+        while not self._events.empty():
+            entry = self._events.get_nowait()
+            if isinstance(entry, CodexAppServerError):
+                retained.append(entry)
+                continue
+            event_turn_id = self._event_turn_id(entry)
+            if event_turn_id is None or event_turn_id == turn_id:
+                retained.append(entry)
+        for entry in retained:
+            self._events.put_nowait(entry)
+
+    async def wait_completed(
+        self,
+        *,
+        timeout_seconds: float,
+        allowed_item_types: AbstractSet[str],
+    ) -> CompletedTurn:
+        if self._turn_id is None:
+            raise CodexProtocolError("Codex turn subscription is not bound")
+
+        completed_items: list[JsonObject] = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while True:
+            entry = await self._next_entry(timeout_seconds=max(0.0, deadline - loop.time()))
+            method = entry.get("method")
+            if method not in {
+                "turn/started",
+                "item/started",
+                "item/completed",
+                "turn/completed",
+            }:
+                raise CodexProtocolError(
+                    f"Codex turn emitted a server policy request: {method}"
+                )
+
+            params = entry.get("params")
+            if not isinstance(params, dict) or params.get("threadId") != self._thread_id:
+                raise CodexProtocolError("Malformed Codex turn event thread")
+
+            if method == "turn/started":
+                self._validate_turn_id(params.get("turn"))
+                continue
+            if method in {"item/started", "item/completed"}:
+                if params.get("turnId") != self._turn_id:
+                    raise CodexProtocolError("Malformed Codex item event turn ID")
+                item = self._validate_item(params.get("item"), allowed_item_types)
+                if method == "item/completed":
+                    completed_items.append(item)
+                continue
+
+            turn = params.get("turn")
+            turn_id = self._validate_turn_id(turn)
+            if not isinstance(turn, dict):
+                raise CodexProtocolError("Malformed Codex completed turn")
+            status = turn.get("status")
+            if not isinstance(status, str):
+                raise CodexProtocolError("Codex completed turn status must be a string")
+            embedded_items = turn.get("items")
+            if not isinstance(embedded_items, list):
+                raise CodexProtocolError("Codex completed turn items must be an array")
+            for embedded_item in embedded_items:
+                self._validate_item(embedded_item, allowed_item_types)
+            if status != "completed":
+                raise CodexProtocolError(
+                    f"Codex turn ended without business success: {status}"
+                )
+            return CompletedTurn(
+                thread_id=self._thread_id,
+                turn_id=turn_id,
+                completed_items=tuple(completed_items),
+            )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._unregister(self._thread_id, self)
+        self._fail(CodexProtocolError("Codex turn subscription closed"))
+
+    async def _next_entry(self, *, timeout_seconds: float) -> JsonObject:
+        if self._failure is not None:
             raise self._failure
         entry = await asyncio.wait_for(self._events.get(), timeout=timeout_seconds)
+        if self._failure is not None:
+            raise self._failure
         if isinstance(entry, CodexAppServerError):
             raise entry
         return entry
 
+    def _validate_turn_id(self, value: object) -> str:
+        if not isinstance(value, dict):
+            raise CodexProtocolError("Codex turn must be a JSON object")
+        turn_id = value.get("id")
+        if not isinstance(turn_id, str):
+            raise CodexProtocolError("Codex turn ID must be a string")
+        if turn_id != self._turn_id:
+            raise CodexProtocolError("Codex event has the wrong turn ID")
+        return turn_id
+
+    @staticmethod
+    def _validate_item(
+        value: object,
+        allowed_item_types: AbstractSet[str],
+    ) -> JsonObject:
+        if not isinstance(value, dict):
+            raise CodexProtocolError("Codex turn item must be a JSON object")
+        item_id = value.get("id")
+        item_type = value.get("type")
+        if not isinstance(item_id, str) or not isinstance(item_type, str):
+            raise CodexProtocolError("Codex turn item ID and type must be strings")
+        if item_type not in allowed_item_types:
+            raise CodexProtocolError(f"Codex turn item type is not allowed: {item_type}")
+        return value
+
+    @staticmethod
+    def _event_turn_id(event: JsonObject) -> str | None:
+        params = event.get("params")
+        if not isinstance(params, dict):
+            return None
+        method = event.get("method")
+        if method in {"turn/started", "turn/completed"}:
+            turn = params.get("turn")
+            if not isinstance(turn, dict):
+                return None
+            turn_id = turn.get("id")
+        else:
+            turn_id = params.get("turnId")
+        return turn_id if isinstance(turn_id, str) else None
+
     def _publish(self, event: JsonObject) -> None:
-        if self._failure is None:
-            self._events.put_nowait(event)
+        if self._failure is not None or self._closed:
+            return
+        event_turn_id = self._event_turn_id(event)
+        if (
+            self._turn_id is not None
+            and event_turn_id is not None
+            and event_turn_id != self._turn_id
+        ):
+            return
+        if self._events.full():
+            self._fail(CodexProtocolError("Codex turn exceeded 256 queued lifecycle events"))
+            return
+        self._events.put_nowait(event)
 
     def _fail(self, error: CodexAppServerError) -> None:
         if self._failure is None:
             self._failure = error
-            self._events.put_nowait(error)
+            if not self._events.full():
+                self._events.put_nowait(error)
 
 
 ServerRequestHandler = Callable[[JsonObject], Awaitable[JsonObject]]
@@ -152,11 +312,15 @@ class CodexAppServerClient:
     def register_turn(self, thread_id: str) -> TurnSubscription:
         if thread_id in self._subscriptions:
             return self._subscriptions[thread_id]
-        subscription = TurnSubscription()
+        subscription = TurnSubscription(thread_id, self._unregister_turn)
         self._subscriptions[thread_id] = subscription
         if self._transport_error is not None:
             subscription._fail(self._transport_error)
         return subscription
+
+    def _unregister_turn(self, thread_id: str, subscription: TurnSubscription) -> None:
+        if self._subscriptions.get(thread_id) is subscription:
+            del self._subscriptions[thread_id]
 
     def register_server_request_handler(
         self, method: str, handler: ServerRequestHandler
@@ -281,14 +445,33 @@ class CodexAppServerClient:
             future.set_exception(CodexProtocolError("Codex RPC result must be a JSON object"))
 
     def _handle_notification(self, message: JsonObject) -> None:
+        method = message.get("method")
+        if method not in {
+            "turn/started",
+            "item/started",
+            "item/completed",
+            "turn/completed",
+        }:
+            return
         params = message.get("params")
         if not isinstance(params, dict):
+            self._fail_all_subscriptions(
+                CodexProtocolError("Malformed Codex lifecycle event parameters")
+            )
             return
         thread_id = params.get("threadId")
         if isinstance(thread_id, str):
             subscription = self._subscriptions.get(thread_id)
             if subscription is not None:
                 subscription._publish(message)
+        else:
+            self._fail_all_subscriptions(
+                CodexProtocolError("Codex lifecycle event thread ID must be a string")
+            )
+
+    def _fail_all_subscriptions(self, error: CodexAppServerError) -> None:
+        for subscription in tuple(self._subscriptions.values()):
+            subscription._fail(error)
 
     async def _handle_server_request(self, message: JsonObject) -> None:
         method = message["method"]
@@ -316,6 +499,13 @@ class CodexAppServerClient:
     def _dispatch_server_request(self, message: JsonObject) -> None:
         if self._transport_error is not None:
             return
+        params = message.get("params")
+        if isinstance(params, dict):
+            thread_id = params.get("threadId")
+            if isinstance(thread_id, str):
+                subscription = self._subscriptions.get(thread_id)
+                if subscription is not None:
+                    subscription._publish(message)
         task = asyncio.create_task(self._handle_server_request(message))
         self._server_request_tasks.add(task)
         task.add_done_callback(self._server_request_done)
@@ -441,10 +631,3 @@ class CodexAppServerClient:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-
-
-@dataclass(frozen=True)
-class CompletedTurn:
-    thread_id: str
-    turn_id: str
-    completed_items: tuple[JsonObject, ...]

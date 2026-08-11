@@ -326,10 +326,15 @@ async def test_one_mib_base64_notification_crosses_reader_intact() -> None:
             {"threadId": "thread-image", "turnId": "turn-image"},
             timeout_seconds=2,
         )
-        event = await subscription.next_event(timeout_seconds=1)
+        subscription.bind_turn_id(response["turn"]["id"])
+        completed = await subscription.wait_completed(
+            timeout_seconds=1, allowed_item_types={"imageGeneration"}
+        )
         assert response == {"turn": {"id": "turn-image"}}
-        assert event["method"] == "item/completed"
-        item = event["params"]["item"]
+        assert completed.thread_id == "thread-image"
+        assert completed.turn_id == "turn-image"
+        assert len(completed.completed_items) == 1
+        item = completed.completed_items[0]
         assert item["id"] == "item-fixture-image"
         assert item["type"] == "imageGeneration"
         assert item["status"] == "completed"
@@ -338,6 +343,385 @@ async def test_one_mib_base64_notification_crosses_reader_intact() -> None:
         assert item["savedPath"] == "/tmp/petlive-fixture/generated.png"
         assert "image" not in item
     finally:
+        subscription.close()
+        await client.close()
+
+
+def item_event(
+    method: str,
+    *,
+    thread_id: str = "thread-route",
+    turn_id: str = "turn-route",
+    item_id: str = "item-route",
+    item_type: object = "agentMessage",
+) -> dict[str, object]:
+    return {
+        "method": method,
+        "params": {
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "item": {"id": item_id, "type": item_type, "text": "done"},
+        },
+    }
+
+
+def terminal_event(
+    *,
+    thread_id: object = "thread-route",
+    turn_id: object = "turn-route",
+    status: object = "completed",
+    items: object = None,
+) -> dict[str, object]:
+    turn: dict[str, object] = {"id": turn_id, "status": status}
+    turn["items"] = [] if items is None else items
+    return {
+        "method": "turn/completed",
+        "params": {"threadId": thread_id, "turn": turn},
+    }
+
+
+@pytest.mark.asyncio
+async def test_events_before_turn_start_response_are_retained_until_binding() -> None:
+    client = await spawn_fake("events-before-turn-response")
+    subscription = client.register_turn("thread-early")
+    try:
+        response = await client.request(
+            "turn/start",
+            {"threadId": "thread-early", "turnId": "turn-early"},
+            timeout_seconds=1,
+        )
+        subscription.bind_turn_id(response["turn"]["id"])
+
+        completed = await subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"imageGeneration"}
+        )
+
+        assert completed.thread_id == "thread-early"
+        assert completed.turn_id == "turn-early"
+        assert [item["id"] for item in completed.completed_items] == [
+            "item-fixture-image-0"
+        ]
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wrong_thread_and_turn_events_never_cross_subscription() -> None:
+    client = await spawn_fake("hang-turn")
+    first = client.register_turn("thread-route")
+    second = client.register_turn("thread-other")
+    first.bind_turn_id("turn-route")
+    second.bind_turn_id("turn-other")
+    try:
+        client._route_message(
+            item_event(
+                "item/completed", thread_id="thread-other", turn_id="turn-route"
+            )
+        )
+        client._route_message(
+            item_event(
+                "item/completed", thread_id="thread-route", turn_id="turn-wrong"
+            )
+        )
+        client._route_message(item_event("item/completed", item_id="item-first"))
+        client._route_message(terminal_event())
+        client._route_message(
+            item_event(
+                "item/completed",
+                thread_id="thread-other",
+                turn_id="turn-other",
+                item_id="item-second",
+            )
+        )
+        client._route_message(
+            terminal_event(thread_id="thread-other", turn_id="turn-other")
+        )
+
+        completed_first, completed_second = await asyncio.gather(
+            first.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+            second.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+        )
+        assert [item["id"] for item in completed_first.completed_items] == ["item-first"]
+        assert [item["id"] for item in completed_second.completed_items] == ["item-second"]
+    finally:
+        first.close()
+        second.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_binding_discards_queued_events_for_other_turns() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    try:
+        client._route_message(
+            item_event("item/completed", turn_id="turn-old", item_id="item-old")
+        )
+        client._route_message(item_event("item/completed", item_id="item-current"))
+        client._route_message(terminal_event())
+        subscription.bind_turn_id("turn-route")
+
+        completed = await subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+        assert [item["id"] for item in completed.completed_items] == ["item-current"]
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_routes_item_started_and_completed_but_never_queues_deltas() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        for index in range(300):
+            client._route_message(
+                {
+                    "method": "item/agentMessage/delta",
+                    "params": {
+                        "threadId": "thread-route",
+                        "turnId": "turn-route",
+                        "itemId": "item-route",
+                        "delta": str(index),
+                    },
+                }
+            )
+        client._route_message(item_event("item/started"))
+        client._route_message(item_event("item/completed"))
+        client._route_message(terminal_event())
+
+        completed = await subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+        assert completed.completed_items == (
+            {"id": "item-route", "type": "agentMessage", "text": "done"},
+        )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item_type",
+    [
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "collabAgentToolCall",
+        "webSearch",
+        "imageGeneration",
+        "futureBehavior",
+    ],
+)
+async def test_forbidden_started_item_fails_immediately_without_completion(
+    item_type: str,
+) -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        client._route_message(item_event("item/started", item_type=item_type))
+
+        with pytest.raises(CodexProtocolError, match=item_type):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_subscription_overflow_fails_instead_of_dropping_completion() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        for index in range(256):
+            client._route_message(item_event("item/started", item_id=f"item-{index}"))
+        client._route_message(terminal_event())
+
+        with pytest.raises(CodexProtocolError, match="256"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "interrupted", None, 7])
+async def test_only_completed_terminal_status_is_business_success(status: object) -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        event = terminal_event(status=status)
+        if status is None:
+            del event["params"]["turn"]["status"]
+        client._route_message(event)
+
+        with pytest.raises(CodexProtocolError):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"method": "turn/completed", "params": {"threadId": "thread-route"}},
+        {
+            "method": "turn/completed",
+            "params": {"threadId": "thread-route", "turn": {"status": "completed", "items": []}},
+        },
+        terminal_event(turn_id=7),
+        terminal_event(items={}),
+        terminal_event(items=[{"id": "item-no-type"}]),
+        {"method": "turn/completed", "params": {"threadId": 7, "turn": {}}},
+    ],
+)
+async def test_malformed_terminal_event_fails_closed(event: dict[str, object]) -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        client._route_message(event)
+
+        with pytest.raises(CodexProtocolError):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_embedded_item_is_validated_against_allowlist() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        client._route_message(
+            terminal_event(
+                items=[{"id": "item-hidden", "type": "commandExecution"}]
+            )
+        )
+
+        with pytest.raises(CodexProtocolError, match="commandExecution"):
+            await subscription.wait_completed(
+                timeout_seconds=0.1, allowed_item_types={"agentMessage"}
+            )
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_eof_fails_wait_without_returning_partial_items() -> None:
+    client = await spawn_fake("stdout-eof")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    client._route_message(item_event("item/completed", item_id="item-partial"))
+    waiter = asyncio.create_task(
+        subscription.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+    )
+    try:
+        with pytest.raises(CodexTransportError):
+            await client.request("trigger", {}, timeout_seconds=0.5)
+        with pytest.raises(CodexTransportError):
+            await waiter
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_method",
+    [
+        "item/commandExecution/requestApproval",
+        "item/tool/requestUserInput",
+    ],
+)
+async def test_matching_server_request_marks_policy_before_default_reply(
+    request_method: str,
+) -> None:
+    client = await spawn_fake("server-request-policy")
+    subscription = client.register_turn("thread-policy")
+    subscription.bind_turn_id("turn-policy")
+    try:
+        response, policy_failure = await asyncio.gather(
+            client.request(
+                "trigger",
+                {
+                    "threadId": "thread-policy",
+                    "turnId": "turn-policy",
+                    "requestMethod": request_method,
+                },
+                timeout_seconds=0.5,
+            ),
+            subscription.wait_completed(
+                timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+            ),
+            return_exceptions=True,
+        )
+        assert isinstance(policy_failure, CodexProtocolError)
+        assert request_method in str(policy_failure)
+        assert response == {
+            "handlerResponse": {
+                "id": 70_000,
+                "error": {
+                    "code": -32601,
+                    "message": f"Method not found: {request_method}",
+                },
+            }
+        }
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_is_idempotent_unregisters_and_reregister_is_fresh() -> None:
+    client = await spawn_fake("hang-turn")
+    original = client.register_turn("thread-route")
+    original.bind_turn_id("turn-route")
+    original.close()
+    original.close()
+
+    fresh = client.register_turn("thread-route")
+    try:
+        assert fresh is not original
+        assert client._subscriptions == {"thread-route": fresh}
+        fresh.bind_turn_id("turn-fresh")
+        client._route_message(
+            item_event("item/completed", turn_id="turn-fresh", item_id="item-fresh")
+        )
+        client._route_message(terminal_event(turn_id="turn-fresh"))
+        completed = await fresh.wait_completed(
+            timeout_seconds=0.5, allowed_item_types={"agentMessage"}
+        )
+        assert [item["id"] for item in completed.completed_items] == ["item-fresh"]
+    finally:
+        fresh.close()
         await client.close()
 
 

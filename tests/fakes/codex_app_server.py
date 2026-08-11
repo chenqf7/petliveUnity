@@ -28,6 +28,7 @@ SCENARIOS = (
     "server-request-slow",
     "server-request-error",
     "server-request-hang",
+    "server-request-policy",
 )
 
 
@@ -106,6 +107,15 @@ def _handle_image(message: dict[str, Any]) -> None:
             },
         }
     )
+    _emit(
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": thread_id,
+                "turn": {"id": turn_id, "status": "completed", "items": []},
+            },
+        }
+    )
     _result(message, {"turn": {"id": turn_id}})
 
 
@@ -124,53 +134,85 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
     if scenario == "crash-after-turn-start" and method == "turn/start":
         _result(message, {"turn": {"id": turn_id}})
         return False
-    if scenario == "forbidden-tool":
+    if scenario == "forbidden-tool" and method == "turn/start":
         _emit(
             {
-                "id": 70_001,
-                "method": "tool/request",
-                "params": {"threadId": thread_id, "turnId": turn_id, "tool": "shell"},
+                "method": "item/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {
+                        "id": "item-forbidden-command",
+                        "type": "commandExecution",
+                        "status": "inProgress",
+                    },
+                },
             }
         )
+        _result(message, {"turn": {"id": turn_id}})
+        return True
     if scenario in {
         "events-before-turn-response",
         "mismatched-turn",
         "failed-turn",
         "multiple-images",
-        "forbidden-tool",
     }:
         _emit(
             {
                 "method": "turn/started",
-                "params": {"threadId": event_thread, "turn": {"id": turn_id}},
+                "params": {
+                    "threadId": event_thread,
+                    "turn": {"id": turn_id, "status": "inProgress", "items": []},
+                },
             }
         )
         image_count = 2 if scenario == "multiple-images" else 1
         for index in range(image_count):
+            item = {
+                "id": f"item-fixture-image-{index}",
+                "type": "imageGeneration",
+                "status": "completed",
+                "result": "QUFBQQ==",
+                "savedPath": f"/tmp/petlive-fixture/{index}.png",
+            }
+            _emit(
+                {
+                    "method": "item/started",
+                    "params": {
+                        "threadId": event_thread,
+                        "turnId": turn_id,
+                        "item": {
+                            "id": item["id"],
+                            "type": item["type"],
+                            "status": "inProgress",
+                        },
+                    },
+                }
+            )
             _emit(
                 {
                     "method": "item/completed",
                     "params": {
                         "threadId": event_thread,
                         "turnId": turn_id,
-                        "item": {
-                            "id": f"item-fixture-image-{index}",
-                            "type": "imageGeneration",
-                            "status": "completed",
-                            "result": "QUFBQQ==",
-                            "savedPath": f"/tmp/petlive-fixture/{index}.png",
-                        },
+                        "item": item,
                     },
                 }
             )
-        completion = {"status": "failed", "error": "synthetic failure"} if scenario == "failed-turn" else {"status": "completed"}
+        completion = {
+            "id": turn_id,
+            "status": "failed" if scenario == "failed-turn" else "completed",
+            "items": [],
+        }
+        if scenario == "failed-turn":
+            completion["error"] = "synthetic failure"
         _emit(
             {
                 "method": "turn/completed",
-                "params": {"threadId": event_thread, "turnId": turn_id, "turn": completion},
+                "params": {"threadId": event_thread, "turn": completion},
             }
         )
-    _result(message, {"threadId": thread_id, "turnId": turn_id})
+    _result(message, {"turn": {"id": turn_id}})
     return True
 
 
@@ -193,6 +235,23 @@ def main() -> int:
             method = message.get("method")
             if method == "trigger":
                 trigger_id = message["id"]
+                if args.scenario == "server-request-policy":
+                    params = message.get("params", {})
+                    request_method = params.get(
+                        "requestMethod", "item/commandExecution/requestApproval"
+                    )
+                    _emit(
+                        {
+                            "id": 70_000,
+                            "method": request_method,
+                            "params": {
+                                "threadId": params.get("threadId"),
+                                "turnId": params.get("turnId"),
+                                "itemId": "item-policy",
+                            },
+                        }
+                    )
+                    continue
                 request_method = {
                     "server-request-nested": "policy/nested",
                     "server-request-slow": "policy/slow",
@@ -207,7 +266,7 @@ def main() -> int:
             elif method is None and message.get("id") == 70_000 and trigger_id is not None:
                 if args.scenario == "server-request-nested":
                     _emit({"id": trigger_id, "result": {"handlerResult": message.get("result")}})
-                elif args.scenario == "server-request-error":
+                elif args.scenario in {"server-request-error", "server-request-policy"}:
                     _emit({"id": trigger_id, "result": {"handlerResponse": message}})
             continue
 
