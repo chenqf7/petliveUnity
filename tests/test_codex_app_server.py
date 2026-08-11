@@ -1250,6 +1250,73 @@ async def test_internal_write_receipt_distinguishes_before_and_after_jsonl_write
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["oserror", "runtime_error"])
+async def test_post_write_drain_failure_is_a_fixed_payload_free_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    secret = "person@example.invalid /Users/private/drain-secret"
+    client = await spawn_fake("hang-turn-start")
+    stdin = client._process.stdin
+    assert stdin is not None
+    receipt = asyncio.Event()
+    drain_started = asyncio.Event()
+    release_drain = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    original_handler = loop.get_exception_handler()
+    unhandled: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    async def failed_drain() -> None:
+        drain_started.set()
+        await release_drain.wait()
+        if failure_kind == "oserror":
+            raise OSError(5, secret)
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(stdin, "drain", failed_drain)
+    request = asyncio.create_task(
+        client._request_with_write_receipt(
+            "turn/start",
+            {"threadId": "thread-post-write-failure"},
+            timeout_seconds=0.2,
+            write_receipt=receipt,
+        )
+    )
+    try:
+        await asyncio.wait_for(drain_started.wait(), timeout=0.1)
+        pending_future = next(iter(client._pending.values()))
+        release_drain.set()
+        with pytest.raises(CodexTransportError) as caught:
+            await request
+
+        error = caught.value
+        assert receipt.is_set()
+        assert str(error) == "Codex app-server stdin write failed"
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert client._transport_error is error
+        retained = repr((error, error.__cause__, error.__context__))
+        assert secret not in retained
+        assert "person@example.invalid" not in retained
+        assert "/Users/private" not in retained
+        assert client._pending == {}
+        assert not pending_future._log_traceback
+        await asyncio.sleep(0)
+        assert not [
+            context
+            for context in unhandled
+            if context.get("message") == "Future exception was never retrieved"
+        ]
+    finally:
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+        loop.set_exception_handler(original_handler)
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_terminal_authority_prebind_filters_mismatched_turn() -> None:
     client = await spawn_fake("hang-turn")
     subscription = client.register_turn("thread-terminal-prebind")

@@ -189,6 +189,37 @@ _IMAGE_INSTRUCTIONS = (
     "subagents."
 )
 _LOG = logging.getLogger(__name__)
+_PUBLIC_TURN_ERROR_MESSAGES: dict[
+    type[CodexRuntimeError], frozenset[str]
+] = {
+    CodexTurnTimeout: frozenset(
+        {
+            "Codex thread start timed out",
+            "Codex turn start timed out",
+            "Codex turn deadline expired",
+            "Codex turn timed out",
+        }
+    ),
+    CodexPolicyViolation: frozenset({"Codex turn violated policy"}),
+    CodexUnavailable: frozenset(
+        {
+            "Codex generation retired",
+            "Codex runtime is unavailable",
+            "Codex image generation skill is unavailable",
+        }
+    ),
+    CodexTurnFailed: frozenset(
+        {
+            "Codex turn failed",
+            "Codex image task directory is missing",
+            "Codex thread start failed",
+            "Codex turn start failed",
+            "Codex turn start returned an invalid ID",
+            "Codex turn did not complete successfully",
+            "Codex turn protocol failed",
+        }
+    ),
+}
 
 
 class _RuntimeClient(Protocol):
@@ -476,6 +507,15 @@ class CodexRuntime:
         self._recovery_exhausted = False
 
     async def start(self) -> None:
+        cancellation_args: tuple[object, ...] | None = None
+        try:
+            await self._start()
+        except asyncio.CancelledError as exc:
+            cancellation_args = exc.args
+        if cancellation_args is not None:
+            raise asyncio.CancelledError(*cancellation_args) from None
+
+    async def _start(self) -> None:
         if self._state in {RuntimeState.READY, RuntimeState.DEGRADED}:
             return
         async with self._lifecycle_lock:
@@ -642,6 +682,15 @@ class CodexRuntime:
             self._recovery_exhausted = False
 
     async def close(self) -> None:
+        cancellation_args: tuple[object, ...] | None = None
+        try:
+            await self._close()
+        except asyncio.CancelledError as exc:
+            cancellation_args = exc.args
+        if cancellation_args is not None:
+            raise asyncio.CancelledError(*cancellation_args) from None
+
+    async def _close(self) -> None:
         if self._state is RuntimeState.STOPPED:
             return
         async with self._lifecycle_lock:
@@ -804,6 +853,9 @@ class CodexRuntime:
             "transport_error",
         ] = "failed"
         error_category: str | None = "turn_failed"
+        result: CompletedTurn | None = None
+        public_error: CodexRuntimeError | None = None
+        cancellation_args: tuple[object, ...] | None = None
         try:
             if task_kind == "image":
                 normalized_paths = self._normalize_image_paths(
@@ -823,33 +875,49 @@ class CodexRuntime:
             )
             outcome = "completed"
             error_category = None
-            return result
-        except CodexTurnTimeout:
+        except CodexTurnTimeout as exc:
             outcome = "timeout"
             error_category = "deadline_exceeded"
-            raise
-        except CodexPolicyViolation:
+            public_error = self._redacted_public_turn_error(exc)
+        except CodexPolicyViolation as exc:
             outcome = "policy_violation"
             error_category = "policy_violation"
-            raise
-        except asyncio.CancelledError:
+            public_error = self._redacted_public_turn_error(exc)
+        except asyncio.CancelledError as exc:
             outcome = "cancelled"
             error_category = "caller_cancelled"
-            raise
-        except CodexUnavailable:
+            cancellation_args = exc.args
+        except CodexUnavailable as exc:
             outcome = "transport_error"
             error_category = "runtime_unavailable"
-            raise
-        except CodexTurnFailed:
+            public_error = self._redacted_public_turn_error(exc)
+        except CodexTurnFailed as exc:
             outcome = "failed"
             error_category = "turn_failed"
-            raise
-        except Exception as exc:
+            public_error = self._redacted_public_turn_error(exc)
+        except Exception:  # noqa: BLE001 - public boundary discards private payloads
             outcome = "failed"
             error_category = "turn_failed"
-            raise CodexTurnFailed("Codex turn failed") from exc
+            public_error = CodexTurnFailed("Codex turn failed")
         finally:
             self._emit_observation(context, outcome, error_category)
+        if cancellation_args is not None:
+            raise asyncio.CancelledError(*cancellation_args) from None
+        if public_error is not None:
+            raise public_error from None
+        assert result is not None
+        return result
+
+    @staticmethod
+    def _redacted_public_turn_error(
+        error: CodexRuntimeError,
+    ) -> CodexRuntimeError:
+        error_type = type(error)
+        message = str(error)
+        allowed_messages = _PUBLIC_TURN_ERROR_MESSAGES.get(error_type)
+        if allowed_messages is None or message not in allowed_messages:
+            return CodexTurnFailed("Codex turn failed")
+        return error_type(message)
 
     @staticmethod
     def _normalize_image_paths(
@@ -976,6 +1044,12 @@ class CodexRuntime:
                         client, generation, "turn_start_unknown_failure"
                     )
                 raise CodexTurnFailed("Codex turn start failed") from exc
+            except Exception:  # noqa: BLE001 - written unknown state must fail closed
+                if receipt.is_set():
+                    await self._retire_generation(
+                        client, generation, "turn_start_unknown_failure"
+                    )
+                raise CodexTurnFailed("Codex turn start failed")
             try:
                 turn_id = self._nested_id(turn_response, "turn")
             except CodexProtocolError as exc:

@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -1702,6 +1703,7 @@ class _A5TurnScript:
         self.terminal_started = asyncio.Event()
         self.interrupt_seen = asyncio.Event()
         self.write_seen = asyncio.Event()
+        self.release_after_write = asyncio.Event()
         self.terminal = asyncio.Event()
 
 
@@ -1879,10 +1881,15 @@ class _A5TurnClient(_RecordingClient):
             self.clock.value += script.request_advances.get("turn/start", 0.0)
         if script.turn_start_phase == "before_write":
             await asyncio.Event().wait()
+        if script.turn_start_phase == "before_write_error":
+            assert script.turn_exception is not None
+            raise script.turn_exception
         write_receipt.set()
         script.write_seen.set()
         if script.turn_start_phase == "after_write":
             await asyncio.Event().wait()
+        if script.turn_start_phase == "after_write_gate":
+            await script.release_after_write.wait()
         if script.turn_exception is not None:
             raise script.turn_exception
         if script.turn_response is not None:
@@ -3923,3 +3930,370 @@ async def test_image_path_resolution_failure_is_observed_once_and_fully_redacted
     assert str(secret_loop) not in retained
     assert "person@example.invalid" not in retained
     assert "private image prompt" not in retained
+
+
+def _exception_object_graph(error: BaseException) -> tuple[BaseException, ...]:
+    pending = [error]
+    seen: set[int] = set()
+    result: list[BaseException] = []
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        result.append(current)
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return tuple(result)
+
+
+@pytest.mark.asyncio
+async def test_turn_start_rpc_secret_is_absent_from_public_exception_object_graph(
+    tmp_path: Path,
+) -> None:
+    secret = "person@example.invalid /Users/private/prompt-secret"
+    observations: list[object] = []
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[
+            _A5TurnScript(
+                turn_exception=CodexRpcError(-32042, secret),
+            )
+        ],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+    try:
+        with pytest.raises(CodexTurnFailed) as caught:
+            await runtime.run_structured_turn(
+                prompt="private prompt must not enter public errors",
+                output_schema={},
+                timeout_seconds=0.2,
+            )
+
+        public_error = caught.value
+        graph = _exception_object_graph(public_error)
+        formatted = "".join(traceback.format_exception(public_error))
+        retained = "\n".join(
+            [str(public_error), repr(public_error), formatted]
+            + [str(error) for error in graph]
+            + [repr(error) for error in graph]
+        )
+        assert str(public_error) == "Codex turn start failed"
+        assert public_error.__cause__ is None
+        assert public_error.__context__ is None
+        assert graph == (public_error,)
+        assert secret not in retained
+        assert "person@example.invalid" not in retained
+        assert "/Users/private" not in retained
+        assert len(observations) == 1
+        assert observations[0].outcome == "failed"
+        assert observations[0].error_category == "turn_failed"
+        assert runtime.health().state is RuntimeState.READY
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "source_kind",
+        "expected_type",
+        "expected_message",
+        "expected_outcome",
+        "expected_category",
+    ),
+    [
+        (
+            "timeout",
+            CodexTurnTimeout,
+            "Codex turn timed out",
+            "timeout",
+            "deadline_exceeded",
+        ),
+        (
+            "policy",
+            CodexPolicyViolation,
+            "Codex turn violated policy",
+            "policy_violation",
+            "policy_violation",
+        ),
+        (
+            "unavailable",
+            CodexUnavailable,
+            "Codex generation retired",
+            "transport_error",
+            "runtime_unavailable",
+        ),
+        (
+            "failed",
+            CodexTurnFailed,
+            "Codex turn protocol failed",
+            "failed",
+            "turn_failed",
+        ),
+        (
+            "unexpected",
+            CodexTurnFailed,
+            "Codex turn failed",
+            "failed",
+            "turn_failed",
+        ),
+    ],
+)
+async def test_every_public_turn_error_exit_rebuilds_a_payload_free_exception(
+    tmp_path: Path,
+    source_kind: str,
+    expected_type: type[CodexRuntimeError],
+    expected_message: str,
+    expected_outcome: str,
+    expected_category: str,
+) -> None:
+    secret = "person@example.invalid /Users/private/arbitrary-low-level-payload"
+    observations: list[object] = []
+
+    async def forbidden_factory(**kwargs: object) -> _RecordingClient:
+        raise AssertionError("injected public boundary failure must not start a client")
+
+    runtime = _a5_runtime(
+        forbidden_factory,
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    if source_kind == "unexpected":
+        source_error: BaseException = RuntimeError(secret)
+    else:
+        public_sources: dict[str, CodexRuntimeError] = {
+            "timeout": CodexTurnTimeout(expected_message),
+            "policy": CodexPolicyViolation(expected_message),
+            "unavailable": CodexUnavailable(expected_message),
+            "failed": CodexTurnFailed(expected_message),
+        }
+        try:
+            raise RuntimeError(secret)
+        except RuntimeError as low_level:
+            try:
+                raise public_sources[source_kind] from low_level
+            except CodexRuntimeError as chained:
+                source_error = chained
+
+    async def fail_turn(**kwargs: object) -> CompletedTurn:
+        raise source_error
+
+    runtime._run_turn = fail_turn
+    outcome = (
+        await asyncio.gather(
+            runtime.run_structured_turn(
+                prompt="public boundary payload test",
+                output_schema={},
+                timeout_seconds=0.2,
+            ),
+            return_exceptions=True,
+        )
+    )[0]
+
+    assert type(outcome) is expected_type
+    assert str(outcome) == expected_message
+    assert outcome.__cause__ is None
+    assert outcome.__context__ is None
+    graph = _exception_object_graph(outcome)
+    assert graph == (outcome,)
+    formatted = "".join(traceback.format_exception(outcome))
+    retained = repr((graph, formatted, observations))
+    assert secret not in retained
+    assert "person@example.invalid" not in retained
+    assert "/Users/private" not in retained
+    assert len(observations) == 1
+    assert observations[0].outcome == expected_outcome
+    assert observations[0].error_category == expected_category
+
+
+@pytest.mark.asyncio
+async def test_unknown_post_write_failure_retires_generation_and_aborts_overlap(
+    tmp_path: Path,
+) -> None:
+    secret = "person@example.invalid /Users/private/post-write-drain-secret"
+    behavior = _A5TurnScript(
+        turn_start_phase="after_write_gate",
+        turn_exception=RuntimeError(secret),
+    )
+    image = _A5TurnScript(delay=0.05)
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[behavior, image]
+    )
+    observations: list[object] = []
+    runtime = _a5_runtime(
+        _client_factory_for(client),
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    await runtime.start()
+    image_dir = tmp_path / "post-write-overlap-image"
+    image_dir.mkdir()
+    behavior_call = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="post-write unknown failure",
+            output_schema={},
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.wait_for(behavior.write_seen.wait(), timeout=0.1)
+    image_call = asyncio.create_task(
+        runtime.run_image_turn(
+            prompt="overlap must fail explicitly",
+            task_dir=image_dir,
+            local_image=None,
+            timeout_seconds=0.5,
+        )
+    )
+    await asyncio.wait_for(image.business_started.wait(), timeout=0.1)
+
+    behavior.release_after_write.set()
+    behavior_outcome, image_outcome = await asyncio.gather(
+        behavior_call, image_call, return_exceptions=True
+    )
+
+    assert type(behavior_outcome) is CodexTurnFailed
+    assert str(behavior_outcome) == "Codex turn start failed"
+    assert _exception_object_graph(behavior_outcome) == (behavior_outcome,)
+    assert type(image_outcome) is CodexUnavailable
+    assert client.terminate_count == 1
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert runtime.health().retire_count == 1
+    assert runtime._client is None
+    assert len(observations) == 2
+    assert sorted(observation.outcome for observation in observations) == [
+        "failed",
+        "transport_error",
+    ]
+    retained = repr((behavior_outcome, image_outcome, observations))
+    assert secret not in retained
+    assert "person@example.invalid" not in retained
+    assert "/Users/private" not in retained
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_unknown_prewrite_failure_does_not_retire_healthy_generation(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[
+            _A5TurnScript(
+                turn_start_phase="before_write_error",
+                turn_exception=RuntimeError("private programmer failure"),
+            ),
+            _A5TurnScript(),
+        ],
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    await runtime.start()
+
+    with pytest.raises(CodexTurnFailed):
+        await runtime.run_structured_turn(
+            prompt="prewrite failure",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+
+    assert client.terminate_count == 0
+    assert runtime.health().state is RuntimeState.READY
+    completed = await runtime.run_structured_turn(
+        prompt="generation remains reusable",
+        output_schema={},
+        timeout_seconds=0.2,
+    )
+    assert completed.turn_id == "turn-2"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_start_cancellation_during_private_failure_cleanup_has_no_error_chain(
+    tmp_path: Path,
+) -> None:
+    client = _ProbeFailureCloseClient(
+        [], probe_cwd=tmp_path.resolve(), cleanup_fails=False
+    )
+    runtime = _runtime_with_client(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    start_call = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(client.close_started.wait(), timeout=0.1)
+
+    start_call.cancel("caller-cancel")
+    await asyncio.sleep(0)
+    client.release_close.set()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await start_call
+
+    cancellation = caught.value
+    graph = _exception_object_graph(cancellation)
+    formatted = "".join(traceback.format_exception(cancellation))
+    retained = repr((graph, formatted, runtime.health()))
+    assert str(cancellation) == "caller-cancel"
+    assert cancellation.__cause__ is None
+    assert cancellation.__context__ is None
+    assert graph == (cancellation,)
+    assert "person@example.invalid" not in retained
+    assert "/Users/private" not in retained
+    assert "probe secret" not in retained
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert runtime.health().last_error == "account_probe_failed"
+    assert runtime.health().retire_count == 1
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_cancellation_during_private_failure_has_no_error_chain(
+    tmp_path: Path,
+) -> None:
+    secret = "person@example.invalid /Users/private/cancel-context-secret"
+    observations: list[object] = []
+
+    async def forbidden_factory(**kwargs: object) -> _RecordingClient:
+        raise AssertionError("injected cancellation must not start a client")
+
+    runtime = _a5_runtime(
+        forbidden_factory,
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+
+    async def cancel_from_private_failure(**kwargs: object) -> CompletedTurn:
+        try:
+            raise RuntimeError(secret)
+        except RuntimeError:
+            raise asyncio.CancelledError("caller-cancel")
+
+    runtime._run_turn = cancel_from_private_failure
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await runtime.run_structured_turn(
+            prompt="cancelled public boundary",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+
+    cancellation = caught.value
+    graph = _exception_object_graph(cancellation)
+    formatted = "".join(traceback.format_exception(cancellation))
+    retained = repr((graph, formatted, observations))
+    assert str(cancellation) == "caller-cancel"
+    assert cancellation.__cause__ is None
+    assert cancellation.__context__ is None
+    assert graph == (cancellation,)
+    assert secret not in retained
+    assert "person@example.invalid" not in retained
+    assert "/Users/private" not in retained
+    assert len(observations) == 1
+    assert observations[0].outcome == "cancelled"
+    assert observations[0].error_category == "caller_cancelled"

@@ -503,15 +503,18 @@ class CodexAppServerClient:
                 error = CodexTransportError("Codex app-server stdin is unavailable")
                 await self._retire(error)
                 raise error
+            write_failed = False
             try:
                 stdin.write(payload)
                 if write_receipt is not None:
                     write_receipt.set()
                 await stdin.drain()
-            except (BrokenPipeError, ConnectionError) as exc:
+            except Exception:  # noqa: BLE001 - write/drain failures retire transport
+                write_failed = True
+            if write_failed:
                 error = CodexTransportError("Codex app-server stdin write failed")
                 await self._retire(error)
-                raise error from exc
+                raise error
 
     async def _read_stdout(self) -> None:
         stdout = self._process.stdout
