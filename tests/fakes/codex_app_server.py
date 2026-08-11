@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import signal
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,10 @@ SCENARIOS = (
     "forbidden-tool",
     "failed-turn",
     "multiple-images",
+    "server-request-nested",
+    "server-request-slow",
+    "server-request-error",
+    "server-request-hang",
 )
 
 
@@ -60,8 +65,13 @@ def _handle_healthy(message: dict[str, Any]) -> None:
     if method == "rpc/error" and "id" in message:
         _emit({"id": message["id"], "error": {"code": -32042, "message": "synthetic error"}})
         return
+    if method == "rpc/bool-error" and "id" in message:
+        _emit({"id": message["id"], "error": {"code": True, "message": "boolean code"}})
+        return
     if method == "unknown-response":
         _emit({"id": 999_999, "result": {"ignored": True}})
+    elif method == "boolean-id":
+        _emit({"id": True, "result": {"wrong": True}})
     elif method == "stderr-tail":
         sys.stderr.buffer.write(b"x" * 40_000)
         sys.stderr.buffer.flush()
@@ -170,10 +180,40 @@ def main() -> int:
     parser.add_argument("--capture", type=Path)
     args = parser.parse_args()
     pending: list[dict[str, Any]] = []
+    trigger_id: int | None = None
+
+    if args.scenario == "ignore-interrupt":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     for raw_line in sys.stdin.buffer:
         message = json.loads(raw_line)
         _capture(args.capture, message)
+
+        if args.scenario.startswith("server-request-"):
+            method = message.get("method")
+            if method == "trigger":
+                trigger_id = message["id"]
+                request_method = {
+                    "server-request-nested": "policy/nested",
+                    "server-request-slow": "policy/slow",
+                    "server-request-error": "policy/error",
+                    "server-request-hang": "policy/hang",
+                }[args.scenario]
+                _emit({"id": 70_000, "method": request_method, "params": {}})
+                if args.scenario in {"server-request-slow", "server-request-hang"}:
+                    _emit({"id": trigger_id, "result": {"triggered": True}})
+            elif args.scenario == "server-request-nested" and method == "nested/echo":
+                _result(message, {"nested": True})
+            elif method is None and message.get("id") == 70_000 and trigger_id is not None:
+                if args.scenario == "server-request-nested":
+                    _emit({"id": trigger_id, "result": {"handlerResult": message.get("result")}})
+                elif args.scenario == "server-request-error":
+                    _emit({"id": trigger_id, "result": {"handlerResponse": message}})
+            continue
+
+        if args.scenario == "ignore-interrupt" and message.get("method") == "trigger-handler":
+            _emit({"id": 70_000, "method": "policy/hang", "params": {}})
+            continue
 
         if args.scenario == "stdout-eof":
             return 0

@@ -63,6 +63,27 @@ async def test_rpc_error_preserves_code_and_message() -> None:
 
 
 @pytest.mark.asyncio
+async def test_boolean_rpc_code_is_rejected_as_malformed() -> None:
+    client = await spawn_fake("healthy-structured")
+    try:
+        with pytest.raises(CodexProtocolError, match="Malformed"):
+            await client.request("rpc/bool-error", {}, timeout_seconds=1)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_boolean_response_id_cannot_resolve_integer_request_one() -> None:
+    client = await spawn_fake("healthy-structured")
+    try:
+        result = await client.request("boolean-id", {}, timeout_seconds=1)
+        assert result["method"] == "boolean-id"
+        assert client.unknown_response_count == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_notify_omits_request_id(tmp_path: Path) -> None:
     capture = tmp_path / "capture.jsonl"
     client = await spawn_fake("healthy-structured", capture=capture)
@@ -119,6 +140,164 @@ async def test_close_fails_every_pending_request_once() -> None:
 
     assert all(isinstance(result, CodexTransportError) for result in results)
     assert len({str(result) for result in results}) == 1
+
+
+@pytest.mark.asyncio
+async def test_nested_request_from_server_handler_does_not_deadlock_reader() -> None:
+    client = await spawn_fake("server-request-nested")
+
+    async def nested_handler(message: dict[str, object]) -> dict[str, object]:
+        assert message["method"] == "policy/nested"
+        return await client.request("nested/echo", {}, timeout_seconds=0.5)
+
+    client.register_server_request_handler("policy/nested", nested_handler)
+    try:
+        result = await client.request("trigger", {}, timeout_seconds=1)
+        assert result == {"handlerResult": {"nested": True}}
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_server_handler_does_not_block_other_response() -> None:
+    client = await spawn_fake("server-request-slow")
+    release_handler = asyncio.Event()
+    handler_finished = asyncio.Event()
+
+    async def slow_handler(message: dict[str, object]) -> dict[str, object]:
+        assert message["method"] == "policy/slow"
+        await release_handler.wait()
+        handler_finished.set()
+        return {"allowed": True}
+
+    client.register_server_request_handler("policy/slow", slow_handler)
+    try:
+        assert await client.request("trigger", {}, timeout_seconds=0.5) == {"triggered": True}
+        assert not handler_finished.is_set()
+        release_handler.set()
+        await asyncio.wait_for(handler_finished.wait(), timeout=0.5)
+    finally:
+        release_handler.set()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_server_handler_exception_returns_sanitized_internal_error() -> None:
+    client = await spawn_fake("server-request-error")
+
+    async def failing_handler(message: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("TOP-SECRET handler detail")
+
+    client.register_server_request_handler("policy/error", failing_handler)
+    try:
+        result = await client.request("trigger", {}, timeout_seconds=1)
+        handler_response = result["handlerResponse"]
+        assert handler_response["error"] == {"code": -32603, "message": "Internal error"}
+        assert "TOP-SECRET" not in json.dumps(handler_response)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_and_gathers_server_handler_tasks() -> None:
+    client = await spawn_fake("server-request-hang")
+    handler_started = asyncio.Event()
+    handler_cleaned_up = asyncio.Event()
+
+    async def hanging_handler(message: dict[str, object]) -> dict[str, object]:
+        handler_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            handler_cleaned_up.set()
+
+    client.register_server_request_handler("policy/hang", hanging_handler)
+    assert await client.request("trigger", {}, timeout_seconds=1) == {"triggered": True}
+    await asyncio.wait_for(handler_started.wait(), timeout=0.5)
+
+    await client.close()
+
+    assert handler_cleaned_up.is_set()
+    assert not client._server_request_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["close", "terminate"])
+async def test_cancelled_shutdown_still_finishes_child_and_tasks(operation: str) -> None:
+    client = await spawn_fake("ignore-interrupt")
+    handler_started = asyncio.Event()
+    handler_cleaned_up = asyncio.Event()
+
+    async def hanging_handler(message: dict[str, object]) -> dict[str, object]:
+        handler_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            handler_cleaned_up.set()
+
+    client.register_server_request_handler("policy/hang", hanging_handler)
+    await client.notify("trigger-handler", {})
+    await asyncio.wait_for(handler_started.wait(), timeout=0.5)
+    if operation == "close":
+        shutdown = asyncio.create_task(client.close())
+    else:
+        shutdown = asyncio.create_task(client.terminate(grace_seconds=0.2))
+    await asyncio.sleep(0.02)
+    shutdown.cancel()
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        assert client._process.returncode is not None
+        assert handler_cleaned_up.is_set()
+        assert not client._server_request_tasks
+        assert all(
+            task.done()
+            for task in (client._stdout_task, client._stderr_task, client._process_task)
+        )
+    finally:
+        await client.terminate(grace_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_write_retirement_race_consumes_pending_future_exception() -> None:
+    client = await spawn_fake("hang-turn")
+    loop = asyncio.get_running_loop()
+    original_handler = loop.get_exception_handler()
+    unhandled: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    await client._write_lock.acquire()
+    request = asyncio.create_task(client.request("blocked/write", {}, timeout_seconds=1))
+    while not client._pending:
+        await asyncio.sleep(0)
+    pending_future = next(iter(client._pending.values()))
+    shutdown = asyncio.create_task(client.close())
+    while client._transport_error is None:
+        await asyncio.sleep(0)
+    client._write_lock.release()
+
+    try:
+        try:
+            await request
+        except CodexTransportError:
+            pass
+        else:
+            raise AssertionError("blocked request must fail when the client closes")
+        del request
+        await shutdown
+        assert not pending_future._log_traceback
+        assert not [
+            context
+            for context in unhandled
+            if context.get("message") == "Future exception was never retrieved"
+        ]
+    finally:
+        if pending_future._log_traceback:
+            pending_future.exception()
+        if client._write_lock.locked():
+            client._write_lock.release()
+        loop.set_exception_handler(original_handler)
+        await client.terminate(grace_seconds=0)
 
 
 @pytest.mark.asyncio

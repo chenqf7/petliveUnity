@@ -75,12 +75,13 @@ class CodexAppServerClient:
         self._pending: dict[int, asyncio.Future[JsonObject]] = {}
         self._subscriptions: dict[str, TurnSubscription] = {}
         self._server_request_handlers: dict[str, ServerRequestHandler] = {}
+        self._server_request_tasks: set[asyncio.Task[None]] = set()
         self._unknown_response_count = 0
         self._malformed_line_count = 0
         self._write_lock = asyncio.Lock()
         self._retire_lock = asyncio.Lock()
-        self._shutdown_lock = asyncio.Lock()
         self._transport_error: CodexAppServerError | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
         self._stdout_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
         self._process_task = asyncio.create_task(self._watch_process())
@@ -139,6 +140,8 @@ class CodexAppServerClient:
         except BaseException:
             if self._pending.pop(request_id, None) is future and not future.done():
                 future.cancel()
+            elif future.done() and not future.cancelled():
+                future.exception()
             raise
 
     async def notify(self, method: str, params: Mapping[str, object]) -> None:
@@ -161,18 +164,20 @@ class CodexAppServerClient:
         self._server_request_handlers[method] = handler
 
     async def close(self) -> None:
-        async with self._shutdown_lock:
-            await self._retire(CodexTransportError("Codex app-server client closed"))
-            if self._process.stdin is not None and not self._process.stdin.is_closing():
-                self._process.stdin.close()
-            await self._stop_process(grace_seconds=0.25)
-            await self._finish_background_tasks()
+        shutdown = self._ensure_shutdown(
+            CodexTransportError("Codex app-server client closed"),
+            grace_seconds=0.25,
+            close_stdin=True,
+        )
+        await self._await_shutdown(shutdown)
 
     async def terminate(self, *, grace_seconds: float) -> None:
-        async with self._shutdown_lock:
-            await self._retire(CodexTransportError("Codex app-server process terminated"))
-            await self._stop_process(grace_seconds=grace_seconds)
-            await self._finish_background_tasks()
+        shutdown = self._ensure_shutdown(
+            CodexTransportError("Codex app-server process terminated"),
+            grace_seconds=grace_seconds,
+            close_stdin=False,
+        )
+        await self._await_shutdown(shutdown)
 
     async def _send(self, message: JsonObject) -> None:
         payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
@@ -229,7 +234,7 @@ class CodexAppServerClient:
                 self._malformed_line_count = 0
                 if not isinstance(decoded, dict):
                     continue
-                await self._route_message(decoded)
+                self._route_message(decoded)
         except asyncio.CancelledError:
             raise
         except (ValueError, asyncio.LimitOverrunError):
@@ -238,14 +243,14 @@ class CodexAppServerClient:
                     f"Codex app-server JSON line exceeds {self._max_json_line_bytes} bytes"
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - reader failures must retire the transport
-            await self._retire(CodexTransportError(f"Codex app-server stdout reader failed: {exc}"))
+        except Exception:  # noqa: BLE001 - reader failures must retire the transport
+            await self._retire(CodexTransportError("Codex app-server stdout reader failed"))
 
-    async def _route_message(self, message: JsonObject) -> None:
+    def _route_message(self, message: JsonObject) -> None:
         has_id = "id" in message
         has_method = isinstance(message.get("method"), str)
         if has_id and has_method:
-            await self._handle_server_request(message)
+            self._dispatch_server_request(message)
         elif has_id:
             self._handle_response(message)
         elif has_method:
@@ -253,7 +258,7 @@ class CodexAppServerClient:
 
     def _handle_response(self, message: JsonObject) -> None:
         request_id = message.get("id")
-        if not isinstance(request_id, int):
+        if type(request_id) is not int:
             self._unknown_response_count += 1
             return
         future = self._pending.pop(request_id, None)
@@ -264,7 +269,7 @@ class CodexAppServerClient:
         if isinstance(error, dict):
             code = error.get("code")
             rpc_message = error.get("message")
-            if isinstance(code, int) and isinstance(rpc_message, str):
+            if type(code) is int and isinstance(rpc_message, str):
                 future.set_exception(CodexRpcError(code, rpc_message))
             else:
                 future.set_exception(CodexProtocolError("Malformed Codex RPC error response"))
@@ -301,7 +306,24 @@ class CodexAppServerClient:
                     "id": message["id"],
                     "error": {"code": exc.code, "message": exc.message},
                 }
+            except Exception:  # noqa: BLE001 - handler details must not cross the RPC boundary
+                response = {
+                    "id": message["id"],
+                    "error": {"code": -32603, "message": "Internal error"},
+                }
         await self._send(response)
+
+    def _dispatch_server_request(self, message: JsonObject) -> None:
+        if self._transport_error is not None:
+            return
+        task = asyncio.create_task(self._handle_server_request(message))
+        self._server_request_tasks.add(task)
+        task.add_done_callback(self._server_request_done)
+
+    def _server_request_done(self, task: asyncio.Task[None]) -> None:
+        self._server_request_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     async def _read_stderr(self) -> None:
         stderr = self._process.stderr
@@ -317,8 +339,8 @@ class CodexAppServerClient:
                     del self._stderr_tail[:excess]
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - reader failures must retire the transport
-            await self._retire(CodexTransportError(f"Codex app-server stderr reader failed: {exc}"))
+        except Exception:  # noqa: BLE001 - reader failures must retire the transport
+            await self._retire(CodexTransportError("Codex app-server stderr reader failed"))
 
     async def _watch_process(self) -> None:
         return_code = await self._process.wait()
@@ -343,12 +365,75 @@ class CodexAppServerClient:
     async def _stop_process(self, *, grace_seconds: float) -> None:
         if self._process.returncode is not None:
             return
-        self._process.terminate()
+        try:
+            self._process.terminate()
+        except ProcessLookupError:
+            await self._process.wait()
+            return
         try:
             await asyncio.wait_for(self._process.wait(), timeout=max(0.0, grace_seconds))
         except TimeoutError:
-            self._process.kill()
+            try:
+                self._process.kill()
+            except ProcessLookupError:
+                pass
             await self._process.wait()
+
+    def _ensure_shutdown(
+        self,
+        error: CodexTransportError,
+        *,
+        grace_seconds: float,
+        close_stdin: bool,
+    ) -> asyncio.Task[None]:
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(
+                self._shutdown(
+                    error,
+                    grace_seconds=grace_seconds,
+                    close_stdin=close_stdin,
+                )
+            )
+        return self._shutdown_task
+
+    async def _await_shutdown(self, shutdown: asyncio.Task[None]) -> None:
+        cancellation: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await asyncio.shield(shutdown)
+                break
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+                current = asyncio.current_task()
+                if current is not None:
+                    current.uncancel()
+        if cancellation is not None:
+            raise cancellation
+
+    async def _shutdown(
+        self,
+        error: CodexTransportError,
+        *,
+        grace_seconds: float,
+        close_stdin: bool,
+    ) -> None:
+        await self._retire(error)
+        if close_stdin and self._process.stdin is not None and not self._process.stdin.is_closing():
+            self._process.stdin.close()
+        if not self._stdout_task.done():
+            self._stdout_task.cancel()
+        await asyncio.gather(self._stdout_task, return_exceptions=True)
+        await self._finish_server_request_tasks()
+        await self._stop_process(grace_seconds=grace_seconds)
+        await self._finish_background_tasks()
+
+    async def _finish_server_request_tasks(self) -> None:
+        tasks = tuple(self._server_request_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._server_request_tasks.difference_update(tasks)
 
     async def _finish_background_tasks(self) -> None:
         tasks = (self._stdout_task, self._stderr_task, self._process_task)
