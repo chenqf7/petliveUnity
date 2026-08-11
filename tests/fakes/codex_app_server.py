@@ -1,0 +1,196 @@
+"""Deterministic JSONL fake for Codex app-server transport tests."""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SCENARIOS = (
+    "healthy-structured",
+    "healthy-image",
+    "response-out-of-order",
+    "events-before-turn-response",
+    "mismatched-turn",
+    "stdout-eof",
+    "malformed-jsonl",
+    "hang-thread-start",
+    "hang-turn-start",
+    "hang-turn",
+    "ignore-interrupt",
+    "crash-after-turn-start",
+    "forbidden-tool",
+    "failed-turn",
+    "multiple-images",
+)
+
+
+def _emit(message: object) -> None:
+    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _capture(path: Path | None, message: dict[str, Any]) -> None:
+    if path is None:
+        return
+    record = {"method": message.get("method")}
+    if "id" in message:
+        record["id"] = message["id"]
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def _result(message: dict[str, Any], result: object | None = None) -> None:
+    if "id" in message:
+        _emit({"id": message["id"], "result": result if result is not None else {}})
+
+
+def _turn_ids(message: dict[str, Any]) -> tuple[str, str]:
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return "thread-fixture", "turn-fixture"
+    return str(params.get("threadId", "thread-fixture")), str(
+        params.get("turnId", "turn-fixture")
+    )
+
+
+def _handle_healthy(message: dict[str, Any]) -> None:
+    method = message.get("method")
+    if method == "rpc/error" and "id" in message:
+        _emit({"id": message["id"], "error": {"code": -32042, "message": "synthetic error"}})
+        return
+    if method == "unknown-response":
+        _emit({"id": 999_999, "result": {"ignored": True}})
+    elif method == "stderr-tail":
+        sys.stderr.buffer.write(b"x" * 40_000)
+        sys.stderr.buffer.flush()
+    elif method == "oversized-line":
+        params = message.get("params", {})
+        line_bytes = int(params["lineBytes"])
+        prefix = b'{"method":"oversized","params":{"padding":"'
+        suffix = b'"}}'
+        sys.stdout.buffer.write(prefix + b"A" * (line_bytes - len(prefix) - len(suffix)) + suffix + b"\n")
+        sys.stdout.buffer.flush()
+        return
+    _result(message, {"method": method, "params": message.get("params", {})})
+
+
+def _handle_image(message: dict[str, Any]) -> None:
+    if "id" not in message:
+        return
+    thread_id, turn_id = _turn_ids(message)
+    _emit(
+        {
+            "method": "item/completed",
+            "params": {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": {"type": "generated_image", "image": "A" * (1024 * 1024)},
+            },
+        }
+    )
+    _result(message, {"threadId": thread_id, "turnId": turn_id})
+
+
+def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
+    method = message.get("method")
+    if not isinstance(method, str):
+        return True
+    thread_id, turn_id = _turn_ids(message)
+    event_thread = "thread-mismatch" if scenario == "mismatched-turn" else thread_id
+    if scenario == "hang-thread-start" and method == "thread/start":
+        return True
+    if scenario == "hang-turn-start" and method == "turn/start":
+        return True
+    if scenario in {"hang-turn", "ignore-interrupt"}:
+        return True
+    if scenario == "crash-after-turn-start" and method == "turn/start":
+        _result(message, {"turn": {"id": turn_id}})
+        return False
+    if scenario == "forbidden-tool":
+        _emit(
+            {
+                "id": 70_001,
+                "method": "tool/request",
+                "params": {"threadId": thread_id, "turnId": turn_id, "tool": "shell"},
+            }
+        )
+    if scenario in {
+        "events-before-turn-response",
+        "mismatched-turn",
+        "failed-turn",
+        "multiple-images",
+        "forbidden-tool",
+    }:
+        _emit(
+            {
+                "method": "turn/started",
+                "params": {"threadId": event_thread, "turn": {"id": turn_id}},
+            }
+        )
+        image_count = 2 if scenario == "multiple-images" else 1
+        for index in range(image_count):
+            _emit(
+                {
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": event_thread,
+                        "turnId": turn_id,
+                        "item": {"type": "generated_image", "path": f"/tmp/petlive-fixture/{index}.png"},
+                    },
+                }
+            )
+        completion = {"status": "failed", "error": "synthetic failure"} if scenario == "failed-turn" else {"status": "completed"}
+        _emit(
+            {
+                "method": "turn/completed",
+                "params": {"threadId": event_thread, "turnId": turn_id, "turn": completion},
+            }
+        )
+    _result(message, {"threadId": thread_id, "turnId": turn_id})
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", choices=SCENARIOS, required=True)
+    parser.add_argument("--capture", type=Path)
+    args = parser.parse_args()
+    pending: list[dict[str, Any]] = []
+
+    for raw_line in sys.stdin.buffer:
+        message = json.loads(raw_line)
+        _capture(args.capture, message)
+
+        if args.scenario == "stdout-eof":
+            return 0
+        if args.scenario == "malformed-jsonl":
+            for malformed in (b"not-json\n", b"{]\n", b"null trailing\n"):
+                sys.stdout.buffer.write(malformed)
+                sys.stdout.buffer.flush()
+            continue
+        if args.scenario == "response-out-of-order":
+            if "id" in message:
+                pending.append(message)
+            if len(pending) == 2:
+                for request in reversed(pending):
+                    _result(request, {"sequence": request.get("params", {}).get("sequence")})
+                pending.clear()
+            continue
+        if args.scenario == "healthy-structured":
+            _handle_healthy(message)
+            continue
+        if args.scenario == "healthy-image":
+            _handle_image(message)
+            continue
+        if not _handle_turn_scenario(args.scenario, message):
+            return 23
+
+    if args.scenario in {"hang-thread-start", "hang-turn-start", "hang-turn", "ignore-interrupt"}:
+        time.sleep(60)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
