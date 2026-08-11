@@ -107,8 +107,7 @@ def test_public_api_and_limits_are_exact() -> None:
         "max_pixels: int = 16777216) -> None"
     )
     assert str(inspect.signature(CodexImageGenerator.generate)) == (
-        "(self, prompt: str, *, source: bytes | None = None, "
-        "mime_type: str | None = None) -> bytes"
+        "(self, prompt: str, *, source: bytes | None = None, mime_type: str | None = None) -> bytes"
     )
     assert inspect.iscoroutinefunction(CodexImageGenerator.generate)
 
@@ -304,7 +303,10 @@ async def test_safe_saved_path_uses_nofollow_nonblocking_open_and_short_reads(
         dir_fd: int | None = None,
     ) -> int:
         descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
-        if dir_fd is None and target_holder and Path(path) == target_holder[0]:
+        if target_holder and (
+            (dir_fd is None and Path(path) == target_holder[0])
+            or (dir_fd is not None and path == target_holder[0].name)
+        ):
             target_descriptors.add(descriptor)
             observed_flags.append(flags)
         return descriptor
@@ -344,6 +346,55 @@ async def test_safe_saved_path_uses_nofollow_nonblocking_open_and_short_reads(
 
 
 @pytest.mark.asyncio
+async def test_nested_saved_path_closes_every_owned_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = _image_bytes(color=(8, 9, 10, 255))
+    owned_descriptors: set[int] = set()
+    real_open = image_generator_module.os.open
+    real_dup = image_generator_module.os.dup
+    real_close = image_generator_module.os.close
+
+    def tracking_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        owned_descriptors.add(descriptor)
+        return descriptor
+
+    def tracking_dup(descriptor: int) -> int:
+        duplicate = real_dup(descriptor)
+        owned_descriptors.add(duplicate)
+        return duplicate
+
+    def tracking_close(descriptor: int) -> None:
+        owned_descriptors.discard(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(image_generator_module.os, "open", tracking_open)
+    monkeypatch.setattr(image_generator_module.os, "dup", tracking_dup)
+    monkeypatch.setattr(image_generator_module.os, "close", tracking_close)
+
+    def respond(task_dir: Path) -> tuple[dict[str, Any], ...]:
+        nested = task_dir / "one" / "two"
+        nested.mkdir(parents=True)
+        target = nested / "generated.png"
+        target.write_bytes(saved)
+        return (_item(b"invalid fallback", saved_path=str(target)),)
+
+    result = await CodexImageGenerator(FakeRuntime(respond), timeout_seconds=1).generate(
+        "nested safe path"
+    )
+
+    _assert_rgba_png(result, expected_pixel=(8, 9, 10, 255))
+    assert owned_descriptors == set()
+
+
+@pytest.mark.asyncio
 async def test_safe_saved_path_with_invalid_image_does_not_use_base64_fallback() -> None:
     fallback = _image_bytes(color=(11, 12, 13, 255))
 
@@ -360,7 +411,18 @@ async def test_safe_saved_path_with_invalid_image_does_not_use_base64_fallback()
     _assert_public_failure(exc_info)
 
 
-@pytest.mark.parametrize("kind", ["null", "relative", "symlink", "nonregular", "oversize"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "null",
+        "relative",
+        "dot-segment",
+        "empty-segment",
+        "symlink",
+        "nonregular",
+        "oversize",
+    ],
+)
 @pytest.mark.asyncio
 async def test_unsafe_saved_paths_fall_back_to_result(kind: str) -> None:
     fallback = _image_bytes(color=(21, 22, 23, 255))
@@ -372,6 +434,12 @@ async def test_unsafe_saved_paths_fall_back_to_result(kind: str) -> None:
         elif kind == "relative":
             target.write_bytes(_image_bytes(color=(99, 99, 99, 255)))
             saved_path = target.name
+        elif kind == "dot-segment":
+            target.write_bytes(_image_bytes(color=(99, 99, 99, 255)))
+            saved_path = f"{task_dir}/./{target.name}"
+        elif kind == "empty-segment":
+            target.write_bytes(_image_bytes(color=(99, 99, 99, 255)))
+            saved_path = f"{task_dir}//{target.name}"
         elif kind == "symlink":
             real = task_dir / "real.png"
             real.write_bytes(_image_bytes(color=(99, 99, 99, 255)))
@@ -415,9 +483,7 @@ async def test_outside_saved_path_is_never_opened_or_removed(
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     monkeypatch.setattr(image_generator_module.os, "open", guarded_open)
-    runtime = FakeRuntime(
-        lambda _task_dir: (_item(fallback, saved_path=str(outside)),)
-    )
+    runtime = FakeRuntime(lambda _task_dir: (_item(fallback, saved_path=str(outside)),))
 
     result = await CodexImageGenerator(runtime, timeout_seconds=1).generate("outside")
 
@@ -555,7 +621,10 @@ async def test_cancellation_survives_replaced_root_cleanup_failure(
         dir_fd: int | None = None,
     ) -> None:
         real_unlink(path, dir_fd=dir_fd)
-        if dir_fd is None and task_root_holder and Path(path) == task_root_holder[0]:
+        if task_root_holder and (
+            (dir_fd is None and Path(path) == task_root_holder[0])
+            or (dir_fd is not None and path == task_root_holder[0].name)
+        ):
             raise RuntimeError("private cleanup failure")
 
     monkeypatch.setattr(image_generator_module.os, "lstat", tracking_lstat)
@@ -646,22 +715,180 @@ async def test_task_root_permission_changes_do_not_prevent_cleanup(outcome: str)
 
 
 @pytest.mark.asyncio
-async def test_wrong_owner_saved_path_is_never_opened(
+async def test_cleanup_never_recurses_into_swapped_ordinary_directory(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fallback = _image_bytes(color=(41, 42, 43, 255))
-    target_holder: list[Path] = []
+    external_dir = tmp_path / "ordinary-external-directory"
+    external_dir.mkdir()
+    sentinel = external_dir / "EXTERNAL_SENTINEL_1774.txt"
+    sentinel.write_text("never delete this", encoding="utf-8")
+    moved_root = tmp_path / "moved-anchored-root"
+    task_root_holder: list[Path] = []
+    swapped = False
     real_lstat = image_generator_module.os.lstat
-    real_open = image_generator_module.os.open
-    opened: list[Path] = []
+    real_stat = image_generator_module.os.stat
 
-    def wrong_owner_lstat(
+    def swap_entries() -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        task_root = task_root_holder[0]
+        task_root.rename(moved_root)
+        external_dir.rename(task_root)
+
+    def racing_lstat(
         path: os.PathLike[str] | str,
         *,
         dir_fd: int | None = None,
     ) -> os.stat_result:
         result = real_lstat(path, dir_fd=dir_fd)
-        if dir_fd is None and target_holder and Path(path) == target_holder[0]:
+        if (
+            task_root_holder
+            and not swapped
+            and dir_fd is None
+            and Path(path) == task_root_holder[0]
+        ):
+            swap_entries()
+        return result
+
+    def racing_stat(
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        result = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if (
+            task_root_holder
+            and not swapped
+            and dir_fd is not None
+            and path == task_root_holder[0].name
+            and not follow_symlinks
+        ):
+            swap_entries()
+        return result
+
+    monkeypatch.setattr(image_generator_module.os, "lstat", racing_lstat)
+    monkeypatch.setattr(image_generator_module.os, "stat", racing_stat)
+
+    class InvalidRuntime(FakeRuntime):
+        async def run_image_turn(self, **kwargs: Any) -> CompletedTurn:
+            task_dir = kwargs["task_dir"]
+            self.calls.append(kwargs)
+            self.task_dirs.append(task_dir)
+            task_root_holder.append(task_dir)
+            return CompletedTurn("thread-1", "turn-1", ())
+
+    runtime = InvalidRuntime()
+    try:
+        with pytest.raises(CodexTurnFailed) as exc_info:
+            await CodexImageGenerator(runtime, timeout_seconds=1).generate("swap root")
+
+        _assert_public_failure(exc_info)
+        assert swapped
+        replaced_entry = runtime.task_dirs[0]
+        assert (replaced_entry / sentinel.name).read_text(encoding="utf-8") == ("never delete this")
+        assert moved_root.is_dir()
+        assert list(moved_root.iterdir()) == []
+    finally:
+        if task_root_holder and os.path.lexists(task_root_holder[0]):
+            shutil.rmtree(task_root_holder[0])
+
+
+@pytest.mark.asyncio
+async def test_parent_directory_swap_cannot_redirect_saved_path_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    external_parent = tmp_path / "external-generated-parent"
+    external_parent.mkdir()
+    external_file = external_parent / "EXTERNAL_IMAGE_6119.png"
+    external_bytes = _image_bytes(color=(141, 142, 143, 255))
+    external_file.write_bytes(external_bytes)
+    fallback = _image_bytes(color=(151, 152, 153, 255))
+    candidate_holder: list[Path] = []
+    swapped = False
+    external_descriptors: set[int] = set()
+    external_reads = 0
+    real_open = image_generator_module.os.open
+    real_read = image_generator_module.os.read
+
+    def swap_parent(candidate: Path) -> None:
+        nonlocal swapped
+        if swapped:
+            return
+        swapped = True
+        inside_parent = candidate.parent
+        inside_parent.rename(external_parent)
+        inside_parent.symlink_to(external_parent, target_is_directory=True)
+
+    def racing_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if candidate_holder and not swapped:
+            candidate = candidate_holder[0]
+            if (dir_fd is None and Path(path) == candidate) or (
+                dir_fd is not None and path == candidate.parent.name
+            ):
+                swap_parent(candidate)
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        if swapped and (dir_fd is None and Path(path) == candidate_holder[0]):
+            external_descriptors.add(descriptor)
+        return descriptor
+
+    def tracking_read(descriptor: int, count: int) -> bytes:
+        nonlocal external_reads
+        if descriptor in external_descriptors:
+            external_reads += 1
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(image_generator_module.os, "open", racing_open)
+    monkeypatch.setattr(image_generator_module.os, "read", tracking_read)
+
+    def stage_external_parent(task_dir: Path) -> tuple[dict[str, Any], ...]:
+        inside_parent = task_dir / "generated"
+        external_parent.rename(inside_parent)
+        candidate = inside_parent / external_file.name
+        candidate_holder.append(candidate)
+        return (_item(fallback, saved_path=str(candidate)),)
+
+    result = await CodexImageGenerator(
+        FakeRuntime(stage_external_parent), timeout_seconds=1
+    ).generate("parent swap")
+
+    assert swapped
+    assert external_reads == 0
+    _assert_rgba_png(result, expected_pixel=(151, 152, 153, 255))
+    assert external_file.read_bytes() == external_bytes
+
+
+@pytest.mark.asyncio
+async def test_wrong_owner_saved_path_is_never_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallback = _image_bytes(color=(41, 42, 43, 255))
+    target_holder: list[Path] = []
+    real_stat = image_generator_module.os.stat
+    real_open = image_generator_module.os.open
+    opened: list[Path] = []
+
+    def wrong_owner_stat(
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        result = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if target_holder and (
+            (dir_fd is None and Path(path) == target_holder[0])
+            or (dir_fd is not None and path == target_holder[0].name)
+        ):
             values = list(result)
             values[4] = os.getuid() + 1
             return os.stat_result(values)
@@ -674,11 +901,14 @@ async def test_wrong_owner_saved_path_is_never_opened(
         *,
         dir_fd: int | None = None,
     ) -> int:
-        if dir_fd is None and target_holder and Path(path) == target_holder[0]:
-            opened.append(Path(path))
+        if target_holder and (
+            (dir_fd is None and Path(path) == target_holder[0])
+            or (dir_fd is not None and path == target_holder[0].name)
+        ):
+            opened.append(target_holder[0])
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(image_generator_module.os, "lstat", wrong_owner_lstat)
+    monkeypatch.setattr(image_generator_module.os, "stat", wrong_owner_stat)
     monkeypatch.setattr(image_generator_module.os, "open", tracking_open)
 
     def respond(task_dir: Path) -> tuple[dict[str, Any], ...]:
@@ -687,9 +917,7 @@ async def test_wrong_owner_saved_path_is_never_opened(
         target_holder.append(target)
         return (_item(fallback, saved_path=str(target)),)
 
-    result = await CodexImageGenerator(FakeRuntime(respond), timeout_seconds=1).generate(
-        "owner"
-    )
+    result = await CodexImageGenerator(FakeRuntime(respond), timeout_seconds=1).generate("owner")
 
     _assert_rgba_png(result, expected_pixel=(41, 42, 43, 255))
     assert opened == []
@@ -712,8 +940,12 @@ async def test_changed_inode_after_lstat_falls_back_to_result(
         dir_fd: int | None = None,
     ) -> int:
         nonlocal replaced
-        target = Path(path) if dir_fd is None else None
-        if target_holder and target == target_holder[0] and not replaced:
+        target = target_holder[0] if target_holder else None
+        targets_saved_file = target is not None and (
+            (dir_fd is None and Path(path) == target)
+            or (dir_fd is not None and path == target.name)
+        )
+        if targets_saved_file and not replaced:
             replaced = True
             assert target is not None
             old = target.with_suffix(".old")
@@ -757,7 +989,10 @@ async def test_file_metadata_is_rechecked_after_read(
         dir_fd: int | None = None,
     ) -> int:
         descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
-        if dir_fd is None and target_holder and Path(path) == target_holder[0]:
+        if target_holder and (
+            (dir_fd is None and Path(path) == target_holder[0])
+            or (dir_fd is not None and path == target_holder[0].name)
+        ):
             target_descriptors.add(descriptor)
         return descriptor
 
@@ -811,7 +1046,10 @@ async def test_unreadable_saved_path_falls_back_to_result(
         dir_fd: int | None = None,
     ) -> int:
         nonlocal attempts
-        if dir_fd is None and target_holder and Path(path) == target_holder[0]:
+        if target_holder and (
+            (dir_fd is None and Path(path) == target_holder[0])
+            or (dir_fd is not None and path == target_holder[0].name)
+        ):
             attempts += 1
             raise PermissionError("private denied path")
         return real_open(path, flags, mode, dir_fd=dir_fd)
@@ -869,9 +1107,9 @@ async def test_base64_encoded_length_is_bounded_before_decoding(
     )
 
     with pytest.raises(CodexTurnFailed) as exc_info:
-        await CodexImageGenerator(
-            runtime, timeout_seconds=1, max_bytes=max_bytes
-        ).generate("long Base64")
+        await CodexImageGenerator(runtime, timeout_seconds=1, max_bytes=max_bytes).generate(
+            "long Base64"
+        )
 
     _assert_public_failure(exc_info)
     assert not encoded
@@ -916,9 +1154,7 @@ async def test_decoded_base64_size_is_rechecked() -> None:
     )
 
     with pytest.raises(CodexTurnFailed) as exc_info:
-        await CodexImageGenerator(runtime, timeout_seconds=1, max_bytes=64).generate(
-            "decoded size"
-        )
+        await CodexImageGenerator(runtime, timeout_seconds=1, max_bytes=64).generate("decoded size")
 
     _assert_public_failure(exc_info)
 
@@ -941,9 +1177,7 @@ async def test_pillow_decompression_bomb_warning_is_an_error(
     runtime = FakeRuntime(lambda _task_dir: (_item(_image_bytes(size=(2, 1))),))
 
     with pytest.raises(CodexTurnFailed) as exc_info:
-        await CodexImageGenerator(runtime, timeout_seconds=1, max_pixels=100).generate(
-            "bomb"
-        )
+        await CodexImageGenerator(runtime, timeout_seconds=1, max_pixels=100).generate("bomb")
 
     _assert_public_failure(exc_info)
 
@@ -956,9 +1190,7 @@ async def test_explicit_decoded_pixel_limit_is_enforced(
     runtime = FakeRuntime(lambda _task_dir: (_item(_image_bytes(size=(2, 1))),))
 
     with pytest.raises(CodexTurnFailed) as exc_info:
-        await CodexImageGenerator(runtime, timeout_seconds=1, max_pixels=1).generate(
-            "pixels"
-        )
+        await CodexImageGenerator(runtime, timeout_seconds=1, max_pixels=1).generate("pixels")
 
     _assert_public_failure(exc_info)
 
@@ -985,9 +1217,7 @@ async def test_normalized_png_output_must_remain_bounded() -> None:
     runtime = FakeRuntime(lambda _task_dir: (_item(generated),))
 
     with pytest.raises(CodexTurnFailed) as exc_info:
-        await CodexImageGenerator(runtime, timeout_seconds=1, max_bytes=64).generate(
-            "output bound"
-        )
+        await CodexImageGenerator(runtime, timeout_seconds=1, max_bytes=64).generate("output bound")
 
     _assert_public_failure(exc_info)
 
@@ -1032,9 +1262,7 @@ async def test_caller_cancellation_propagates_and_cleans_task_directory() -> Non
             raise AssertionError("unreachable")
 
     runtime = BlockingRuntime()
-    task = asyncio.create_task(
-        CodexImageGenerator(runtime, timeout_seconds=1).generate("cancel")
-    )
+    task = asyncio.create_task(CodexImageGenerator(runtime, timeout_seconds=1).generate("cancel"))
     await runtime.started.wait()
     task.cancel("caller")
 

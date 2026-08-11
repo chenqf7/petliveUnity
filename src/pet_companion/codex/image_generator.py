@@ -5,6 +5,7 @@ import os
 import stat
 import tempfile
 import warnings
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
@@ -26,6 +27,15 @@ _SOURCE_FORMATS = {
 }
 _GENERATED_FORMATS = frozenset(_SOURCE_FORMATS.values())
 _TaskRootIdentity = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _TaskRoot:
+    path: Path
+    name: str
+    parent_fd: int
+    directory_fd: int
+    identity: _TaskRootIdentity
 
 
 class CodexImageGenerator:
@@ -53,23 +63,21 @@ class CodexImageGenerator:
         failed = False
         try:
             normalized_source = self._normalize_source(source, mime_type)
-            task_dir, root_identity = self._create_task_directory()
+            task_root = self._create_task_directory()
             try:
                 local_image: Path | None = None
                 if normalized_source is not None:
-                    local_image = task_dir / "source.png"
-                    local_image.write_bytes(normalized_source)
+                    self._write_source(task_root, normalized_source)
+                    local_image = task_root.path / "source.png"
 
                 turn = await self._runtime.run_image_turn(
                     prompt=prompt,
-                    task_dir=task_dir,
+                    task_dir=task_root.path,
                     local_image=local_image,
                     timeout_seconds=self._timeout_seconds,
                 )
                 image_items = [
-                    item
-                    for item in turn.completed_items
-                    if item.get("type") == "imageGeneration"
+                    item for item in turn.completed_items if item.get("type") == "imageGeneration"
                 ]
                 if len(image_items) != 1:
                     raise ValueError("ambiguous image generation result")
@@ -77,14 +85,12 @@ class CodexImageGenerator:
                 if item.get("status") != "completed":
                     raise ValueError("image generation did not complete")
 
-                generated = self._read_saved_path(
-                    item.get("savedPath"), task_dir, root_identity
-                )
+                generated = self._read_saved_path(item.get("savedPath"), task_root)
                 if generated is None:
                     generated = self._decode_base64(item.get("result"))
                 result = self._normalize_image(generated)
             finally:
-                self._cleanup_task_directory(task_dir, root_identity)
+                self._cleanup_and_close_task_root(task_root)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - public boundary must discard private payloads
@@ -131,59 +137,80 @@ class CodexImageGenerator:
     def _read_saved_path(
         self,
         value: object,
-        task_dir: Path,
-        root_identity: _TaskRootIdentity,
+        task_root: _TaskRoot,
     ) -> bytes | None:
-        descriptor: int | None = None
+        directory_fd: int | None = None
+        file_fd: int | None = None
         try:
-            if not self._task_root_matches(task_dir, root_identity):
+            if not self._task_root_matches(task_root, strict_mode=True):
                 return None
             if not isinstance(value, str) or not value:
                 return None
             candidate = Path(value)
             if not candidate.is_absolute():
                 return None
-            lexical_candidate = Path(os.path.abspath(candidate))
-            lexical_candidate.relative_to(task_dir)
-            candidate_stat = os.lstat(candidate)
-            if stat.S_ISLNK(candidate_stat.st_mode):
+            root_prefix = f"{task_root.path}{os.sep}"
+            if not value.startswith(root_prefix):
                 return None
-            resolved_candidate = candidate.resolve(strict=True)
-            resolved_candidate.relative_to(task_dir)
-            if not self._task_root_matches(task_dir, root_identity):
+            parts = tuple(value[len(root_prefix) :].split(os.sep))
+            if not parts or any(part in {"", ".", ".."} for part in parts):
                 return None
+
+            directory_fd = os.dup(task_root.directory_fd)
+            for part in parts[:-1]:
+                candidate_stat = os.stat(
+                    part,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                if not self._safe_directory_stat(
+                    candidate_stat,
+                    device=task_root.identity[0],
+                ):
+                    return None
+                child_fd = os.open(
+                    part,
+                    self._directory_open_flags(),
+                    dir_fd=directory_fd,
+                )
+                opened_stat = os.fstat(child_fd)
+                if not self._same_directory_metadata(candidate_stat, opened_stat):
+                    self._close_fd(child_fd)
+                    return None
+                self._close_fd(directory_fd)
+                directory_fd = child_fd
+
+            candidate_stat = os.stat(
+                parts[-1],
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
             if not self._safe_file_stat(candidate_stat):
                 return None
 
-            nofollow = getattr(os, "O_NOFOLLOW", None)
-            if nofollow is None:
-                return None
-            flags = (
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | nofollow
-                | getattr(os, "O_NONBLOCK", 0)
+            file_fd = os.open(
+                parts[-1],
+                self._file_open_flags(),
+                dir_fd=directory_fd,
             )
-            descriptor = os.open(resolved_candidate, flags)
-            opened_stat = os.fstat(descriptor)
-            if (
-                not self._same_file_metadata(candidate_stat, opened_stat)
-                or not self._safe_file_stat(opened_stat)
-            ):
+            opened_stat = os.fstat(file_fd)
+            if not self._same_file_metadata(
+                candidate_stat, opened_stat
+            ) or not self._safe_file_stat(opened_stat):
                 return None
 
             chunks: list[bytes] = []
             consumed = 0
             while consumed <= self._max_bytes:
                 chunk = os.read(
-                    descriptor,
+                    file_fd,
                     min(64 * 1024, self._max_bytes + 1 - consumed),
                 )
                 if not chunk:
                     break
                 chunks.append(chunk)
                 consumed += len(chunk)
-            final_stat = os.fstat(descriptor)
+            final_stat = os.fstat(file_fd)
             if (
                 consumed > self._max_bytes
                 or not self._same_file_metadata(opened_stat, final_stat)
@@ -191,32 +218,56 @@ class CodexImageGenerator:
                 or consumed != final_stat.st_size
             ):
                 return None
+            if not self._task_root_matches(task_root, strict_mode=True):
+                return None
             return b"".join(chunks)
         except Exception:  # noqa: BLE001 - an unsafe/unreadable path uses Base64
             return None
         finally:
-            if descriptor is not None:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+            self._close_fd(file_fd)
+            self._close_fd(directory_fd)
 
     @classmethod
-    def _create_task_directory(cls) -> tuple[Path, _TaskRootIdentity]:
+    def _create_task_directory(cls) -> _TaskRoot:
         created = Path(tempfile.mkdtemp(prefix="petlive-codex-image-"))
-        root_stat = os.lstat(created)
-        if (
-            stat.S_ISLNK(root_stat.st_mode)
-            or not stat.S_ISDIR(root_stat.st_mode)
-            or root_stat.st_uid != os.getuid()
-        ):
-            raise ValueError("invalid image task directory")
-        root_identity = cls._task_root_identity(root_stat)
-        task_dir = created.resolve(strict=True)
-        if not cls._task_root_matches(task_dir, root_identity):
-            cls._cleanup_task_directory(created, root_identity)
-            raise ValueError("invalid image task directory")
-        return task_dir, root_identity
+        parent_fd: int | None = None
+        directory_fd: int | None = None
+        try:
+            task_dir = created.resolve(strict=True)
+            parent_fd = os.open(task_dir.parent, cls._directory_open_flags())
+            root_stat = os.stat(
+                task_dir.name,
+                dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+            if not cls._safe_directory_stat(root_stat, device=root_stat.st_dev):
+                raise ValueError("invalid image task directory")
+            directory_fd = os.open(
+                task_dir.name,
+                cls._directory_open_flags(),
+                dir_fd=parent_fd,
+            )
+            opened_stat = os.fstat(directory_fd)
+            if not cls._same_directory_metadata(root_stat, opened_stat):
+                raise ValueError("invalid image task directory")
+            return _TaskRoot(
+                path=task_dir,
+                name=task_dir.name,
+                parent_fd=parent_fd,
+                directory_fd=directory_fd,
+                identity=cls._task_root_identity(opened_stat),
+            )
+        except Exception:
+            cls._close_fd(directory_fd)
+            cls._close_fd(parent_fd)
+            try:
+                tempfile.TemporaryDirectory._rmtree(
+                    created,
+                    ignore_errors=True,
+                )
+            except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+                pass
+            raise
 
     @staticmethod
     def _task_root_identity(root_stat: os.stat_result) -> _TaskRootIdentity:
@@ -230,46 +281,174 @@ class CodexImageGenerator:
     @classmethod
     def _task_root_matches(
         cls,
-        task_dir: Path,
-        expected: _TaskRootIdentity,
+        task_root: _TaskRoot,
+        *,
+        strict_mode: bool,
     ) -> bool:
         try:
-            current = os.lstat(task_dir)
+            opened = os.fstat(task_root.directory_fd)
+            current = os.stat(
+                task_root.name,
+                dir_fd=task_root.parent_fd,
+                follow_symlinks=False,
+            )
         except OSError:
             return False
-        return (
-            not stat.S_ISLNK(current.st_mode)
-            and stat.S_ISDIR(current.st_mode)
-            and current.st_uid == os.getuid()
-            and cls._task_root_identity(current) == expected
-        )
+        if not cls._same_directory_metadata(current, opened):
+            return False
+        current_identity = cls._task_root_identity(opened)
+        if strict_mode:
+            return current_identity == task_root.identity
+        return cls._same_anchored_directory(opened, task_root.identity)
 
     @classmethod
-    def _cleanup_task_directory(
+    def _cleanup_and_close_task_root(
         cls,
-        task_dir: Path,
-        expected: _TaskRootIdentity,
+        task_root: _TaskRoot,
     ) -> None:
         try:
-            current = os.lstat(task_dir)
-        except Exception:  # noqa: BLE001 - cleanup must not replace the caller outcome
-            return
-        if stat.S_ISLNK(current.st_mode):
-            if current.st_uid != os.getuid():
-                return
             try:
-                os.unlink(task_dir)
+                opened = os.fstat(task_root.directory_fd)
+                if cls._same_anchored_directory(opened, task_root.identity):
+                    cls._clear_directory_fd(
+                        task_root.directory_fd,
+                        device=task_root.identity[0],
+                    )
             except Exception:  # noqa: BLE001, S110 - best-effort cleanup
                 pass
+            try:
+                current = os.stat(
+                    task_root.name,
+                    dir_fd=task_root.parent_fd,
+                    follow_symlinks=False,
+                )
+                if stat.S_ISLNK(current.st_mode):
+                    if current.st_uid == os.getuid():
+                        os.unlink(task_root.name, dir_fd=task_root.parent_fd)
+                elif cls._same_anchored_directory(current, task_root.identity):
+                    os.rmdir(task_root.name, dir_fd=task_root.parent_fd)
+            except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+                pass
+        finally:
+            cls._close_fd(task_root.directory_fd)
+            cls._close_fd(task_root.parent_fd)
+
+    @classmethod
+    def _clear_directory_fd(cls, directory_fd: int, *, device: int) -> None:
+        try:
+            opened = os.fstat(directory_fd)
+            if not cls._safe_directory_stat(opened, device=device):
+                return
+            os.fchmod(directory_fd, stat.S_IRWXU)
+            names = os.listdir(directory_fd)
+        except Exception:  # noqa: BLE001 - cleanup must remain best effort
             return
-        if not cls._same_anchored_directory(current, expected):
+        for name in names:
+            if not isinstance(name, str) or name in {"", ".", ".."}:
+                continue
+            try:
+                entry = os.stat(
+                    name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                if stat.S_ISDIR(entry.st_mode):
+                    if not cls._safe_directory_stat(entry, device=device):
+                        continue
+                    os.chmod(
+                        name,
+                        stat.S_IRWXU,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    reopened_entry = os.stat(
+                        name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if not cls._same_anchored_directory(
+                        reopened_entry,
+                        cls._task_root_identity(entry),
+                    ):
+                        continue
+                    child_fd = os.open(
+                        name,
+                        cls._directory_open_flags(),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        child = os.fstat(child_fd)
+                        if not cls._same_directory_metadata(reopened_entry, child):
+                            continue
+                        cls._clear_directory_fd(child_fd, device=device)
+                    finally:
+                        cls._close_fd(child_fd)
+                    current = os.stat(
+                        name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if cls._same_directory_identity(child, current):
+                        os.rmdir(name, dir_fd=directory_fd)
+                else:
+                    os.unlink(name, dir_fd=directory_fd)
+            except Exception:  # noqa: BLE001, S112 - best-effort per entry
+                continue
+
+    @staticmethod
+    def _write_source(task_root: _TaskRoot, source: bytes) -> None:
+        descriptor: int | None = None
+        try:
+            descriptor = os.open(
+                "source.png",
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_CLOEXEC", 0)
+                | CodexImageGenerator._nofollow_flag(),
+                0o600,
+                dir_fd=task_root.directory_fd,
+            )
+            view = memoryview(source)
+            written = 0
+            while written < len(view):
+                count = os.write(descriptor, view[written:])
+                if count <= 0:
+                    raise OSError("source image write failed")
+                written += count
+        finally:
+            CodexImageGenerator._close_fd(descriptor)
+
+    @staticmethod
+    def _nofollow_flag() -> int:
+        value = getattr(os, "O_NOFOLLOW", None)
+        if value is None:
+            raise OSError("no-follow file access is unavailable")
+        return value
+
+    @classmethod
+    def _directory_open_flags(cls) -> int:
+        directory = getattr(os, "O_DIRECTORY", None)
+        if directory is None:
+            raise OSError("directory-only file access is unavailable")
+        return os.O_RDONLY | directory | cls._nofollow_flag() | getattr(os, "O_CLOEXEC", 0)
+
+    @classmethod
+    def _file_open_flags(cls) -> int:
+        return (
+            os.O_RDONLY
+            | cls._nofollow_flag()
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+
+    @staticmethod
+    def _close_fd(descriptor: int | None) -> None:
+        if descriptor is None:
             return
         try:
-            tempfile.TemporaryDirectory._rmtree(
-                task_dir,
-                ignore_errors=True,
-            )
-        except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+            os.close(descriptor)
+        except Exception:  # noqa: BLE001, S110 - close cannot replace caller outcome
             pass
 
     @staticmethod
@@ -283,6 +462,42 @@ class CodexImageGenerator:
             and current.st_uid == expected[2] == os.getuid()
             and stat.S_ISDIR(current.st_mode)
             and stat.S_ISDIR(expected[3])
+        )
+
+    @staticmethod
+    def _safe_directory_stat(
+        directory_stat: os.stat_result,
+        *,
+        device: int,
+    ) -> bool:
+        return (
+            directory_stat.st_dev == device
+            and directory_stat.st_uid == os.getuid()
+            and stat.S_ISDIR(directory_stat.st_mode)
+        )
+
+    @staticmethod
+    def _same_directory_metadata(
+        first: os.stat_result,
+        second: os.stat_result,
+    ) -> bool:
+        return (
+            CodexImageGenerator._same_directory_identity(first, second)
+            and first.st_size == second.st_size
+        )
+
+    @staticmethod
+    def _same_directory_identity(
+        first: os.stat_result,
+        second: os.stat_result,
+    ) -> bool:
+        return (
+            first.st_dev == second.st_dev
+            and first.st_ino == second.st_ino
+            and first.st_uid == second.st_uid
+            and first.st_mode == second.st_mode
+            and stat.S_ISDIR(first.st_mode)
+            and stat.S_ISDIR(second.st_mode)
         )
 
     def _safe_file_stat(self, file_stat: os.stat_result) -> bool:
