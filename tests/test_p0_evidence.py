@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -7,6 +8,8 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
+import time
 from dataclasses import FrozenInstanceError, asdict, fields, is_dataclass
 from importlib import resources
 from pathlib import Path
@@ -19,7 +22,9 @@ from pet_companion import contracts
 from pet_companion.contracts import load_contract_schema
 from pet_companion.validation import p0_evidence
 from pet_companion.validation.p0_evidence import (
+    EDITMODE_SENTINELS,
     EVIDENCE_FORMAT_CHECKER,
+    PLAYMODE_SENTINELS,
     ArtifactRecord,
     BehaviorBakeoffSummary,
     CodexCompatibilitySummary,
@@ -32,13 +37,17 @@ from pet_companion.validation.p0_evidence import (
     IdentityFixtureSummary,
     IdentityPrecheckSummary,
     PytestSummary,
+    RecordedCommandError,
     ReviewPacketSummary,
     RuffSummary,
     UnitySummary,
     WheelSummary,
     create_session,
     record_artifact,
+    run_recorded_command,
+    run_unity_command,
     validate_manifest,
+    verify_unity_xml,
     write_manifest_atomic,
 )
 
@@ -1198,3 +1207,784 @@ def test_complete_manifest_requires_component_artifact_links(case: str) -> None:
 
     with pytest.raises(EvidenceError, match="artifact"):
         validate_manifest(manifest)
+
+
+def _git_repository(path: Path) -> tuple[Path, str]:
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "config", "user.email", "test@example.invalid"], check=True
+    )
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "P0 Test"], check=True)
+    (path / ".gitignore").write_text("Library/\n", encoding="utf-8")
+    (path / "tracked.txt").write_text("clean\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-qm", "initial"], check=True)
+    head = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return path, head
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_records_exact_process_and_merges_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+    monkeypatch.setenv("P0_INHERITED_MARKER", "inherited")
+
+    def parse(stdout: bytes, stderr: bytes) -> DependencySyncSummary:
+        assert stdout == b"inherited:override\n"
+        assert stderr == b""
+        return DependencySyncSummary(kind="dependency_sync", passed=True)
+
+    argv = (
+        sys.executable,
+        "-c",
+        "import os; print(os.environ['P0_INHERITED_MARKER'] + ':' + os.environ['P0_OVERRIDE'])",
+    )
+    record = await run_recorded_command(
+        "sync",
+        argv,
+        repository_root=repository,
+        session_dir=session,
+        parser=parse,
+        records=records,
+        expected_head=head,
+        env_overrides={"P0_OVERRIDE": "override"},
+        timeout_seconds=5,
+    )
+
+    assert record is records[0]
+    assert record.argv == argv
+    assert record.exit_code == 0
+    assert record.status == "passed"
+    assert record.started_at_utc.endswith("Z")
+    assert record.ended_at_utc.endswith("Z")
+    assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_rejects_symlinked_session_directory(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    real_session = tmp_path / "real-session"
+    real_session.mkdir(mode=0o700)
+    linked_session = tmp_path / "linked-session"
+    linked_session.symlink_to(real_session, target_is_directory=True)
+
+    with pytest.raises(EvidenceError, match="session"):
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "raise SystemExit(0)"),
+            repository_root=repository,
+            session_dir=linked_session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            expected_head=head,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_fails_closed_if_raw_spool_cannot_be_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    real_unlink = os.unlink
+
+    def refusing_unlink(path: str | bytes | int, *, dir_fd: int | None = None) -> None:
+        if isinstance(path, (str, bytes)) and os.fsdecode(path).endswith(".spool"):
+            raise PermissionError("simulated refusal")
+        real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(p0_evidence.os, "unlink", refusing_unlink)
+
+    with pytest.raises(EvidenceError, match="spool"):
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "print('ok')"),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            expected_head=head,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_anchors_spools_across_commands_directory_replacement(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    moved = session / "commands-moved"
+    records: list[CommandRecord] = []
+    parsed = False
+    code = (
+        "from pathlib import Path; "
+        f"session=Path({str(session)!r}); "
+        f"(session/'commands').rename(Path({str(moved)!r})); "
+        "(session/'commands').mkdir(); "
+        "print('raw-secret')"
+    )
+
+    def parser(_stdout: bytes, _stderr: bytes) -> DependencySyncSummary:
+        nonlocal parsed
+        parsed = True
+        return DependencySyncSummary(kind="dependency_sync", passed=True)
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            parser=parser,
+            records=records,
+            expected_head=head,
+        )
+
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="unsafe_output")
+    assert parsed is False
+    assert not list(session.rglob("*.spool"))
+    assert all(
+        b"raw-secret" not in path.read_bytes() for path in session.rglob("*") if path.is_file()
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_rejects_spool_path_replacement_without_parsing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+    parsed: list[bytes] = []
+    real_read = p0_evidence._read_spool_tail
+    raced = False
+
+    def racing_read(*args: object) -> bytes:
+        nonlocal raced
+        if not raced:
+            raced = True
+            if len(args) == 1:
+                path = args[0]
+                assert isinstance(path, Path)
+                path.rename(path.with_name(f"{path.name}.moved"))
+                path.write_bytes(b"injected")
+            else:
+                _descriptor, directory_descriptor, name, _expected = args
+                assert isinstance(directory_descriptor, int) and isinstance(name, str)
+                os.rename(
+                    name,
+                    f"{name}.moved",
+                    src_dir_fd=directory_descriptor,
+                    dst_dir_fd=directory_descriptor,
+                )
+                competitor = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=directory_descriptor,
+                )
+                try:
+                    os.write(competitor, b"injected")
+                finally:
+                    os.close(competitor)
+        return real_read(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(p0_evidence, "_read_spool_tail", racing_read)
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "print('raw-secret')"),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda stdout, _stderr: (
+                parsed.append(stdout) or DependencySyncSummary(kind="dependency_sync", passed=True)
+            ),
+            records=records,
+            expected_head=head,
+        )
+
+    assert raced is True
+    assert parsed == []
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="unsafe_output")
+    assert all(
+        b"raw-secret" not in path.read_bytes() for path in session.rglob("*") if path.is_file()
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_records_nonzero_before_raising_and_removes_raw_spools(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+    artifacts: list[ArtifactRecord] = []
+    secret = (
+        f"account=test@example.invalid repository={repository} home={Path.home()} prompt=secret"
+    )
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (
+                sys.executable,
+                "-c",
+                f"import sys; sys.stderr.write({secret!r}); raise SystemExit(7)",
+            ),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=records,
+            artifacts=artifacts,
+            expected_head=head,
+            retain_failure_tail=True,
+            timeout_seconds=5,
+        )
+
+    assert raised.value.record is records[0]
+    assert records[0].exit_code == 7
+    assert records[0].status == "failed"
+    assert records[0].summary == FailureSummary(kind="failure", category="nonzero_exit")
+    assert len(artifacts) == 1 and artifacts[0].kind == "redacted_failure_tail"
+    retained = (session / artifacts[0].path).read_text(encoding="utf-8")
+    assert retained == "failure_category=nonzero_exit\n"
+    assert secret not in retained
+    assert str(repository) not in retained
+    assert str(Path.home()) not in retained
+    assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_writes_complete_failure_tail_after_short_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    artifacts: list[ArtifactRecord] = []
+    expected = b"failure_category=nonzero_exit\n"
+    real_write = os.write
+    short_writes = 0
+
+    def write_short(descriptor: int, payload: bytes) -> int:
+        nonlocal short_writes
+        exact = bytes(payload)
+        if len(exact) > 1 and expected.endswith(exact):
+            short_writes += 1
+            exact = exact[: max(1, len(exact) // 2)]
+        return real_write(descriptor, exact)
+
+    monkeypatch.setattr(p0_evidence.os, "write", write_short)
+
+    with pytest.raises(RecordedCommandError):
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "raise SystemExit(7)"),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=[],
+            artifacts=artifacts,
+            expected_head=head,
+            retain_failure_tail=True,
+            timeout_seconds=5,
+        )
+
+    assert short_writes > 1
+    assert len(artifacts) == 1
+    assert (session / artifacts[0].path).read_bytes() == expected
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_timeout_terminates_child_and_records_timeout(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    marker = tmp_path / "child-finished"
+    records: list[CommandRecord] = []
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (
+                sys.executable,
+                "-c",
+                f"import pathlib,time; time.sleep(1); pathlib.Path({str(marker)!r}).write_text('bad')",
+            ),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=records,
+            expected_head=head,
+            timeout_seconds=0.05,
+        )
+
+    assert raised.value.record is records[0]
+    assert records[0].status == "timed_out"
+    assert records[0].summary == FailureSummary(kind="failure", category="timeout")
+    await asyncio.sleep(1.05)
+    assert not marker.exists()
+    assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["tracked", "untracked", "head"])
+async def test_run_recorded_command_fails_if_repository_changes(
+    tmp_path: Path, change: str
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+    if change == "tracked":
+        code = "from pathlib import Path; Path('tracked.txt').write_text('changed')"
+    elif change == "untracked":
+        code = "from pathlib import Path; Path('new.txt').write_text('new')"
+    else:
+        code = "import subprocess; subprocess.run(['git','commit','--allow-empty','-qm','changed'],check=True)"
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: DependencySyncSummary(
+                kind="dependency_sync", passed=True
+            ),
+            records=records,
+            expected_head=head,
+            timeout_seconds=5,
+        )
+
+    expected = "changed_head" if change == "head" else "dirty_repository"
+    assert raised.value.record is records[0]
+    assert records[0].summary == FailureSummary(kind="failure", category=expected)
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_allows_ignored_unity_cache(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+
+    await run_recorded_command(
+        "sync",
+        (
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path('Library').mkdir(); Path('Library/cache').write_text('ok')",
+        ),
+        repository_root=repository,
+        session_dir=session,
+        parser=lambda _stdout, _stderr: DependencySyncSummary(kind="dependency_sync", passed=True),
+        records=records,
+        expected_head=head,
+        timeout_seconds=5,
+    )
+
+    assert records[0].status == "passed"
+
+
+@pytest.mark.asyncio
+async def test_run_recorded_command_rejects_summary_with_forged_kind_and_extra_fields(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    records: list[CommandRecord] = []
+
+    with pytest.raises(RecordedCommandError) as raised:
+        await run_recorded_command(
+            "sync",
+            (sys.executable, "-c", "raise SystemExit(0)"),
+            repository_root=repository,
+            session_dir=session,
+            parser=lambda _stdout, _stderr: PytestSummary(  # type: ignore[arg-type]
+                kind="dependency_sync",
+                passed=True,
+                tests=999,
+            ),
+            records=records,
+            expected_head=head,
+        )
+
+    assert raised.value.record.summary == FailureSummary(kind="failure", category="invalid_summary")
+
+
+def _unity_xml(required: tuple[str, ...], **overrides: str) -> bytes:
+    total = str(len(required))
+    attributes = {
+        "result": "Passed",
+        "total": total,
+        "passed": total,
+        "failed": "0",
+        "skipped": "0",
+        "inconclusive": "0",
+        **overrides,
+    }
+    root_attributes = " ".join(f'{key}="{value}"' for key, value in attributes.items())
+    cases = "".join(
+        f'<test-case fullname="PetCompanion.Tests.{name}" result="Passed" />' for name in required
+    )
+    return f"<test-run {root_attributes}>{cases}</test-run>".encode()
+
+
+def _nested_unity_xml(required: tuple[str, ...]) -> bytes:
+    total = len(required)
+    split = 2
+
+    def case(name: str) -> str:
+        return f'<test-case fullname="PetCompanion.Tests.{name}" result="Passed" />'
+
+    inner_cases = "".join(case(name) for name in required[:split])
+    outer_cases = "".join(case(name) for name in required[split:])
+    counts = 'result="Passed" total="{}" passed="{}" failed="0" skipped="0" inconclusive="0"'
+    return (
+        f"<test-run {counts.format(total, total)}>"
+        f'<test-suite name="outer" {counts.format(total, total)}>'
+        f'<test-suite name="inner" {counts.format(split, split)}>{inner_cases}</test-suite>'
+        f"{outer_cases}</test-suite></test-run>"
+    ).encode()
+
+
+def test_verify_unity_xml_accepts_fresh_exact_nunit_sentinels(tmp_path: Path) -> None:
+    result = tmp_path / "editmode.xml"
+    not_before_ns = time.time_ns()
+    result.write_bytes(_unity_xml(EDITMODE_SENTINELS))
+
+    counts = verify_unity_xml(result, EDITMODE_SENTINELS, not_before_ns=not_before_ns)
+
+    assert counts.total == len(EDITMODE_SENTINELS)
+    assert counts.passed == counts.total
+    assert counts.failed == counts.skipped == counts.inconclusive == 0
+
+
+def test_verify_unity_xml_accepts_consistent_nested_suite_counts(tmp_path: Path) -> None:
+    result = tmp_path / "editmode.xml"
+    result.write_bytes(_nested_unity_xml(EDITMODE_SENTINELS))
+
+    counts = verify_unity_xml(result, EDITMODE_SENTINELS)
+
+    assert counts.total == len(EDITMODE_SENTINELS)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        ("stale", "stale"),
+        ("duplicate", "exactly once"),
+        ("zero", "nonempty"),
+        ("skipped", "clean pass"),
+        ("inconclusive", "clean pass"),
+        ("malformed", "count"),
+        ("failed-child", "child"),
+        ("failed-suite", "child"),
+        ("malformed-xml", "malformed"),
+    ],
+)
+def test_verify_unity_xml_rejects_invalid_or_stale_evidence(
+    tmp_path: Path, mutation: str, match: str
+) -> None:
+    result = tmp_path / "editmode.xml"
+    required = EDITMODE_SENTINELS
+    xml = _unity_xml(required)
+    threshold = time.time_ns()
+    if mutation == "duplicate":
+        duplicate = f'<test-case fullname="Other.Tests.{required[0]}" result="Passed" />'.encode()
+        xml = xml.replace(b"</test-run>", duplicate + b"</test-run>")
+    elif mutation == "zero":
+        xml = b'<test-run result="Passed" total="0" passed="0" failed="0" skipped="0" inconclusive="0" />'
+    elif mutation == "skipped":
+        xml = _unity_xml(required, passed=str(len(required) - 1), skipped="1")
+    elif mutation == "inconclusive":
+        xml = _unity_xml(required, passed=str(len(required) - 1), inconclusive="1")
+    elif mutation == "malformed":
+        xml = _unity_xml(required, total="1.0")
+    elif mutation == "failed-child":
+        xml = xml.replace(b'result="Passed" />', b'result="Failed" />', 1)
+    elif mutation == "failed-suite":
+        xml = xml.replace(
+            b">",
+            b'><test-suite fullname="PetCompanion.Tests" result="Failed">',
+            1,
+        ).replace(b"</test-run>", b"</test-suite></test-run>")
+    elif mutation == "malformed-xml":
+        xml = b"<test-run"
+    result.write_bytes(xml)
+    if mutation == "stale":
+        old = (threshold - 5_000_000_000) / 1_000_000_000
+        os.utime(result, (old, old))
+    else:
+        threshold = result.stat().st_mtime_ns
+
+    with pytest.raises(EvidenceError, match=match):
+        verify_unity_xml(
+            result, required, not_before_ns=threshold + (1 if mutation == "stale" else 0)
+        )
+
+
+def test_verify_unity_xml_rejects_missing_and_symlinked_results(tmp_path: Path) -> None:
+    target = tmp_path / "real.xml"
+    target.write_bytes(_unity_xml(PLAYMODE_SENTINELS))
+    link = tmp_path / "playmode.xml"
+    link.symlink_to(target)
+
+    with pytest.raises(EvidenceError, match="symlink"):
+        verify_unity_xml(link, PLAYMODE_SENTINELS)
+    with pytest.raises(EvidenceError, match="missing"):
+        verify_unity_xml(tmp_path / "missing.xml", PLAYMODE_SENTINELS)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    [
+        ("malformed", "count"),
+        ("negative", "count"),
+        ("nonclean", "clean pass"),
+        ("count-mismatch", "count"),
+    ],
+)
+def test_verify_unity_xml_rejects_invalid_nested_suite_summaries(
+    tmp_path: Path, mutation: str, match: str
+) -> None:
+    result = tmp_path / "editmode.xml"
+    xml = _nested_unity_xml(EDITMODE_SENTINELS)
+    if mutation == "malformed":
+        xml = xml.replace(b'total="2"', b'total="banana"', 1)
+    elif mutation == "negative":
+        xml = xml.replace(b'total="2"', b'total="-1"', 1)
+    elif mutation == "nonclean":
+        xml = xml.replace(
+            b'name="inner" result="Passed" total="2" passed="2" failed="0"',
+            b'name="inner" result="Passed" total="2" passed="2" failed="1"',
+            1,
+        )
+    else:
+        xml = xml.replace(b'total="2"', b'total="3"', 1).replace(b'passed="2"', b'passed="3"', 1)
+    result.write_bytes(xml)
+
+    with pytest.raises(EvidenceError, match=match):
+        verify_unity_xml(result, EDITMODE_SENTINELS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "nonzero", "timeout", "invalid-xml"])
+async def test_run_unity_command_always_deletes_raw_launcher_log(
+    tmp_path: Path, outcome: str
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    unity_dir = session / "unity"
+    unity_dir.mkdir(parents=True, mode=0o700)
+    xml_path = unity_dir / "editmode.xml"
+    log_path = unity_dir / "editmode.log"
+    payload = _unity_xml(EDITMODE_SENTINELS) if outcome == "success" else b"<broken"
+    exit_code = 3 if outcome == "nonzero" else 0
+    sleep = 1 if outcome == "timeout" else 0
+    code = (
+        "import pathlib,sys,time; "
+        f"pathlib.Path({str(log_path)!r}).write_text('machine-license'); "
+        f"pathlib.Path({str(xml_path)!r}).write_bytes({payload!r}); "
+        f"time.sleep({sleep}); raise SystemExit({exit_code})"
+    )
+    records: list[CommandRecord] = []
+    artifacts: list[ArtifactRecord] = []
+    timeout = 0.05 if outcome == "timeout" else 5
+
+    if outcome == "success":
+        result = await run_unity_command(
+            "editmode",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            result_path=xml_path,
+            log_path=log_path,
+            records=records,
+            artifacts=artifacts,
+            expected_head=head,
+            timeout_seconds=timeout,
+        )
+        assert result.summary.total == len(EDITMODE_SENTINELS)
+        assert artifacts == [record_artifact(session, xml_path, "unity_xml")]
+    else:
+        with pytest.raises(RecordedCommandError):
+            await run_unity_command(
+                "editmode",
+                (sys.executable, "-c", code),
+                repository_root=repository,
+                session_dir=session,
+                result_path=xml_path,
+                log_path=log_path,
+                records=records,
+                artifacts=artifacts,
+                expected_head=head,
+                timeout_seconds=timeout,
+            )
+
+    assert not log_path.exists()
+    assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+async def test_run_unity_command_rejects_symlinked_parent_without_unlinking_outside(
+    tmp_path: Path,
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    session.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    xml_path = outside / "editmode.xml"
+    log_path = outside / "editmode.log"
+    xml_path.write_bytes(b"outside-xml")
+    log_path.write_bytes(b"outside-log")
+    (session / "unity").symlink_to(outside, target_is_directory=True)
+    marker = tmp_path / "launched"
+
+    with pytest.raises(EvidenceError):
+        await run_unity_command(
+            "editmode",
+            (sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"),
+            repository_root=repository,
+            session_dir=session,
+            result_path=session / "unity" / "editmode.xml",
+            log_path=session / "unity" / "editmode.log",
+            records=[],
+            artifacts=[],
+            expected_head=head,
+        )
+
+    assert xml_path.read_bytes() == b"outside-xml"
+    assert log_path.read_bytes() == b"outside-log"
+    assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_run_unity_command_cancellation_removes_partial_xml_and_log(tmp_path: Path) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    unity_dir = session / "unity"
+    unity_dir.mkdir(parents=True, mode=0o700)
+    xml_path = unity_dir / "editmode.xml"
+    log_path = unity_dir / "editmode.log"
+    code = (
+        "import pathlib,time; "
+        f"pathlib.Path({str(xml_path)!r}).write_bytes(b'partial-xml'); "
+        f"pathlib.Path({str(log_path)!r}).write_bytes(b'partial-log'); "
+        "time.sleep(10)"
+    )
+    task = asyncio.create_task(
+        run_unity_command(
+            "editmode",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            result_path=xml_path,
+            log_path=log_path,
+            records=[],
+            artifacts=[],
+            expected_head=head,
+            timeout_seconds=20,
+        )
+    )
+    for _ in range(100):
+        if xml_path.exists() and log_path.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert xml_path.exists() and log_path.exists()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not xml_path.exists()
+    assert not log_path.exists()
+    assert not list(session.rglob("*.spool"))
+
+
+@pytest.mark.asyncio
+async def test_run_unity_command_rejects_public_parent_replacement_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repository, head = _git_repository(tmp_path / "repository")
+    session = tmp_path / "session"
+    unity_dir = session / "unity"
+    unity_dir.mkdir(parents=True, mode=0o700)
+    original_dir = session / "unity-original"
+    xml_path = unity_dir / "editmode.xml"
+    log_path = unity_dir / "editmode.log"
+    original_xml = _unity_xml(EDITMODE_SENTINELS)
+    replacement_xml = _unity_xml((*EDITMODE_SENTINELS, "ReplacementSentinel"))
+    replacement_log = b"replacement-must-survive"
+    code = (
+        "import pathlib; "
+        f"pathlib.Path({str(xml_path)!r}).write_bytes({original_xml!r}); "
+        f"pathlib.Path({str(log_path)!r}).write_bytes(b'original-log')"
+    )
+    records: list[CommandRecord] = []
+    artifacts: list[ArtifactRecord] = []
+    real_run = p0_evidence.run_recorded_command
+    replaced = False
+
+    async def replace_parent_after_validation(*args: object, **kwargs: object) -> CommandRecord:
+        nonlocal replaced
+        record = await real_run(*args, **kwargs)  # type: ignore[arg-type]
+        unity_dir.rename(original_dir)
+        unity_dir.mkdir(mode=0o700)
+        xml_path.write_bytes(replacement_xml)
+        log_path.write_bytes(replacement_log)
+        replaced = True
+        return record
+
+    monkeypatch.setattr(p0_evidence, "run_recorded_command", replace_parent_after_validation)
+
+    with pytest.raises(EvidenceError, match="binding"):
+        await run_unity_command(
+            "editmode",
+            (sys.executable, "-c", code),
+            repository_root=repository,
+            session_dir=session,
+            result_path=xml_path,
+            log_path=log_path,
+            records=records,
+            artifacts=artifacts,
+            expected_head=head,
+            timeout_seconds=5,
+        )
+
+    assert replaced is True
+    assert artifacts == []
+    assert xml_path.read_bytes() == replacement_xml
+    assert log_path.read_bytes() == replacement_log
+    assert not (original_dir / "editmode.xml").exists()
+    assert not (original_dir / "editmode.log").exists()

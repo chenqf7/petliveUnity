@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import stat
 import subprocess
-from dataclasses import dataclass
+import time
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +23,28 @@ from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from pet_companion.contracts import load_contract_schema
 
 EVIDENCE_FORMAT_CHECKER = FormatChecker()
+
+MAX_COMMAND_OUTPUT_BYTES = 64 * 1024
+MAX_UNITY_XML_BYTES = 8 * 1024 * 1024
+EDITMODE_SENTINELS = (
+    "AcceptsSharedValidFixture",
+    "RejectsSharedInvalidFixture",
+    "RejectsUnknownAction",
+    "RejectsNonFiniteNumbersAtTransportBoundary",
+    "RejectsDuplicateProperties",
+)
+PLAYMODE_SENTINELS = (
+    "ValidChunkedUtf8ResponsePlaysPlan",
+    "InvalidAndMalformedResponsesUseOfflineFallback",
+    "OversizedDeclaredAndChunkedResponsesUseOfflineFallback",
+    "DisconnectAndTimeoutUseOfflineFallback",
+    "RedirectDoesNotReachTrapEndpoint",
+    "OverlappingRequestsUseLatestResponseAndFinishesFirstCoroutine",
+    "InvalidPlanFallsBackToIdle",
+    "AutonomousLoopEmitsAValidActionWithoutServer",
+    "AutonomousLoopRoutesSelectionThroughRuntime",
+    "MissingServerReplacesActiveActionWithOfflineIdle",
+)
 
 
 @EVIDENCE_FORMAT_CHECKER.checks("date-time")
@@ -240,6 +266,944 @@ class CommandRecord:
     exit_code: int
     status: CommandStatus
     summary: CommandSummary
+
+
+@dataclass(frozen=True)
+class RepositoryState:
+    commit: str
+    dirty: bool
+
+
+@dataclass(frozen=True)
+class UnityXmlCounts:
+    total: int
+    passed: int
+    failed: int
+    skipped: int
+    inconclusive: int
+
+
+@dataclass(frozen=True)
+class _UnityXmlSnapshot:
+    payload: bytes
+    metadata: os.stat_result
+    sha256: str
+
+
+class RecordedCommandError(EvidenceError):
+    """A command failure whose sanitized record has already been retained."""
+
+    def __init__(
+        self,
+        record: CommandRecord,
+        failure_artifact: ArtifactRecord | None = None,
+    ) -> None:
+        super().__init__(f"recorded command failed: {record.summary.category}")
+        self.record = record
+        self.failure_artifact = failure_artifact
+
+
+type CommandOutputParser = Callable[[bytes, bytes], CommandSummary]
+
+
+_SUMMARY_TYPE_BY_COMMAND: dict[CommandName, type[CommandSummary]] = {
+    "sync": DependencySyncSummary,
+    "pytest": PytestSummary,
+    "ruff_check": RuffSummary,
+    "ruff_format": RuffSummary,
+    "wheel": WheelSummary,
+    "codex_compatibility": CodexCompatibilitySummary,
+    "behavior_bakeoff": BehaviorBakeoffSummary,
+    "identity_fixture": IdentityFixtureSummary,
+    "identity_bakeoff": IdentityBakeoffSummary,
+    "identity_precheck": IdentityPrecheckSummary,
+    "unity_editmode": UnitySummary,
+    "unity_playmode": UnitySummary,
+    "review_packet": ReviewPacketSummary,
+}
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def repository_state(repository_root: Path) -> RepositoryState:
+    """Return the selected repository's commit and non-ignored dirty state."""
+
+    repository = repository_root.resolve(strict=True)
+    try:
+        head = subprocess.run(
+            ["git", "-C", os.fspath(repository), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        status_output = subprocess.run(
+            [
+                "git",
+                "-C",
+                os.fspath(repository),
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=no",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        ).stdout
+        verified_head = subprocess.run(
+            ["git", "-C", os.fspath(repository), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise EvidenceError("cannot inspect repository state") from error
+    if head != verified_head:
+        raise EvidenceError("repository HEAD changed during inspection")
+    if len(head) not in range(40, 65) or any(
+        character not in "0123456789abcdef" for character in head
+    ):
+        raise EvidenceError("repository HEAD is invalid")
+    return RepositoryState(commit=head, dirty=bool(status_output))
+
+
+def _failure_category_for_state(
+    state: RepositoryState,
+    expected_head: str,
+) -> Literal["dirty_repository", "changed_head"] | None:
+    if state.commit != expected_head:
+        return "changed_head"
+    if state.dirty:
+        return "dirty_repository"
+    return None
+
+
+def _validate_command_argv(argv: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(argv, (str, bytes)):
+        raise EvidenceError("command argv must be a nonempty string sequence")
+    exact = tuple(argv)
+    if not exact or any(not isinstance(argument, str) or "\x00" in argument for argument in exact):
+        raise EvidenceError("command argv must be a nonempty string sequence")
+    return exact
+
+
+def _inode_binding(metadata: os.stat_result) -> tuple[int, int]:
+    return (metadata.st_dev, metadata.st_ino)
+
+
+def _entry_metadata(directory_descriptor: int, name: str) -> os.stat_result:
+    try:
+        return os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except OSError as error:
+        raise EvidenceError("anchored evidence entry is missing") from error
+
+
+def _entry_matches(
+    directory_descriptor: int,
+    name: str,
+    expected: tuple[int, int],
+) -> bool:
+    try:
+        metadata = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except OSError:
+        return False
+    return _inode_binding(metadata) == expected
+
+
+def _open_or_create_directory_below(
+    parent_descriptor: int,
+    components: Sequence[str],
+) -> tuple[int, os.stat_result]:
+    try:
+        descriptor = os.dup(parent_descriptor)
+    except OSError as error:
+        raise EvidenceError("cannot anchor evidence parent") from error
+    try:
+        for component in components:
+            try:
+                os.mkdir(component, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise EvidenceError("cannot create anchored evidence parent") from error
+            try:
+                child = os.open(component, _directory_open_flags(), dir_fd=descriptor)
+            except OSError as error:
+                raise EvidenceError("cannot open anchored evidence parent") from error
+            try:
+                child_metadata = os.fstat(child)
+            except OSError as error:
+                os.close(child)
+                raise EvidenceError("cannot inspect anchored evidence parent") from error
+            if not stat.S_ISDIR(child_metadata.st_mode):
+                os.close(child)
+                raise EvidenceError("anchored evidence parent must be a directory")
+            previous_descriptor = descriptor
+            descriptor = child
+            try:
+                os.close(previous_descriptor)
+            except OSError as error:
+                raise EvidenceError("cannot release anchored evidence parent") from error
+        try:
+            return descriptor, os.fstat(descriptor)
+        except OSError as error:
+            raise EvidenceError("cannot inspect anchored evidence parent") from error
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _create_private_spool(
+    directory_descriptor: int,
+    prefix: str,
+) -> tuple[int, str, tuple[int, int]]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(16):
+        name = f".{prefix}.{uuid4().hex}.spool"
+        try:
+            descriptor = os.open(name, flags, 0o600, dir_fd=directory_descriptor)
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise EvidenceError("cannot create private command spool") from error
+        try:
+            os.fchmod(descriptor, 0o600)
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise EvidenceError("command spool must be a regular file")
+            return descriptor, name, _inode_binding(metadata)
+        except BaseException:
+            os.close(descriptor)
+            try:
+                os.unlink(name, dir_fd=directory_descriptor)
+            except OSError:
+                pass
+            raise
+    raise EvidenceError("cannot allocate private command spool")
+
+
+def _read_spool_tail(
+    descriptor: int,
+    directory_descriptor: int,
+    name: str,
+    expected: tuple[int, int],
+) -> bytes:
+    try:
+        opened_before = os.fstat(descriptor)
+        entry_before = _entry_metadata(directory_descriptor, name)
+        if (
+            not stat.S_ISREG(opened_before.st_mode)
+            or _inode_binding(opened_before) != expected
+            or _inode_binding(entry_before) != expected
+        ):
+            raise EvidenceError("command spool binding changed")
+        offset = max(0, opened_before.st_size - MAX_COMMAND_OUTPUT_BYTES)
+        os.lseek(descriptor, offset, os.SEEK_SET)
+        payload = os.read(descriptor, MAX_COMMAND_OUTPUT_BYTES)
+        opened_after = os.fstat(descriptor)
+        entry_after = _entry_metadata(directory_descriptor, name)
+    except EvidenceError:
+        raise
+    except OSError as error:
+        raise EvidenceError("cannot read bounded command output") from error
+    if (
+        _file_binding(opened_before) != _file_binding(opened_after)
+        or _inode_binding(entry_after) != expected
+    ):
+        raise EvidenceError("command spool binding changed")
+    return payload
+
+
+def _erase_and_unlink_spool(
+    descriptor: int,
+    directory_descriptor: int,
+    name: str,
+    expected: tuple[int, int],
+) -> OSError | EvidenceError | None:
+    first_error: OSError | EvidenceError | None = None
+    try:
+        os.ftruncate(descriptor, 0)
+        os.fsync(descriptor)
+    except OSError as error:
+        first_error = error
+    try:
+        if not _entry_matches(directory_descriptor, name, expected):
+            raise EvidenceError("command spool binding changed before deletion")
+        os.unlink(name, dir_fd=directory_descriptor)
+    except (OSError, EvidenceError) as error:
+        first_error = first_error or error
+    try:
+        os.close(descriptor)
+    except OSError as error:
+        first_error = first_error or error
+    return first_error
+
+
+def _write_all(descriptor: int, payload: bytes) -> None:
+    remaining = memoryview(payload)
+    while remaining:
+        written = os.write(descriptor, remaining)
+        if written <= 0:
+            raise OSError("write made no progress")
+        remaining = remaining[written:]
+
+
+def _validate_summary(name: CommandName, summary: CommandSummary, repository_root: Path) -> None:
+    if type(summary) is not _SUMMARY_TYPE_BY_COMMAND[name]:
+        raise EvidenceError("command parser returned an invalid summary")
+    if summary.kind != _SUMMARY_KIND_BY_COMMAND[name]:
+        raise EvidenceError("command parser returned the wrong summary kind")
+    sensitive_prefixes = {
+        os.fspath(repository_root.resolve(strict=True)),
+        os.fspath(Path.home().resolve(strict=True)),
+    }
+    for field in fields(summary):
+        value = getattr(summary, field.name)
+        if type(value) not in {str, int, bool}:
+            raise EvidenceError("command summary fields must be whitelisted scalars")
+        if isinstance(value, str):
+            if len(value.encode("utf-8")) > 256 or any(
+                character in value for character in "\r\n\x00"
+            ):
+                raise EvidenceError("command summary string is not bounded")
+            if any(prefix and prefix in value for prefix in sensitive_prefixes):
+                raise EvidenceError("command summary contains a sensitive path")
+
+
+def _write_failure_tail(
+    session_dir: Path,
+    session_descriptor: int,
+    commands_descriptor: int,
+    commands_binding: tuple[int, int],
+    name: CommandName,
+    category: str,
+) -> ArtifactRecord:
+    if not _entry_matches(session_descriptor, "commands", commands_binding):
+        raise EvidenceError("command directory binding changed")
+    commands_dir = session_dir / "commands"
+    tail_path = commands_dir / f"{name}.failure.txt"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(tail_path.name, flags, 0o600, dir_fd=commands_descriptor)
+        try:
+            os.fchmod(descriptor, 0o600)
+            _write_all(descriptor, f"failure_category={category}\n".encode("ascii"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise EvidenceError("cannot retain redacted command failure") from error
+    return record_artifact(session_dir, tail_path, "redacted_failure_tail")
+
+
+async def run_recorded_command(
+    name: CommandName,
+    argv: Sequence[str],
+    *,
+    repository_root: Path,
+    session_dir: Path,
+    parser: CommandOutputParser,
+    records: list[CommandRecord],
+    artifacts: list[ArtifactRecord] | None = None,
+    expected_head: str | None = None,
+    timeout_seconds: float = 300.0,
+    env_overrides: Mapping[str, str] | None = None,
+    retain_failure_tail: bool = False,
+) -> CommandRecord:
+    """Run one argv command and retain only a strict parsed evidence record."""
+
+    if name not in COMMAND_ORDER:
+        raise EvidenceError("unknown command name")
+    exact_argv = _validate_command_argv(argv)
+    if timeout_seconds <= 0:
+        raise EvidenceError("command timeout must be positive")
+    if retain_failure_tail and artifacts is None:
+        raise EvidenceError("retained command failures require artifact registration")
+    session_descriptor, session, _ = _open_session_directory(session_dir)
+    commands_descriptor: int | None = None
+    commands_binding: tuple[int, int] | None = None
+    stdout_spool: tuple[int, str, tuple[int, int]] | None = None
+    stderr_spool: tuple[int, str, tuple[int, int]] | None = None
+    process: asyncio.subprocess.Process | None = None
+    return_code = 127
+    timed_out = False
+    output_error: EvidenceError | None = None
+    cancelled = False
+    stdout = b""
+    stderr = b""
+    environment = os.environ.copy()
+    try:
+        commands_descriptor, commands_metadata = _open_or_create_directory_below(
+            session_descriptor, ("commands",)
+        )
+        commands_binding = _inode_binding(commands_metadata)
+        started_at = _utc_timestamp()
+        before = repository_state(repository_root)
+        bound_head = expected_head or before.commit
+
+        def fail(
+            category: Literal[
+                "nonzero_exit",
+                "timeout",
+                "dirty_repository",
+                "changed_head",
+                "unsafe_output",
+                "invalid_summary",
+            ],
+            exit_code: int,
+            *,
+            status: Literal["failed", "timed_out"] = "failed",
+        ) -> RecordedCommandError:
+            record = CommandRecord(
+                name=name,
+                argv=exact_argv,
+                started_at_utc=started_at,
+                ended_at_utc=_utc_timestamp(),
+                exit_code=exit_code if exit_code != 0 else 1,
+                status=status,
+                summary=FailureSummary(kind="failure", category=category),
+            )
+            records.append(record)
+            failure_artifact = None
+            if retain_failure_tail:
+                assert commands_descriptor is not None and commands_binding is not None
+                failure_artifact = _write_failure_tail(
+                    session,
+                    session_descriptor,
+                    commands_descriptor,
+                    commands_binding,
+                    name,
+                    category,
+                )
+                if artifacts is not None:
+                    artifacts.append(failure_artifact)
+            return RecordedCommandError(record, failure_artifact)
+
+        before_category = _failure_category_for_state(before, bound_head)
+        if before_category is not None:
+            raise fail(before_category, 1)
+        if env_overrides:
+            if any(
+                not isinstance(key, str)
+                or not isinstance(value, str)
+                or not key
+                or "=" in key
+                or "\x00" in key
+                or "\x00" in value
+                for key, value in env_overrides.items()
+            ):
+                raise EvidenceError("command environment overrides are invalid")
+            environment.update(env_overrides)
+
+        stdout_spool = _create_private_spool(commands_descriptor, f"{name}.stdout")
+        stderr_spool = _create_private_spool(commands_descriptor, f"{name}.stderr")
+        with (
+            os.fdopen(os.dup(stdout_spool[0]), "wb", closefd=True) as stdout_handle,
+            os.fdopen(os.dup(stderr_spool[0]), "wb", closefd=True) as stderr_handle,
+        ):
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *exact_argv,
+                    cwd=os.fspath(repository_root.resolve(strict=True)),
+                    env=environment,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=timeout_seconds)
+                except TimeoutError:
+                    timed_out = True
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5)
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
+                return_code = process.returncode if process.returncode is not None else 127
+            except asyncio.CancelledError:
+                cancelled = True
+                if process is not None and process.returncode is None:
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5)
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
+                raise
+            except OSError:
+                return_code = 127
+            finally:
+                stdout_handle.flush()
+                stderr_handle.flush()
+        if not _entry_matches(session_descriptor, "commands", commands_binding):
+            output_error = EvidenceError("command directory binding changed")
+        else:
+            try:
+                stdout = _read_spool_tail(
+                    stdout_spool[0], commands_descriptor, stdout_spool[1], stdout_spool[2]
+                )
+                stderr = _read_spool_tail(
+                    stderr_spool[0], commands_descriptor, stderr_spool[1], stderr_spool[2]
+                )
+            except EvidenceError as error:
+                output_error = error
+
+        after = repository_state(repository_root)
+        after_category = _failure_category_for_state(after, bound_head)
+        if after_category is not None:
+            raise fail(after_category, return_code)
+        if output_error is not None:
+            raise fail("unsafe_output", return_code)
+        if timed_out:
+            raise fail("timeout", return_code, status="timed_out")
+        if return_code != 0:
+            raise fail("nonzero_exit", return_code)
+        try:
+            summary = parser(stdout, stderr)
+            _validate_summary(name, summary, repository_root)
+        except Exception as error:
+            raise fail("invalid_summary", return_code) from error
+        record = CommandRecord(
+            name=name,
+            argv=exact_argv,
+            started_at_utc=started_at,
+            ended_at_utc=_utc_timestamp(),
+            exit_code=return_code,
+            status="passed",
+            summary=summary,
+        )
+        records.append(record)
+        return record
+    finally:
+        cleanup_error: OSError | EvidenceError | None = None
+        if commands_descriptor is not None:
+            for spool in (stdout_spool, stderr_spool):
+                if spool is not None:
+                    error = _erase_and_unlink_spool(
+                        spool[0], commands_descriptor, spool[1], spool[2]
+                    )
+                    cleanup_error = cleanup_error or error
+            try:
+                os.close(commands_descriptor)
+            except OSError as error:
+                cleanup_error = cleanup_error or error
+        try:
+            os.close(session_descriptor)
+        except OSError as error:
+            cleanup_error = cleanup_error or error
+        if cleanup_error is not None and output_error is None and not cancelled:
+            raise EvidenceError("cannot delete raw command spool") from cleanup_error
+
+
+def _read_unity_xml(path: Path, not_before_ns: int | None) -> bytes:
+    try:
+        public_before = path.lstat()
+    except FileNotFoundError as error:
+        raise EvidenceError("Unity XML is missing") from error
+    except OSError as error:
+        raise EvidenceError("cannot inspect Unity XML") from error
+    if stat.S_ISLNK(public_before.st_mode):
+        raise EvidenceError("Unity XML must not be a symlink")
+    if not stat.S_ISREG(public_before.st_mode):
+        raise EvidenceError("Unity XML must be a regular file")
+    if not_before_ns is not None and public_before.st_mtime_ns < not_before_ns:
+        raise EvidenceError("Unity XML is stale")
+    if public_before.st_size <= 0 or public_before.st_size > MAX_UNITY_XML_BYTES:
+        raise EvidenceError("Unity XML size is invalid")
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+        try:
+            opened_before = os.fstat(descriptor)
+            if _file_binding(opened_before) != _file_binding(public_before):
+                raise EvidenceError("Unity XML binding changed before parsing")
+            chunks: list[bytes] = []
+            remaining = MAX_UNITY_XML_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            opened_after = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        public_after = path.lstat()
+    except EvidenceError:
+        raise
+    except OSError as error:
+        raise EvidenceError("cannot read Unity XML safely") from error
+    payload = b"".join(chunks)
+    if (
+        len(payload) > MAX_UNITY_XML_BYTES
+        or _file_binding(opened_before) != _file_binding(opened_after)
+        or _file_binding(opened_after) != _file_binding(public_after)
+    ):
+        raise EvidenceError("Unity XML changed while being read")
+    return payload
+
+
+def _read_unity_xml_at(
+    directory_descriptor: int,
+    name: str,
+    not_before_ns: int | None,
+) -> _UnityXmlSnapshot:
+    try:
+        public_before = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise EvidenceError("Unity XML is missing") from error
+    except OSError as error:
+        raise EvidenceError("cannot inspect Unity XML") from error
+    if stat.S_ISLNK(public_before.st_mode):
+        raise EvidenceError("Unity XML must not be a symlink")
+    if not stat.S_ISREG(public_before.st_mode):
+        raise EvidenceError("Unity XML must be a regular file")
+    if not_before_ns is not None and public_before.st_mtime_ns < not_before_ns:
+        raise EvidenceError("Unity XML is stale")
+    if public_before.st_size <= 0 or public_before.st_size > MAX_UNITY_XML_BYTES:
+        raise EvidenceError("Unity XML size is invalid")
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(name, flags, dir_fd=directory_descriptor)
+        try:
+            opened_before = os.fstat(descriptor)
+            if _file_binding(opened_before) != _file_binding(public_before):
+                raise EvidenceError("Unity XML binding changed before parsing")
+            chunks: list[bytes] = []
+            digest = hashlib.sha256()
+            remaining = MAX_UNITY_XML_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+            opened_after = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        public_after = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+    except EvidenceError:
+        raise
+    except OSError as error:
+        raise EvidenceError("cannot read Unity XML safely") from error
+    payload = b"".join(chunks)
+    if (
+        len(payload) > MAX_UNITY_XML_BYTES
+        or _file_binding(opened_before) != _file_binding(opened_after)
+        or _file_binding(opened_after) != _file_binding(public_after)
+    ):
+        raise EvidenceError("Unity XML changed while being read")
+    return _UnityXmlSnapshot(
+        payload=payload,
+        metadata=opened_after,
+        sha256=digest.hexdigest(),
+    )
+
+
+def _unity_snapshot_binding(metadata: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_mode,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _require_unity_artifact_binding(
+    session_dir: Path,
+    session_descriptor: int,
+    session_metadata: os.stat_result,
+    parent_components: tuple[str, ...],
+    parent_binding: tuple[int, int],
+    artifact_name: str,
+    artifact_metadata: os.stat_result,
+) -> None:
+    if not _session_path_matches_descriptor(session_dir, session_metadata):
+        raise EvidenceError("Unity artifact session binding changed")
+    try:
+        parent_descriptor = os.dup(session_descriptor)
+    except OSError as error:
+        raise EvidenceError("cannot revalidate Unity artifact binding") from error
+    artifact_descriptor: int | None = None
+    try:
+        for component in parent_components:
+            child_descriptor = os.open(
+                component,
+                _directory_open_flags(),
+                dir_fd=parent_descriptor,
+            )
+            previous_descriptor = parent_descriptor
+            parent_descriptor = child_descriptor
+            os.close(previous_descriptor)
+        current_parent = os.fstat(parent_descriptor)
+        if _inode_binding(current_parent) != parent_binding:
+            raise EvidenceError("Unity artifact parent binding changed")
+        artifact_descriptor = os.open(
+            artifact_name,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=parent_descriptor,
+        )
+        current_artifact = os.fstat(artifact_descriptor)
+        if not stat.S_ISREG(current_artifact.st_mode) or _unity_snapshot_binding(
+            current_artifact
+        ) != _unity_snapshot_binding(artifact_metadata):
+            raise EvidenceError("Unity artifact file binding changed")
+    except EvidenceError:
+        raise
+    except OSError as error:
+        raise EvidenceError("cannot revalidate Unity artifact binding") from error
+    finally:
+        if artifact_descriptor is not None:
+            os.close(artifact_descriptor)
+        os.close(parent_descriptor)
+    if not _session_path_matches_descriptor(session_dir, session_metadata):
+        raise EvidenceError("Unity artifact session binding changed")
+
+
+def _unity_count(root: ET.Element, name: str) -> int:
+    raw = root.get(name)
+    if raw is None or not raw.isascii() or not raw.isdecimal():
+        raise EvidenceError("Unity XML count is malformed")
+    return int(raw)
+
+
+def _validate_nunit_counts(
+    container: ET.Element,
+    *,
+    label: str,
+    enforce_cardinality: bool = True,
+) -> tuple[UnityXmlCounts, list[ET.Element]]:
+    if container.get("result") != "Passed":
+        raise EvidenceError(f"Unity XML {label} must report Passed")
+    counts = UnityXmlCounts(
+        total=_unity_count(container, "total"),
+        passed=_unity_count(container, "passed"),
+        failed=_unity_count(container, "failed"),
+        skipped=_unity_count(container, "skipped"),
+        inconclusive=_unity_count(container, "inconclusive"),
+    )
+    if (
+        counts.passed != counts.total
+        or counts.failed != 0
+        or counts.skipped != 0
+        or counts.inconclusive != 0
+    ):
+        raise EvidenceError(f"Unity XML {label} must report a clean pass")
+
+    cases = list(container.iter("test-case"))
+    actual = {"Passed": 0, "Failed": 0, "Skipped": 0, "Inconclusive": 0}
+    for case in cases:
+        result = case.get("result")
+        if result not in actual:
+            raise EvidenceError("Unity XML contains an invalid child test result")
+        actual[result] += 1
+    if any(actual[result] for result in ("Failed", "Skipped", "Inconclusive")):
+        raise EvidenceError("Unity XML contains a non-passing child test")
+    if enforce_cardinality and (
+        counts.total != len(cases)
+        or counts.passed != actual["Passed"]
+        or counts.failed != actual["Failed"]
+        or counts.skipped != actual["Skipped"]
+        or counts.inconclusive != actual["Inconclusive"]
+    ):
+        raise EvidenceError(f"Unity XML {label} count does not match descendant tests")
+    return counts, cases
+
+
+def verify_unity_xml(
+    path: Path,
+    required_tests: Sequence[str],
+    *,
+    not_before_ns: int | None = None,
+) -> UnityXmlCounts:
+    """Validate a fresh NUnit result and exact required final method names."""
+
+    required = tuple(required_tests)
+    if not required or len(required) != len(set(required)):
+        raise EvidenceError("required Unity sentinels must be nonempty and unique")
+    payload = _read_unity_xml(path, not_before_ns)
+    return _verify_unity_xml_payload(payload, required)
+
+
+def _verify_unity_xml_payload(
+    payload: bytes,
+    required: tuple[str, ...],
+) -> UnityXmlCounts:
+    if b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper():
+        raise EvidenceError("Unity XML declarations are unsafe")
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError as error:
+        raise EvidenceError("Unity XML is malformed") from error
+    if root.tag != "test-run" or root.get("result") != "Passed":
+        raise EvidenceError("Unity XML root must report Passed")
+    counts, cases = _validate_nunit_counts(root, label="root", enforce_cardinality=False)
+    if counts.total <= 0:
+        raise EvidenceError("Unity XML must contain a nonempty test run")
+    for suite in root.iter("test-suite"):
+        _validate_nunit_counts(suite, label="child test-suite")
+    final_components = [
+        full_name.rsplit(".", 1)[-1]
+        for case in cases
+        if isinstance(full_name := case.get("fullname"), str) and full_name
+    ]
+    for sentinel in required:
+        if final_components.count(sentinel) != 1:
+            raise EvidenceError("each required Unity sentinel must appear exactly once")
+    if counts.total != len(cases):
+        raise EvidenceError("Unity XML root count does not match descendant tests")
+    return counts
+
+
+async def run_unity_command(
+    mode: Literal["editmode", "playmode"],
+    argv: Sequence[str],
+    *,
+    repository_root: Path,
+    session_dir: Path,
+    result_path: Path,
+    log_path: Path,
+    records: list[CommandRecord],
+    artifacts: list[ArtifactRecord],
+    expected_head: str | None = None,
+    timeout_seconds: float = 900.0,
+    env_overrides: Mapping[str, str] | None = None,
+    retain_failure_tail: bool = False,
+) -> CommandRecord:
+    """Run one native Unity lane, retaining only verified XML and parsed counts."""
+
+    if mode == "editmode":
+        name: CommandName = "unity_editmode"
+        required = EDITMODE_SENTINELS
+    elif mode == "playmode":
+        name = "unity_playmode"
+        required = PLAYMODE_SENTINELS
+    else:
+        raise EvidenceError("Unity mode is invalid")
+    result_components = _artifact_relative_components(session_dir, result_path)
+    log_components = _artifact_relative_components(session_dir, log_path)
+    if result_components[:-1] != log_components[:-1] or result_components[-1] == log_components[-1]:
+        raise EvidenceError("Unity outputs must use one anchored parent and distinct names")
+    session_descriptor, _, session_metadata = _open_session_directory(session_dir)
+    unity_descriptor: int | None = None
+    unity_binding: tuple[int, int] | None = None
+    verified_snapshot: _UnityXmlSnapshot | None = None
+    verified_artifact: ArtifactRecord | None = None
+    succeeded = False
+    cancelled = False
+    try:
+        unity_descriptor, unity_metadata = _open_or_create_directory_below(
+            session_descriptor, result_components[:-1]
+        )
+        unity_binding = _inode_binding(unity_metadata)
+        for stale_name in (result_components[-1], log_components[-1]):
+            try:
+                os.unlink(stale_name, dir_fd=unity_descriptor)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise EvidenceError("cannot remove stale Unity output") from error
+        not_before_ns = time.time_ns()
+
+        def parse(_stdout: bytes, _stderr: bytes) -> UnitySummary:
+            nonlocal verified_artifact, verified_snapshot
+            assert unity_descriptor is not None and unity_binding is not None
+            snapshot = _read_unity_xml_at(
+                unity_descriptor,
+                result_components[-1],
+                not_before_ns,
+            )
+            counts = _verify_unity_xml_payload(snapshot.payload, required)
+            _require_unity_artifact_binding(
+                session_dir,
+                session_descriptor,
+                session_metadata,
+                result_components[:-1],
+                unity_binding,
+                result_components[-1],
+                snapshot.metadata,
+            )
+            verified_snapshot = snapshot
+            verified_artifact = ArtifactRecord(
+                path="/".join(result_components),
+                kind="unity_xml",
+                bytes=len(snapshot.payload),
+                sha256=snapshot.sha256,
+            )
+            return UnitySummary(
+                kind="unity",
+                mode=mode,
+                total=counts.total,
+                passed=counts.passed,
+                failed=counts.failed,
+                skipped=counts.skipped,
+                inconclusive=counts.inconclusive,
+            )
+
+        record = await run_recorded_command(
+            name,
+            argv,
+            repository_root=repository_root,
+            session_dir=session_dir,
+            parser=parse,
+            records=records,
+            artifacts=artifacts,
+            expected_head=expected_head,
+            timeout_seconds=timeout_seconds,
+            env_overrides=env_overrides,
+            retain_failure_tail=retain_failure_tail,
+        )
+        if verified_snapshot is None or verified_artifact is None or unity_binding is None:
+            raise EvidenceError("Unity artifact snapshot is missing")
+        _require_unity_artifact_binding(
+            session_dir,
+            session_descriptor,
+            session_metadata,
+            result_components[:-1],
+            unity_binding,
+            result_components[-1],
+            verified_snapshot.metadata,
+        )
+        artifacts.append(verified_artifact)
+        succeeded = True
+        return record
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    finally:
+        cleanup_error: OSError | None = None
+        if unity_descriptor is not None:
+            cleanup_names = [log_components[-1]]
+            if not succeeded:
+                cleanup_names.append(result_components[-1])
+            for cleanup_name in cleanup_names:
+                try:
+                    os.unlink(cleanup_name, dir_fd=unity_descriptor)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    cleanup_error = cleanup_error or error
+            try:
+                os.close(unity_descriptor)
+            except OSError as error:
+                cleanup_error = cleanup_error or error
+        try:
+            os.close(session_descriptor)
+        except OSError as error:
+            cleanup_error = cleanup_error or error
+        if cleanup_error is not None and not cancelled:
+            raise EvidenceError("cannot delete raw Unity output") from cleanup_error
 
 
 def _new_session_id() -> str:
