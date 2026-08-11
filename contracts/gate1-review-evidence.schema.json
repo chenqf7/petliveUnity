@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pet-companion.local/contracts/gate1-review-evidence.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "review_session_id",
+    "phase_status",
+    "created_at_utc",
+    "engineering_evidence",
+    "review_inputs",
+    "canonical_scores",
+    "final_verifier",
+    "artifacts",
+    "human_review_provenance"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "review_session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "phase_status": {
+      "type": "string",
+      "enum": ["gate1_passed_provenance_unverified", "gate1_failed"]
+    },
+    "created_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+    "engineering_evidence": {"$ref": "#/$defs/engineeringEvidence"},
+    "review_inputs": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/reviewInput"}
+    },
+    "canonical_scores": {
+      "allOf": [
+        {"$ref": "#/$defs/artifact"},
+        {
+          "properties": {
+            "path": {"pattern": "(^|/)identity-scores\\.csv$"},
+            "kind": {"const": "canonical_scores"}
+          }
+        }
+      ]
+    },
+    "final_verifier": {"$ref": "#/$defs/finalVerifier"},
+    "artifacts": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/artifact"},
+      "allOf": [
+        {
+          "contains": {"properties": {"kind": {"const": "raw_review"}}},
+          "minContains": 3,
+          "maxContains": 3
+        },
+        {
+          "contains": {"properties": {"kind": {"const": "canonical_scores"}}},
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"kind": {"const": "final_verifier_output"}}},
+          "minContains": 1,
+          "maxContains": 1
+        }
+      ]
+    },
+    "human_review_provenance": {"const": "unverified"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "phase_status": {"const": "gate1_passed_provenance_unverified"},
+        "final_verifier": {
+          "allOf": [
+            {"$ref": "#/$defs/finalVerifier"},
+            {
+              "properties": {
+                "exit_code": {"const": 0},
+                "passes": {"type": "integer", "minimum": 12, "maximum": 15}
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "phase_status": {"const": "gate1_failed"},
+        "final_verifier": {
+          "allOf": [
+            {"$ref": "#/$defs/finalVerifier"},
+            {
+              "properties": {
+                "exit_code": {"const": 1},
+                "passes": {"type": "integer", "minimum": 0, "maximum": 11}
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-([0-2][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$"
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "relativePosixPath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)(?!.*\\\\)[^/\\u0000]+(?:/[^/\\u0000]+)*$"
+    },
+    "engineeringEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "commit", "manifest_sha256"],
+      "properties": {
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "manifest_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "reviewInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewer_id_digest", "path", "bytes", "sha256"],
+      "properties": {
+        "reviewer_id_digest": {"$ref": "#/$defs/sha256"},
+        "path": {"$ref": "#/$defs/relativePosixPath"},
+        "bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "bytes", "sha256"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relativePosixPath"},
+        "kind": {
+          "type": "string",
+          "enum": ["raw_review", "canonical_scores", "final_verifier_output"]
+        },
+        "bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "finalVerifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "argv",
+        "started_at_utc",
+        "ended_at_utc",
+        "exit_code",
+        "runs",
+        "reviewers",
+        "rows",
+        "passes",
+        "source_sha256"
+      ],
+      "properties": {
+        "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "started_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "ended_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "exit_code": {"type": "integer", "enum": [0, 1]},
+        "runs": {"const": 5},
+        "reviewers": {"const": 3},
+        "rows": {"const": 15},
+        "passes": {"type": "integer", "minimum": 0, "maximum": 15},
+        "source_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

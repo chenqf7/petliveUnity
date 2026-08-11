@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pet-companion.local/contracts/product-proof-evidence.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "proof_session_id",
+    "phase_status",
+    "created_at_utc",
+    "engineering_evidence",
+    "gate1_evidence",
+    "authorization",
+    "owner_review",
+    "private_identity",
+    "unity",
+    "recording",
+    "artifacts",
+    "owner_final_confirmation"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "proof_session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "phase_status": {
+      "type": "string",
+      "enum": ["waiting_for_owner_media", "complete_waiting_for_owner_confirmation"]
+    },
+    "created_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+    "engineering_evidence": {"$ref": "#/$defs/engineeringEvidence"},
+    "gate1_evidence": {
+      "oneOf": [{"$ref": "#/$defs/gate1Evidence"}, {"type": "null"}]
+    },
+    "authorization": {
+      "oneOf": [{"$ref": "#/$defs/authorization"}, {"type": "null"}]
+    },
+    "owner_review": {
+      "oneOf": [{"$ref": "#/$defs/ownerReview"}, {"type": "null"}]
+    },
+    "private_identity": {
+      "oneOf": [{"$ref": "#/$defs/privateIdentity"}, {"type": "null"}]
+    },
+    "unity": {
+      "oneOf": [{"$ref": "#/$defs/unity"}, {"type": "null"}]
+    },
+    "recording": {
+      "oneOf": [{"$ref": "#/$defs/recording"}, {"type": "null"}]
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/artifact"}
+    },
+    "owner_final_confirmation": {"const": false}
+  },
+  "oneOf": [
+    {
+      "properties": {"phase_status": {"const": "waiting_for_owner_media"}},
+      "not": {"$ref": "#/$defs/completeReadiness"}
+    },
+    {
+      "properties": {
+        "phase_status": {"const": "complete_waiting_for_owner_confirmation"}
+      },
+      "$ref": "#/$defs/completeReadiness"
+    }
+  ],
+  "$defs": {
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-([0-2][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$"
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "relativePosixPath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)(?!.*\\\\)[^/\\u0000]+(?:/[^/\\u0000]+)*$"
+    },
+    "engineeringEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "commit", "manifest_sha256"],
+      "properties": {
+        "session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "manifest_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "gate1Evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["review_session_id", "manifest_sha256", "machine_outcome"],
+      "properties": {
+        "review_session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+        "manifest_sha256": {"$ref": "#/$defs/sha256"},
+        "machine_outcome": {"const": "passed"}
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_artifact", "recorded_at_utc", "source_use_authorized"],
+      "properties": {
+        "record_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "recorded_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "source_use_authorized": {"type": "boolean"}
+      }
+    },
+    "ownerReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_artifact", "reviewed_at_utc", "likeness_accepted"],
+      "properties": {
+        "record_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "reviewed_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "likeness_accepted": {"type": "boolean"}
+      }
+    },
+    "viewFront": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "artifact", "width", "height", "sha256"],
+      "properties": {
+        "view": {"const": "front"},
+        "artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "viewThreeQuarter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "artifact", "width", "height", "sha256"],
+      "properties": {
+        "view": {"const": "three_quarter"},
+        "artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "viewSide": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view", "artifact", "width", "height", "sha256"],
+      "properties": {
+        "view": {"const": "side"},
+        "artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "privateIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_artifact", "bundle_manifest_artifact", "source_sha256", "views"],
+      "properties": {
+        "source_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "bundle_manifest_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "source_sha256": {"$ref": "#/$defs/sha256"},
+        "views": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "prefixItems": [
+            {"$ref": "#/$defs/viewFront"},
+            {"$ref": "#/$defs/viewThreeQuarter"},
+            {"$ref": "#/$defs/viewSide"}
+          ],
+          "items": false
+        }
+      }
+    },
+    "unity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "playmode_xml_artifact",
+        "unity_version",
+        "tests",
+        "failures",
+        "skipped",
+        "inconclusive",
+        "sentinels"
+      ],
+      "properties": {
+        "playmode_xml_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "unity_version": {"type": "string", "minLength": 1, "maxLength": 100},
+        "tests": {"type": "integer", "minimum": 1},
+        "failures": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "inconclusive": {"type": "integer", "minimum": 0},
+        "sentinels": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "LoadsExternalIdentityBundle",
+              "ValidationOverlayShowsAngleActionAndSource",
+              "OfflineFallbackSourceIsVisible",
+              "AutonomousSourceIsVisible"
+            ]
+          }
+        }
+      }
+    },
+    "checklist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "front",
+        "three_quarter",
+        "side",
+        "server_source",
+        "offline_source",
+        "autonomous_source",
+        "current_action",
+        "source_authorization"
+      ],
+      "properties": {
+        "front": {"type": "boolean"},
+        "three_quarter": {"type": "boolean"},
+        "side": {"type": "boolean"},
+        "server_source": {"type": "boolean"},
+        "offline_source": {"type": "boolean"},
+        "autonomous_source": {"type": "boolean"},
+        "current_action": {"type": "boolean"},
+        "source_authorization": {"type": "boolean"}
+      }
+    },
+    "recording": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["video_artifact", "checklist_artifact", "container", "bytes", "sha256", "checklist"],
+      "properties": {
+        "video_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "checklist_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "container": {"const": "iso-bmff-or-quicktime"},
+        "bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "checklist": {"$ref": "#/$defs/checklist"}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "bytes", "sha256"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relativePosixPath"},
+        "kind": {
+          "type": "string",
+          "enum": [
+            "authorization_record",
+            "owner_review_record",
+            "real_cat_source",
+            "identity_manifest",
+            "identity_front",
+            "identity_three_quarter",
+            "identity_side",
+            "unity_playmode_xml",
+            "recording",
+            "recording_checklist"
+          ]
+        },
+        "bytes": {"type": "integer", "minimum": 1},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "completeReadiness": {
+      "properties": {
+        "gate1_evidence": {"$ref": "#/$defs/gate1Evidence"},
+        "authorization": {
+          "allOf": [
+            {"$ref": "#/$defs/authorization"},
+            {"properties": {"source_use_authorized": {"const": true}}}
+          ]
+        },
+        "owner_review": {
+          "allOf": [
+            {"$ref": "#/$defs/ownerReview"},
+            {"properties": {"likeness_accepted": {"const": true}}}
+          ]
+        },
+        "private_identity": {"$ref": "#/$defs/privateIdentity"},
+        "unity": {
+          "allOf": [
+            {"$ref": "#/$defs/unity"},
+            {
+              "properties": {
+                "failures": {"const": 0},
+                "skipped": {"const": 0},
+                "inconclusive": {"const": 0},
+                "sentinels": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "allOf": [
+                    {"contains": {"const": "LoadsExternalIdentityBundle"}},
+                    {"contains": {"const": "ValidationOverlayShowsAngleActionAndSource"}},
+                    {"contains": {"const": "OfflineFallbackSourceIsVisible"}},
+                    {"contains": {"const": "AutonomousSourceIsVisible"}}
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "recording": {
+          "allOf": [
+            {"$ref": "#/$defs/recording"},
+            {
+              "properties": {
+                "checklist": {
+                  "allOf": [
+                    {"$ref": "#/$defs/checklist"},
+                    {
+                      "properties": {
+                        "front": {"const": true},
+                        "three_quarter": {"const": true},
+                        "side": {"const": true},
+                        "server_source": {"const": true},
+                        "offline_source": {"const": true},
+                        "autonomous_source": {"const": true},
+                        "current_action": {"const": true},
+                        "source_authorization": {"const": true}
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 10,
+          "maxItems": 10,
+          "allOf": [
+            {"contains": {"properties": {"kind": {"const": "authorization_record"}}}},
+            {"contains": {"properties": {"kind": {"const": "owner_review_record"}}}},
+            {"contains": {"properties": {"kind": {"const": "real_cat_source"}}}},
+            {"contains": {"properties": {"kind": {"const": "identity_manifest"}}}},
+            {"contains": {"properties": {"kind": {"const": "identity_front"}}}},
+            {"contains": {"properties": {"kind": {"const": "identity_three_quarter"}}}},
+            {"contains": {"properties": {"kind": {"const": "identity_side"}}}},
+            {"contains": {"properties": {"kind": {"const": "unity_playmode_xml"}}}},
+            {"contains": {"properties": {"kind": {"const": "recording"}}}},
+            {"contains": {"properties": {"kind": {"const": "recording_checklist"}}}}
+          ]
+        }
+      },
+      "required": [
+        "gate1_evidence",
+        "authorization",
+        "owner_review",
+        "private_identity",
+        "unity",
+        "recording",
+        "artifacts"
+      ]
+    }
+  }
+}

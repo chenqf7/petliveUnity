@@ -13,6 +13,9 @@ _CONTRACT_SCHEMA_NAMES = frozenset(
     {
         "action-plan.schema.json",
         "behavior-intent.schema.json",
+        "gate1-review-evidence.schema.json",
+        "p0-evidence.schema.json",
+        "product-proof-evidence.schema.json",
     }
 )
 
@@ -56,7 +59,7 @@ def load_contract_schema(name: str) -> dict[str, Any]:
     return schema
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=5)
 def _validator(name: str) -> Draft202012Validator:
     return Draft202012Validator(load_contract_schema(name))
 
