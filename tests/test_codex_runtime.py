@@ -3544,3 +3544,382 @@ async def test_repeated_close_cancellation_with_active_turn_finishes_all_cleanup
     assert not runtime._active_turns
     assert not runtime._cleanup_tasks
     assert client.terminate_count == 1
+
+
+@pytest.mark.asyncio
+async def test_close_during_blocked_success_finalization_aborts_old_caller_and_drains_tasks(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    original_finalize = runtime._complete_active_finalization
+    finalize_started = asyncio.Event()
+    release_finalize = asyncio.Event()
+    active_seen: list[object] = []
+
+    async def gated_finalize(active: object) -> None:
+        active_seen.append(active)
+        finalize_started.set()
+        await release_finalize.wait()
+        await original_finalize(active)
+
+    runtime._complete_active_finalization = gated_finalize
+    await runtime.start()
+    caller = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="close during success finalization",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+    )
+    await asyncio.wait_for(finalize_started.wait(), timeout=0.1)
+    active = active_seen[0]
+    tracked_during_finalization = active in runtime._active_turns.values()
+
+    closing = asyncio.create_task(runtime.close())
+    async with asyncio.timeout(0.1):
+        while client.terminate_count == 0:
+            await asyncio.sleep(0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    close_waited_for_finalization = not closing.done()
+    release_finalize.set()
+    await closing
+    caller_outcome = (await asyncio.gather(caller, return_exceptions=True))[0]
+
+    assert tracked_during_finalization
+    assert close_waited_for_finalization
+    assert isinstance(caller_outcome, CodexUnavailable)
+    assert runtime.health().state is RuntimeState.STOPPED
+    assert not runtime._active_turns
+    assert not runtime._cleanup_tasks
+    assert runtime._supervisor_task is None
+    assert active.finalize_task is not None and active.finalize_task.done()
+    assert active.business_task.done()
+    assert active.terminal_task.done()
+    assert active.interrupt_task is not None and active.interrupt_task.done()
+
+
+@pytest.mark.asyncio
+async def test_exact_retirement_during_blocked_success_finalization_aborts_old_caller(
+    tmp_path: Path,
+) -> None:
+    client = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    runtime = _a5_runtime(
+        _client_factory_for(client), probe_cwd=tmp_path.resolve()
+    )
+    original_finalize = runtime._complete_active_finalization
+    finalize_started = asyncio.Event()
+    release_finalize = asyncio.Event()
+    active_seen: list[object] = []
+
+    async def gated_finalize(active: object) -> None:
+        active_seen.append(active)
+        finalize_started.set()
+        await release_finalize.wait()
+        await original_finalize(active)
+
+    runtime._complete_active_finalization = gated_finalize
+    await runtime.start()
+    caller = asyncio.create_task(
+        runtime.run_structured_turn(
+            prompt="retire during success finalization",
+            output_schema={},
+            timeout_seconds=0.2,
+        )
+    )
+    await asyncio.wait_for(finalize_started.wait(), timeout=0.1)
+    active = active_seen[0]
+    tracked_during_finalization = active in runtime._active_turns.values()
+
+    await runtime._retire_generation(
+        client, active.generation, "synthetic_exact_retirement"
+    )
+    release_finalize.set()
+    caller_outcome = (await asyncio.gather(caller, return_exceptions=True))[0]
+
+    assert tracked_during_finalization
+    assert isinstance(caller_outcome, CodexUnavailable)
+    assert runtime.health().state is RuntimeState.DEGRADED
+    assert runtime.health().retire_count == 1
+    assert runtime._client is None
+    assert not runtime._active_turns
+    assert active.finalize_task is not None and active.finalize_task.done()
+    assert active.business_task.done()
+    assert active.terminal_task.done()
+    await runtime.close()
+
+
+class _RetryableProbeCleanupClient(_RecordingClient):
+    def __init__(self, events: list[tuple[object, ...]], *, probe_cwd: Path) -> None:
+        super().__init__(
+            events,
+            probe_cwd=probe_cwd,
+            overrides={"account/read": RuntimeError("private initial probe failure")},
+        )
+        self.close_attempts = 0
+
+    async def close(self) -> None:
+        self.close_attempts += 1
+        if self.close_attempts == 1:
+            raise RuntimeError("private initial cleanup failure")
+        await super().close()
+
+
+class _RetryablePostWriteTerminateClient(_A5TurnClient):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.terminate_attempts = 0
+
+    async def terminate(self, *, grace_seconds: float) -> None:
+        self.events.append(("terminate", grace_seconds))
+        self.terminate_attempts += 1
+        self.terminate_count += 1
+        if self.terminate_attempts == 1:
+            raise RuntimeError("private post-write cleanup failure")
+        await self.close()
+
+
+class _RetryableTransportCleanupClient(_TransportSupervisedClient):
+    def __init__(self, events: list[tuple[object, ...]], *, probe_cwd: Path) -> None:
+        super().__init__(events, probe_cwd=probe_cwd)
+        self.close_attempts = 0
+
+    async def close(self) -> None:
+        self.close_attempts += 1
+        if self.close_attempts == 1:
+            raise RuntimeError("private supervisor cleanup failure")
+        await super().close()
+
+
+@pytest.mark.asyncio
+async def test_initial_probe_cleanup_failure_never_spawns_recovery_over_live_client(
+    tmp_path: Path,
+) -> None:
+    failed = _RetryableProbeCleanupClient([], probe_cwd=tmp_path.resolve())
+    recovered = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    clients: list[_RecordingClient] = [failed, recovered]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    try:
+        await runtime.start()
+        outcome = (
+            await asyncio.gather(
+                runtime.run_structured_turn(
+                    prompt="must not overwrite failed startup client",
+                    output_schema={},
+                    timeout_seconds=0.2,
+                ),
+                return_exceptions=True,
+            )
+        )[0]
+
+        assert isinstance(outcome, CodexUnavailable)
+        assert factory_calls == 1
+        assert runtime._client is failed
+        assert failed.process_alive
+        assert failed.close_attempts == 1
+        assert runtime.health().state is RuntimeState.DEGRADED
+        assert runtime.health().last_error == "shutdown_failed"
+        assert not runtime._recovery_available
+        assert runtime._recovery_exhausted
+
+        await runtime.close()
+        assert runtime.health().state is RuntimeState.STOPPED
+        assert failed.close_attempts == 2
+        await runtime.start()
+        assert runtime.health().state is RuntimeState.READY
+        assert factory_calls == 2
+    finally:
+        await runtime.close()
+        if failed.process_alive:
+            await failed.close()
+
+
+@pytest.mark.asyncio
+async def test_post_write_retirement_failure_never_spawns_over_retained_client(
+    tmp_path: Path,
+) -> None:
+    failed = _RetryablePostWriteTerminateClient(
+        [],
+        probe_cwd=tmp_path.resolve(),
+        scripts=[_A5TurnScript(turn_start_phase="after_write")],
+    )
+    recovered = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    clients: list[_RecordingClient] = [failed, recovered]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    try:
+        with pytest.raises(CodexTurnTimeout):
+            await runtime.run_structured_turn(
+                prompt="post-write retirement must fail closed",
+                output_schema={},
+                timeout_seconds=0.02,
+            )
+        await runtime.start()
+        outcome = (
+            await asyncio.gather(
+                runtime.run_structured_turn(
+                    prompt="must not replace retained post-write client",
+                    output_schema={},
+                    timeout_seconds=0.2,
+                ),
+                return_exceptions=True,
+            )
+        )[0]
+
+        assert isinstance(outcome, CodexUnavailable)
+        assert factory_calls == 1
+        assert runtime._client is failed
+        assert failed.process_alive
+        assert failed.terminate_attempts == 1
+        assert runtime.health().state is RuntimeState.DEGRADED
+        assert runtime.health().last_error == "shutdown_failed"
+        assert not runtime._recovery_available
+        assert runtime._recovery_exhausted
+
+        await runtime.close()
+        assert runtime.health().state is RuntimeState.STOPPED
+        assert failed.terminate_attempts == 2
+        await runtime.start()
+        assert runtime.health().state is RuntimeState.READY
+        assert factory_calls == 2
+    finally:
+        await runtime.close()
+        if failed.process_alive:
+            await failed.close()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_retirement_failure_never_spawns_over_retained_client(
+    tmp_path: Path,
+) -> None:
+    failed = _RetryableTransportCleanupClient([], probe_cwd=tmp_path.resolve())
+    recovered = _A5TurnClient(
+        [], probe_cwd=tmp_path.resolve(), scripts=[_A5TurnScript()]
+    )
+    clients: list[_RecordingClient] = [failed, recovered]
+    factory_calls = 0
+
+    async def client_factory(**kwargs: object) -> _RecordingClient:
+        nonlocal factory_calls
+        client = clients[factory_calls]
+        factory_calls += 1
+        return client
+
+    runtime = _a5_runtime(client_factory, probe_cwd=tmp_path.resolve())
+    await runtime.start()
+    try:
+        failed.transport_retired.set()
+        await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+        await runtime.start()
+        outcome = (
+            await asyncio.gather(
+                runtime.run_structured_turn(
+                    prompt="must not replace retained supervised client",
+                    output_schema={},
+                    timeout_seconds=0.2,
+                ),
+                return_exceptions=True,
+            )
+        )[0]
+
+        assert isinstance(outcome, CodexUnavailable)
+        assert factory_calls == 1
+        assert runtime._client is failed
+        assert runtime.health().process_alive
+        assert failed.close_attempts == 1
+        assert runtime.health().state is RuntimeState.DEGRADED
+        assert runtime.health().last_error == "shutdown_failed"
+        assert not runtime._recovery_available
+        assert runtime._recovery_exhausted
+
+        await runtime.close()
+        assert runtime.health().state is RuntimeState.STOPPED
+        assert failed.close_attempts == 2
+        await runtime.start()
+        assert runtime.health().state is RuntimeState.READY
+        assert factory_calls == 2
+    finally:
+        await runtime.close()
+        if runtime._client is not failed and runtime.health().process_alive:
+            await failed.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loop_argument", ["task_dir", "local_image"])
+async def test_image_path_resolution_failure_is_observed_once_and_fully_redacted(
+    tmp_path: Path,
+    loop_argument: str,
+) -> None:
+    observations: list[object] = []
+
+    async def forbidden_factory(**kwargs: object) -> _RecordingClient:
+        raise AssertionError("path normalization must fail before client startup")
+
+    runtime = _a5_runtime(
+        forbidden_factory,
+        probe_cwd=tmp_path.resolve(),
+        observation_sink=observations.append,
+    )
+    safe_task_dir = tmp_path / "safe-image-task"
+    safe_task_dir.mkdir()
+    secret_loop = tmp_path / "person@example.invalid-private-image-loop"
+    secret_loop.symlink_to(secret_loop.name)
+    task_dir = secret_loop if loop_argument == "task_dir" else safe_task_dir
+    local_image = secret_loop if loop_argument == "local_image" else None
+
+    outcome = (
+        await asyncio.gather(
+            runtime.run_image_turn(
+                prompt="private image prompt",
+                task_dir=task_dir,
+                local_image=local_image,
+                timeout_seconds=0.2,
+            ),
+            return_exceptions=True,
+        )
+    )[0]
+
+    assert isinstance(outcome, CodexTurnFailed)
+    assert outcome.__cause__ is None
+    assert outcome.__context__ is None
+    assert str(outcome) == "Codex turn failed"
+    assert len(observations) == 1
+    observation = observations[0]
+    assert observation.request_id == 1
+    assert observation.task_kind == "image"
+    assert observation.thread_id_digest is None
+    assert observation.turn_id_digest is None
+    assert observation.outcome == "failed"
+    assert observation.error_category == "turn_failed"
+    retained = repr((outcome, observation))
+    assert str(secret_loop) not in retained
+    assert "person@example.invalid" not in retained
+    assert "private image prompt" not in retained

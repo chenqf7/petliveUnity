@@ -491,6 +491,13 @@ class CodexRuntime:
         task_deadline: Deadline | None,
         automatic: bool,
     ) -> None:
+        if self._client is not None:
+            self._state = RuntimeState.DEGRADED
+            self._initialized_at = None
+            self._last_error = "shutdown_failed"
+            self._recovery_available = False
+            self._recovery_exhausted = True
+            return
         self._state = RuntimeState.STARTING
         self._generation += 1
         generation = self._generation
@@ -574,31 +581,46 @@ class CodexRuntime:
             )
             self._imagegen_skill = self._validate_imagegen_skill(skills)
         except asyncio.CancelledError as exc:
-            cleanup_cancellation = await self._finalize_failed_start(
+            cleanup_cancellation, retired = await self._finalize_failed_start(
                 client, "startup_cancelled"
             )
-            self._finish_recovery_attempt(automatic=automatic, succeeded=False)
+            self._finish_recovery_attempt(
+                automatic=automatic, succeeded=False, retired=retired
+            )
             raise cleanup_cancellation or exc
         except _StartupFailure as exc:
-            cleanup_cancellation = await self._finalize_failed_start(client, exc.category)
-            self._finish_recovery_attempt(automatic=automatic, succeeded=False)
+            cleanup_cancellation, retired = await self._finalize_failed_start(
+                client, exc.category
+            )
+            self._finish_recovery_attempt(
+                automatic=automatic, succeeded=False, retired=retired
+            )
             if cleanup_cancellation is not None:
                 raise cleanup_cancellation
             return
         except Exception:  # noqa: BLE001 - startup must degrade without leaking details
-            cleanup_cancellation = await self._finalize_failed_start(
+            cleanup_cancellation, retired = await self._finalize_failed_start(
                 client, "startup_failed"
             )
-            self._finish_recovery_attempt(automatic=automatic, succeeded=False)
+            self._finish_recovery_attempt(
+                automatic=automatic, succeeded=False, retired=retired
+            )
             if cleanup_cancellation is not None:
                 raise cleanup_cancellation
             return
 
         if generation != self._generation:
-            await self._retire(client)
+            retired = await self._retire(client)
+            confirmed_retired = retired and self._client is None
             self._state = RuntimeState.DEGRADED
-            self._last_error = "startup_superseded"
-            self._finish_recovery_attempt(automatic=automatic, succeeded=False)
+            self._last_error = (
+                "startup_superseded" if confirmed_retired else "shutdown_failed"
+            )
+            self._finish_recovery_attempt(
+                automatic=automatic,
+                succeeded=False,
+                retired=confirmed_retired,
+            )
             return
         self._state = RuntimeState.READY
         self._initialized_at = datetime.now(UTC)
@@ -606,11 +628,13 @@ class CodexRuntime:
         self._recovery_exhausted = False
         self._start_supervisor(client, generation)
 
-    def _finish_recovery_attempt(self, *, automatic: bool, succeeded: bool) -> None:
+    def _finish_recovery_attempt(
+        self, *, automatic: bool, succeeded: bool, retired: bool
+    ) -> None:
         if succeeded:
             self._recovery_available = False
             self._recovery_exhausted = False
-        elif automatic:
+        elif automatic or not retired or self._client is not None:
             self._recovery_available = False
             self._recovery_exhausted = True
         else:
@@ -647,6 +671,8 @@ class CodexRuntime:
                 self._state = RuntimeState.DEGRADED
                 self._initialized_at = None
                 self._last_error = "shutdown_failed"
+                self._recovery_available = False
+                self._recovery_exhausted = True
             if cleanup_outcome.caller_cancellation is not None:
                 raise cleanup_outcome.caller_cancellation
 
@@ -696,7 +722,7 @@ class CodexRuntime:
         self._state = RuntimeState.STOPPED if retired else RuntimeState.DEGRADED
         self._initialized_at = None
         self._recovery_available = False
-        self._recovery_exhausted = False
+        self._recovery_exhausted = not retired
         if not retired:
             self._last_error = "shutdown_failed"
 
@@ -746,8 +772,8 @@ class CodexRuntime:
             task_kind="image",
             prompt=prompt,
             output_schema=None,
-            task_dir=task_dir.resolve(),
-            local_image=local_image.resolve() if local_image is not None else None,
+            task_dir=task_dir,
+            local_image=local_image,
             timeout_seconds=timeout_seconds,
             model=None,
         )
@@ -779,6 +805,13 @@ class CodexRuntime:
         ] = "failed"
         error_category: str | None = "turn_failed"
         try:
+            if task_kind == "image":
+                normalized_paths = self._normalize_image_paths(
+                    task_dir, local_image
+                )
+                if normalized_paths is None:
+                    raise CodexTurnFailed("Codex turn failed")
+                task_dir, local_image = normalized_paths
             result = await self._run_turn(
                 context=context,
                 prompt=prompt,
@@ -818,6 +851,20 @@ class CodexRuntime:
         finally:
             self._emit_observation(context, outcome, error_category)
 
+    @staticmethod
+    def _normalize_image_paths(
+        task_dir: Path | None, local_image: Path | None
+    ) -> tuple[Path, Path | None] | None:
+        if task_dir is None:
+            return None
+        try:
+            return (
+                task_dir.resolve(),
+                local_image.resolve() if local_image is not None else None,
+            )
+        except Exception:  # noqa: BLE001 - paths must not escape the redacted boundary
+            return None
+
     async def _run_turn(
         self,
         *,
@@ -841,6 +888,7 @@ class CodexRuntime:
         subscription: _TurnSubscription | None = None
         active: _ActiveTurn | None = None
         cleanup_owns_turn = False
+        completed: CompletedTurn | None = None
         try:
             if context.task_kind == "behavior":
                 temporary_directory = tempfile.TemporaryDirectory(
@@ -998,9 +1046,6 @@ class CodexRuntime:
                 cleanup_owns_turn = True
                 raise CodexTurnFailed("Codex turn protocol failed") from exc
 
-            if abort.is_set() or not self._is_current_generation(client, generation):
-                raise CodexUnavailable("Codex generation retired")
-            return completed
         finally:
             if active is not None:
                 if not cleanup_owns_turn:
@@ -1012,6 +1057,10 @@ class CodexRuntime:
                 if subscription is not None:
                     subscription.close()
                 resources.release()
+        if abort.is_set() or not self._is_current_generation(client, generation):
+            raise CodexUnavailable("Codex generation retired")
+        assert completed is not None
+        return completed
 
     async def _ensure_ready(
         self, deadline: Deadline
@@ -1043,7 +1092,11 @@ class CodexRuntime:
                 and not self._generation_abort.is_set()
             ):
                 return self._client, self._generation, self._generation_abort
-            if self._state is RuntimeState.DEGRADED and self._recovery_available:
+            if (
+                self._state is RuntimeState.DEGRADED
+                and self._recovery_available
+                and self._client is None
+            ):
                 self._recovery_available = False
                 self._recovery_exhausted = True
                 await self._start_locked(task_deadline=deadline, automatic=True)
@@ -1334,9 +1387,6 @@ class CodexRuntime:
     async def _finalize_active(self, active: _ActiveTurn) -> None:
         if active.finalize_task is None:
             active.finalized = True
-            self._active_turns.pop(
-                (active.generation, active.thread_id, active.turn_id), None
-            )
             active.finalize_task = asyncio.create_task(
                 self._complete_active_finalization(active)
             )
@@ -1362,7 +1412,12 @@ class CodexRuntime:
                 active.subscription.close()
             except Exception:  # noqa: BLE001 - cleanup is redacted and idempotent
                 _LOG.warning("Codex turn subscription cleanup failed")
-            active.resources.release()
+            try:
+                active.resources.release()
+            finally:
+                key = (active.generation, active.thread_id, active.turn_id)
+                if self._active_turns.get(key) is active:
+                    self._active_turns.pop(key)
 
     async def _retire_generation(
         self,
@@ -1383,12 +1438,13 @@ class CodexRuntime:
         outcome = await _drain_cleanup_task(cleanup)
         if (
             outcome.cleanup_cancelled or outcome.cleanup_exception is not None
-        ) and self._is_current_generation(client, generation):
-            self._state = RuntimeState.DEGRADED
-            self._initialized_at = None
-            self._last_error = "shutdown_failed"
-            self._recovery_available = True
-            self._recovery_exhausted = False
+        ) and generation == self._generation and (
+            self._client is None or self._client is client
+        ):
+            self._degrade_after_retirement(
+                retired=self._client is None,
+                error_category=error_category,
+            )
         if outcome.caller_cancellation is not None:
             raise outcome.caller_cancellation
 
@@ -1418,13 +1474,22 @@ class CodexRuntime:
                 supervisor.cancel()
                 await asyncio.gather(supervisor, return_exceptions=True)
             retired = await self._retire(client, force=True)
-            self._state = RuntimeState.DEGRADED
-            self._initialized_at = None
-            self._last_error = error_category if retired else "shutdown_failed"
-            self._recovery_available = True
-            self._recovery_exhausted = False
+            self._degrade_after_retirement(
+                retired=retired,
+                error_category=error_category,
+            )
         finally:
             self._lifecycle_lock.release()
+
+    def _degrade_after_retirement(
+        self, *, retired: bool, error_category: str
+    ) -> None:
+        confirmed_retired = retired and self._client is None
+        self._state = RuntimeState.DEGRADED
+        self._initialized_at = None
+        self._last_error = error_category if confirmed_retired else "shutdown_failed"
+        self._recovery_available = confirmed_retired
+        self._recovery_exhausted = not confirmed_retired
 
     def _is_current_generation(
         self, client: _RuntimeClient, generation: int
@@ -1583,18 +1648,19 @@ class CodexRuntime:
         self,
         client: _RuntimeClient | None,
         error_category: str,
-    ) -> asyncio.CancelledError | None:
+    ) -> tuple[asyncio.CancelledError | None, bool]:
         cancellation: asyncio.CancelledError | None = None
         retired = False
         try:
             retired = await self._retire(client)
         except asyncio.CancelledError as exc:
             cancellation = exc
-            retired = self._client is not client
+            retired = self._client is None
+        confirmed_retired = retired and self._client is None
         self._state = RuntimeState.DEGRADED
         self._initialized_at = None
-        self._last_error = error_category if retired else "shutdown_failed"
-        return cancellation
+        self._last_error = error_category if confirmed_retired else "shutdown_failed"
+        return cancellation, confirmed_retired
 
     def _remaining(self, deadline: float) -> float:
         remaining = deadline - self._monotonic()
@@ -1777,11 +1843,10 @@ class CodexRuntime:
                 return
             self._generation_abort.set()
             retired = await self._retire(client)
-            self._state = RuntimeState.DEGRADED
-            self._initialized_at = None
-            self._last_error = exit_category if retired else "shutdown_failed"
-            self._recovery_available = True
-            self._recovery_exhausted = False
+            self._degrade_after_retirement(
+                retired=retired,
+                error_category=exit_category,
+            )
             if asyncio.current_task() is self._supervisor_task:
                 self._supervisor_task = None
 
