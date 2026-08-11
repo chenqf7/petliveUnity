@@ -2,6 +2,7 @@ import asyncio
 import base64
 import inspect
 import os
+import shutil
 import stat
 import traceback
 from collections.abc import Callable
@@ -592,6 +593,56 @@ async def test_cancellation_survives_replaced_root_cleanup_failure(
     assert external_dir.is_dir()
     assert moved_root.is_dir()
     assert not runtime.task_dirs[0].exists()
+
+
+@pytest.mark.parametrize("outcome", ["runtime-error", "invalid-item", "success"])
+@pytest.mark.asyncio
+async def test_task_root_permission_changes_do_not_prevent_cleanup(outcome: str) -> None:
+    generated = _image_bytes(color=(131, 132, 133, 255))
+    nested_dirs: list[Path] = []
+
+    class ChmodRuntime(FakeRuntime):
+        async def run_image_turn(self, **kwargs: Any) -> CompletedTurn:
+            task_dir = kwargs["task_dir"]
+            self.calls.append(kwargs)
+            self.task_dirs.append(task_dir)
+            nested = task_dir / "read-only-directory"
+            nested.mkdir()
+            locked_file = nested / "read-only-file"
+            locked_file.write_bytes(b"locked")
+            locked_file.chmod(0)
+            nested.chmod(0)
+            nested_dirs.append(nested)
+            task_dir.chmod(0)
+            if outcome == "runtime-error":
+                raise RuntimeError("private chmod runtime failure")
+            if outcome == "invalid-item":
+                return CompletedTurn(
+                    "thread-1",
+                    "turn-1",
+                    (_item(generated, status="failed"),),
+                )
+            return CompletedTurn("thread-1", "turn-1", (_item(generated),))
+
+    runtime = ChmodRuntime()
+    generator = CodexImageGenerator(runtime, timeout_seconds=1)
+    try:
+        if outcome == "success":
+            result = await generator.generate("chmod root")
+            _assert_rgba_png(result, expected_pixel=(131, 132, 133, 255))
+        else:
+            with pytest.raises(CodexTurnFailed) as exc_info:
+                await generator.generate("chmod root")
+            _assert_public_failure(exc_info)
+        assert not runtime.task_dirs[0].exists()
+    finally:
+        for task_dir in runtime.task_dirs:
+            if os.path.lexists(task_dir):
+                task_dir.chmod(stat.S_IRWXU)
+                for nested in nested_dirs:
+                    if os.path.lexists(nested):
+                        nested.chmod(stat.S_IRWXU)
+                shutil.rmtree(task_dir)
 
 
 @pytest.mark.asyncio

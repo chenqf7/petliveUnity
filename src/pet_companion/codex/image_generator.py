@@ -2,7 +2,6 @@ import asyncio
 import base64
 import binascii
 import os
-import shutil
 import stat
 import tempfile
 import warnings
@@ -263,12 +262,28 @@ class CodexImageGenerator:
             except Exception:  # noqa: BLE001, S110 - best-effort cleanup
                 pass
             return
-        if cls._task_root_identity(current) != expected:
+        if not cls._same_anchored_directory(current, expected):
             return
         try:
-            shutil.rmtree(task_dir)
+            tempfile.TemporaryDirectory._rmtree(
+                task_dir,
+                ignore_errors=True,
+            )
         except Exception:  # noqa: BLE001, S110 - best-effort cleanup
             pass
+
+    @staticmethod
+    def _same_anchored_directory(
+        current: os.stat_result,
+        expected: _TaskRootIdentity,
+    ) -> bool:
+        return (
+            current.st_dev == expected[0]
+            and current.st_ino == expected[1]
+            and current.st_uid == expected[2] == os.getuid()
+            and stat.S_ISDIR(current.st_mode)
+            and stat.S_ISDIR(expected[3])
+        )
 
     def _safe_file_stat(self, file_stat: os.stat_result) -> bool:
         return (
