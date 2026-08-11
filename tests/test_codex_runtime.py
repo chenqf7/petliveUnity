@@ -2107,6 +2107,12 @@ async def _wait_for_runtime_state(
             await asyncio.sleep(0.005)
 
 
+async def _wait_for_runtime_cleanup(runtime: Any, *, timeout: float = 0.4) -> None:
+    async with asyncio.timeout(timeout):
+        while runtime._cleanup_tasks:
+            await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
 async def test_behavior_deadline_returns_immediately_and_cleanup_owns_cwd_and_lane(
     tmp_path: Path,
@@ -2154,7 +2160,7 @@ async def test_behavior_deadline_returns_immediately_and_cleanup_owns_cwd_and_la
     assert client.thread_count == 1
 
     await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
-    await asyncio.sleep(0)
+    await _wait_for_runtime_cleanup(runtime)
     assert client.terminate_count == 1
     assert not task_root.exists()
     assert not runtime._cleanup_tasks
@@ -2307,6 +2313,7 @@ async def test_image_timeout_cleanup_never_depends_on_caller_owned_paths(
     task_dir.rmdir()
 
     await _wait_for_runtime_state(runtime, RuntimeState.DEGRADED)
+    await _wait_for_runtime_cleanup(runtime)
     assert not runtime._cleanup_tasks
     await runtime.close()
 
