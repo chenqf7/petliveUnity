@@ -13,6 +13,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -2384,6 +2385,18 @@ def _registered_bytes(
     maximum: int = _MAX_SEMANTIC_ARTIFACT_BYTES,
     file_mode: int = 0o400,
 ) -> bytes:
+    snapshot = _SNAPSHOT_BYTES.get()
+    if snapshot is not None:
+        record = artifacts.get(relative)
+        payload = snapshot.get(relative)
+        if (
+            record is None
+            or payload is None
+            or len(payload) != record.bytes
+            or hashlib.sha256(payload).hexdigest() != record.sha256
+        ):
+            raise EvidenceError("required retained snapshot artifact changed")
+        return payload
     record = artifacts.get(relative)
     if record is None:
         raise EvidenceError("required retained artifact is not registered")
@@ -2399,6 +2412,11 @@ def _registered_bytes(
     ):
         raise EvidenceError("required retained artifact changed")
     return payload
+
+
+_SNAPSHOT_BYTES: ContextVar[Mapping[str, bytes] | None] = ContextVar(
+    "p0_snapshot_bytes", default=None
+)
 
 
 def _strict_artifact_object(
@@ -2880,21 +2898,28 @@ def _verify_identity_and_unity(
     commit: str,
     session_descriptor: int,
     artifacts: Mapping[str, ArtifactRecord],
+    *,
+    path_rechecks: bool = True,
 ) -> None:
     from pet_companion.identity.artifact_evidence import verify_identity_artifacts
 
     identity = manifest["identity"]
     run_ids = tuple(identity["run_ids"])
     snapshot_source_digest = _verify_identity_byte_snapshot(run_ids, session_descriptor, artifacts)
-    try:
-        evidence = verify_identity_artifacts(
-            session / identity["source_artifact"],
-            session / identity["runs_root"],
-        )
-    except (OSError, ValueError) as error:
-        raise EvidenceError(
-            "retained identity artifacts failed independent verification"
-        ) from error
+    if path_rechecks:
+        try:
+            evidence = verify_identity_artifacts(
+                session / identity["source_artifact"],
+                session / identity["runs_root"],
+            )
+        except (OSError, ValueError) as error:
+            raise EvidenceError(
+                "retained identity artifacts failed independent verification"
+            ) from error
+    else:
+        from pet_companion.identity.artifact_evidence import ArtifactEvidence
+
+        evidence = ArtifactEvidence(run_ids, snapshot_source_digest, len(run_ids) * 3)
     if (
         evidence.run_ids != run_ids
         or len(evidence.run_ids) != 5
@@ -2920,13 +2945,18 @@ def _verify_identity_and_unity(
     playmode_payload = _registered_bytes(session_descriptor, artifacts, unity["playmode_artifact"])
     editmode = _verify_unity_xml_payload(editmode_payload, EDITMODE_SENTINELS)
     playmode = _verify_unity_xml_payload(playmode_payload, PLAYMODE_SENTINELS)
-    try:
-        public_editmode = verify_unity_xml(session / unity["editmode_artifact"], EDITMODE_SENTINELS)
-        public_playmode = verify_unity_xml(session / unity["playmode_artifact"], PLAYMODE_SENTINELS)
-    except (OSError, ValueError) as error:
-        raise EvidenceError("retained Unity XML failed independent verification") from error
-    if public_editmode != editmode or public_playmode != playmode:
-        raise EvidenceError("Unity path verification disagrees with retained byte snapshots")
+    if path_rechecks:
+        try:
+            public_editmode = verify_unity_xml(
+                session / unity["editmode_artifact"], EDITMODE_SENTINELS
+            )
+            public_playmode = verify_unity_xml(
+                session / unity["playmode_artifact"], PLAYMODE_SENTINELS
+            )
+        except (OSError, ValueError) as error:
+            raise EvidenceError("retained Unity XML failed independent verification") from error
+        if public_editmode != editmode or public_playmode != playmode:
+            raise EvidenceError("Unity path verification disagrees with retained byte snapshots")
     for index, counts in ((10, editmode), (11, playmode)):
         summary = manifest["commands"][index]["summary"]
         if tuple(
@@ -3155,3 +3185,79 @@ def verify_completed_session(session_dir: Path, repository_root: Path) -> Comple
     finally:
         if session_descriptor is not None:
             os.close(session_descriptor)
+
+
+def verify_completed_session_snapshot(
+    session_path: Path,
+    repository_root: Path,
+    files: Mapping[str, tuple[bytes, int]],
+    directories: Mapping[str, int],
+) -> CompletedSessionEvidence:
+    """Verify a complete engineering handoff solely from one fd-captured byte snapshot."""
+
+    repository = repository_root.expanduser().resolve(strict=True)
+    state = repository_state(repository)
+    if state.dirty:
+        raise EvidenceError("repository must be clean during evidence verification")
+    try:
+        manifest_payload, manifest_mode = files["manifest.json"]
+    except KeyError as error:
+        raise EvidenceError("snapshot manifest is missing") from error
+    manifest = _strict_evidence_json(manifest_payload, description="P0 manifest")
+    if not isinstance(manifest, dict):
+        raise EvidenceError("P0 manifest must contain an object")
+    validate_manifest(manifest)
+    if manifest["phase_status"] != "engineering_complete_waiting_for_human":
+        raise EvidenceError("snapshot is not a completed engineering handoff")
+    if manifest_mode != 0o400 or any(mode != 0o400 for _payload, mode in files.values()):
+        raise EvidenceError("snapshot file permissions are invalid")
+    if directories.get("") != 0o500 or any(mode != 0o500 for mode in directories.values()):
+        raise EvidenceError("snapshot directory permissions are invalid")
+    if (
+        manifest["session_id"] != session_path.name
+        or manifest["repository"]["commit"] != state.commit
+    ):
+        raise EvidenceError("snapshot session or repository binding is invalid")
+    if manifest["caveats"] != []:
+        raise EvidenceError("complete engineering snapshot must not contain caveats")
+    _reject_gate_claim_wording(manifest)
+    _verify_exact_command_argv(manifest, session_path, repository)
+    _verify_timestamp_order(manifest)
+    artifacts = tuple(
+        ArtifactRecord(item["path"], item["kind"], item["bytes"], item["sha256"])
+        for item in manifest["artifacts"]
+    )
+    artifact_map = {artifact.path: artifact for artifact in artifacts}
+    expected_layout = _expected_artifact_layout(manifest["identity"]["run_ids"])
+    if {path: artifact.kind for path, artifact in artifact_map.items()} != expected_layout:
+        raise EvidenceError("snapshot artifact inventory is not exact")
+    if set(files) != {*expected_layout, "manifest.json"}:
+        raise EvidenceError("snapshot file inventory is not exact")
+    required_directories = _expected_directory_layout(tuple(expected_layout)) | {"commands"}
+    if set(directories) != {"", *required_directories}:
+        raise EvidenceError("snapshot directory inventory is not exact")
+    for artifact in artifacts:
+        payload, _mode = files[artifact.path]
+        if len(payload) != artifact.bytes or hashlib.sha256(payload).hexdigest() != artifact.sha256:
+            raise EvidenceError("snapshot artifact bytes do not match manifest")
+    token = _SNAPSHOT_BYTES.set({path: payload for path, (payload, _mode) in files.items()})
+    try:
+        commit = manifest["repository"]["commit"]
+        snapshot_descriptor = -1
+        _verify_schema_and_wheel_artifacts(repository, commit, snapshot_descriptor, artifact_map)
+        _verify_compatibility_artifacts(manifest, snapshot_descriptor, artifact_map)
+        _verify_behavior_artifact(manifest, snapshot_descriptor, artifact_map)
+        _verify_identity_and_unity(
+            manifest,
+            session_path,
+            repository,
+            commit,
+            snapshot_descriptor,
+            artifact_map,
+            path_rechecks=False,
+        )
+    finally:
+        _SNAPSHOT_BYTES.reset(token)
+    if repository_state(repository) != state:
+        raise EvidenceError("repository changed during snapshot verification")
+    return CompletedSessionEvidence(20, 5, 15, True, True)

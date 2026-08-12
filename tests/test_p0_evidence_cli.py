@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
@@ -2433,6 +2434,94 @@ def test_p0_verifier_accepts_complete_fake_sealed_session_without_mutation(
     assert captured.err == ""
     assert _session_snapshot(session) == before
     _restore_tree_permissions(session)
+
+
+def _sealed_snapshot(session: Path) -> tuple[dict[str, tuple[bytes, int]], dict[str, int]]:
+    files: dict[str, tuple[bytes, int]] = {}
+    directories = {"": stat.S_IMODE(session.stat().st_mode)}
+    for path in session.rglob("*"):
+        relative = path.relative_to(session).as_posix()
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if path.is_dir():
+            directories[relative] = mode
+        else:
+            files[relative] = (path.read_bytes(), mode)
+    return files, directories
+
+
+def _trust_snapshot_repository(monkeypatch: pytest.MonkeyPatch, session: Path) -> None:
+    manifest = json.loads((session / "manifest.json").read_bytes())
+    state = RepositoryState(commit=manifest["repository"]["commit"], dirty=False)
+    monkeypatch.setattr(p0_evidence, "repository_state", lambda _repository: state)
+
+
+def test_snapshot_verifier_matches_path_verifier_on_complete_fixture(
+    complete_fake_sealed_session: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _trust_snapshot_repository(monkeypatch, complete_fake_sealed_session)
+    repository = Path(__file__).parents[1].resolve()
+    files, directories = _sealed_snapshot(complete_fake_sealed_session)
+    expected = p0_evidence.verify_completed_session(complete_fake_sealed_session, repository)
+    actual = p0_evidence.verify_completed_session_snapshot(
+        complete_fake_sealed_session, repository, files, directories
+    )
+    assert actual == expected
+
+
+def test_snapshot_verifier_context_isolated_across_concurrent_calls(
+    complete_fake_sealed_session: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _trust_snapshot_repository(monkeypatch, complete_fake_sealed_session)
+    repository = Path(__file__).parents[1].resolve()
+    files, directories = _sealed_snapshot(complete_fake_sealed_session)
+
+    def verify() -> object:
+        return p0_evidence.verify_completed_session_snapshot(
+            complete_fake_sealed_session, repository, files, directories
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(lambda _index: verify(), range(2)))
+    assert outcomes[0] == outcomes[1]
+    assert p0_evidence._SNAPSHOT_BYTES.get() is None
+
+
+def test_snapshot_verifier_rejects_retained_artifact_tamper(
+    complete_fake_sealed_session: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _trust_snapshot_repository(monkeypatch, complete_fake_sealed_session)
+    repository = Path(__file__).parents[1].resolve()
+    files, directories = _sealed_snapshot(complete_fake_sealed_session)
+    target = next(path for path in files if path != "manifest.json")
+    payload, mode = files[target]
+    files[target] = (payload + b"tamper", mode)
+    with pytest.raises(p0_evidence.EvidenceError, match="artifact bytes"):
+        p0_evidence.verify_completed_session_snapshot(
+            complete_fake_sealed_session, repository, files, directories
+        )
+
+
+def test_snapshot_verifier_resets_context_after_semantic_exception(
+    complete_fake_sealed_session: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _trust_snapshot_repository(monkeypatch, complete_fake_sealed_session)
+    repository = Path(__file__).parents[1].resolve()
+    files, directories = _sealed_snapshot(complete_fake_sealed_session)
+
+    def reject(*_args: object, **_kwargs: object) -> None:
+        assert p0_evidence._SNAPSHOT_BYTES.get() is not None
+        raise p0_evidence.EvidenceError("injected snapshot semantic failure")
+
+    monkeypatch.setattr(p0_evidence, "_verify_schema_and_wheel_artifacts", reject)
+    with pytest.raises(p0_evidence.EvidenceError, match="injected"):
+        p0_evidence.verify_completed_session_snapshot(
+            complete_fake_sealed_session, repository, files, directories
+        )
+    assert p0_evidence._SNAPSHOT_BYTES.get() is None
 
 
 @pytest.mark.parametrize(

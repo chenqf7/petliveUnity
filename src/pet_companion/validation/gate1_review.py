@@ -32,7 +32,7 @@ from pet_companion.validation.p0_evidence import (
     RepositoryState,
     _read_only_git_environment,
     repository_state,
-    verify_completed_session,
+    verify_completed_session_snapshot,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -51,6 +51,7 @@ _POST_ROOT_ANCHOR_HOOK: object | None = None
 _POST_STAGING_CREATE_HOOK: object | None = None
 _POST_MANIFEST_WRITE_HOOK: object | None = None
 _POST_LEDGER_CAPTURE_HOOK: object | None = None
+_POST_MANIFEST_PUBLISH_HOOK: object | None = None
 
 
 @dataclass(frozen=True)
@@ -530,8 +531,8 @@ def _repository_code_snapshot(
     repository: _DirectoryAnchor,
 ) -> tuple[tuple[str, _TreeSnapshot], ...]:
     snapshots: list[tuple[str, _TreeSnapshot]] = []
-    for relative in ("src", "scripts"):
-        descriptor = _open_relative_directory(repository.descriptor, (relative,))
+    for relative in ("src/pet_companion", "scripts", "contracts"):
+        descriptor = _open_relative_directory(repository.descriptor, _relative_components(relative))
         metadata = os.fstat(descriptor)
         anchor = _DirectoryAnchor(
             repository.path / relative,
@@ -540,7 +541,27 @@ def _repository_code_snapshot(
             metadata.st_ino,
         )
         try:
-            snapshots.append((relative, _tree_snapshot_anchor(anchor, f"repository {relative}")))
+            snapshot = _tree_snapshot_anchor(anchor, f"repository {relative}")
+            snapshots.append(
+                (
+                    relative,
+                    _TreeSnapshot(
+                        root=snapshot.root,
+                        directories=tuple(
+                            item
+                            for item in snapshot.directories
+                            if "__pycache__" not in PurePosixPath(item[0]).parts
+                        ),
+                        files=tuple(
+                            item
+                            for item in snapshot.files
+                            if "__pycache__" not in PurePosixPath(item[0]).parts
+                            and PurePosixPath(item[0]).suffix not in {".pyc", ".pyo"}
+                            and (relative == "contracts" or PurePosixPath(item[0]).suffix == ".py")
+                        ),
+                    ),
+                )
+            )
         finally:
             anchor.close()
     repository.verify()
@@ -807,6 +828,94 @@ def _seal_known_ledger(
     ledger.root.verify()
 
 
+def _publish_manifest_and_seal_root(
+    root: _DirectoryAnchor,
+    parent: _DirectoryAnchor,
+    payload: bytes,
+) -> None:
+    temporary = f".manifest-{uuid4().hex}.tmp"
+    descriptor: int | None = None
+    published_snapshot: _FileSnapshot | None = None
+    named = False
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            0o400,
+            dir_fd=root.descriptor,
+        )
+        offset = 0
+        while offset < len(payload):
+            offset += os.write(descriptor, payload[offset:])
+        os.fchmod(descriptor, 0o400)
+        os.fsync(descriptor)
+        metadata = os.fstat(descriptor)
+        published_snapshot = _FileSnapshot(
+            metadata.st_dev,
+            metadata.st_ino,
+            stat.S_IMODE(metadata.st_mode),
+            metadata.st_nlink,
+            metadata.st_size,
+            hashlib.sha256(payload).hexdigest(),
+        )
+        _publish_directory_no_replace(root.descriptor, temporary, MANIFEST_NAME)
+        named = True
+        published_payload, current = _read_anchor_file(
+            root, MANIFEST_NAME, "published Gate 1 manifest", _MAX_JSON_BYTES
+        )
+        if current != published_snapshot or published_payload != payload:
+            raise EvidenceError("published Gate 1 manifest binding changed")
+        try:
+            os.stat(temporary, dir_fd=root.descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise EvidenceError("temporary Gate 1 manifest name still exists")
+        expected_names = {
+            "reviews",
+            CANONICAL_PATH,
+            VERIFIER_OUTPUT_PATH,
+            MANIFEST_NAME,
+        }
+        if set(os.listdir(root.descriptor)) != expected_names:
+            raise EvidenceError("published Gate 1 root inventory is not exact")
+        _invoke_hook(_POST_MANIFEST_PUBLISH_HOOK, root.path)
+        os.fchmod(root.descriptor, 0o500)
+        published_payload, current = _read_anchor_file(
+            root, MANIFEST_NAME, "published Gate 1 manifest", _MAX_JSON_BYTES
+        )
+        if current != published_snapshot or published_payload != payload:
+            raise EvidenceError("published Gate 1 manifest changed before durability barrier")
+        os.fsync(root.descriptor)
+        if set(os.listdir(root.descriptor)) != expected_names:
+            raise EvidenceError("published Gate 1 root changed before parent durability barrier")
+        os.fsync(parent.descriptor)
+        root.verify()
+        parent.verify()
+    except BaseException:
+        try:
+            os.fchmod(root.descriptor, 0o700)
+            if named and published_snapshot is not None:
+                current_payload, current = _read_anchor_file(
+                    root, MANIFEST_NAME, "Gate 1 manifest rollback", _MAX_JSON_BYTES
+                )
+                if current == published_snapshot and current_payload == payload:
+                    os.unlink(MANIFEST_NAME, dir_fd=root.descriptor)
+            elif not named:
+                try:
+                    os.unlink(temporary, dir_fd=root.descriptor)
+                except FileNotFoundError:
+                    pass
+            os.fsync(root.descriptor)
+            os.fsync(parent.descriptor)
+        except OSError:
+            pass
+        raise
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 @contextmanager
 def _materialized_ledger(
     ledger: _TreeLedger,
@@ -1032,6 +1141,37 @@ def _materialize_identity_snapshot(
     return source, runs
 
 
+def _final_verifier_prefix() -> tuple[list[str], tuple[int, ...], Path, list[str]]:
+    marker = os.fspath(Path(__file__))
+    parts = PurePosixPath(marker).parts
+    if parts[:3] == ("/", "dev", "fd") and len(parts) > 4:
+        try:
+            archive_descriptor = int(parts[3])
+        except ValueError as error:
+            raise EvidenceError("verified runtime archive descriptor is invalid") from error
+        archive_path = f"/dev/fd/{archive_descriptor}"
+        return (
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                archive_path,
+                "--identity-verifier-worker",
+            ],
+            (archive_descriptor,),
+            Path("/"),
+            ["$PYTHON", "-I", "-B", "$RUNTIME_ARCHIVE", "--identity-verifier-worker"],
+        )
+    runtime = Path(__file__).resolve().parents[3]
+    verifier_script = runtime / "scripts/verify_identity_bakeoff.py"
+    return (
+        [sys.executable, "-I", "-B", os.fspath(verifier_script)],
+        (),
+        runtime,
+        ["$PYTHON", "-I", "-B", "$RUNTIME/scripts/verify_identity_bakeoff.py"],
+    )
+
+
 def _run_final_verifier_anchored(
     engineering: _DirectoryAnchor,
     engineering_ledger: _TreeLedger,
@@ -1058,14 +1198,15 @@ def _run_final_verifier_anchored(
     engineering_ledger.revalidate("materialized engineering session")
     if score_evidence.run_ids != frozenset(artifact_evidence.run_ids):
         raise EvidenceError("canonical score run IDs do not match engineering artifacts")
-    runtime = Path(__file__).resolve().parents[3]
-    verifier_script = runtime / "scripts/verify_identity_bakeoff.py"
-    score_descriptor = _open_anchor_file_descriptor(
-        review, CANONICAL_PATH, "canonical scores for final verifier"
-    )
+    verifier_prefix, runtime_descriptors, verifier_cwd, recorded_prefix = _final_verifier_prefix()
+    score_snapshot = tempfile.TemporaryFile()  # noqa: SIM115 - spans subprocess
+    score_snapshot.write(score_payload)
+    score_snapshot.flush()
+    score_snapshot.seek(0)
+    score_descriptor = score_snapshot.fileno()
     descriptor_path = Path("/dev/fd") / str(score_descriptor)
     if not descriptor_path.exists():
-        os.close(score_descriptor)
+        score_snapshot.close()
         raise EvidenceError("this platform cannot pass anchored score evidence safely")
     bundle = tempfile.TemporaryFile()  # noqa: SIM115 - closed across subprocess finally
     bundle.write(
@@ -1084,10 +1225,7 @@ def _run_final_verifier_anchored(
     bundle.seek(0)
     bundle_path = Path("/dev/fd") / str(bundle.fileno())
     argv = [
-        sys.executable,
-        "-I",
-        "-B",
-        os.fspath(verifier_script),
+        *verifier_prefix,
         "--anchored-bundle",
         os.fspath(bundle_path),
         "--scores",
@@ -1104,15 +1242,15 @@ def _run_final_verifier_anchored(
         try:
             result = subprocess.run(
                 argv,
-                cwd=runtime,
+                cwd=verifier_cwd,
                 env=environment,
                 capture_output=True,
                 check=False,
                 timeout=30,
-                pass_fds=(score_descriptor, bundle.fileno()),
+                pass_fds=(*runtime_descriptors, score_descriptor, bundle.fileno()),
             )
         finally:
-            os.close(score_descriptor)
+            score_snapshot.close()
             bundle.close()
     except (OSError, subprocess.SubprocessError) as error:
         raise EvidenceError("final identity verifier could not run") from error
@@ -1152,14 +1290,12 @@ def _run_final_verifier_anchored(
     else:
         raise EvidenceError("final identity verifier returned an untrusted exit code")
     recorded_argv = [
-        argument.replace(os.fspath(runtime), "$RUNTIME")
-        .replace(os.fspath(engineering.path), "$ENGINEERING_SESSION")
-        .replace(os.fspath(review.path), "$REVIEW_SESSION")
-        for argument in argv
+        *recorded_prefix,
+        "--anchored-bundle",
+        "$ENGINEERING_SESSION/$ANCHORED_IDENTITY_BUNDLE",
+        "--scores",
+        f"$REVIEW_SESSION/{CANONICAL_PATH}",
     ]
-    recorded_argv[0] = "$PYTHON"
-    recorded_argv[-3] = "$ENGINEERING_SESSION/$ANCHORED_IDENTITY_BUNDLE"
-    recorded_argv[-1] = f"$REVIEW_SESSION/{CANONICAL_PATH}"
     return (
         {
             "argv": recorded_argv,
@@ -1344,7 +1480,6 @@ def run_gate1_review(
     engineering_anchor = _open_existing_directory_anchor(engineering, "engineering session")
     engineering_ledger: _TreeLedger | None = None
     materialized_context: object | None = None
-    verified_engineering_path: Path | None = None
     verified_engineering_anchor: _DirectoryAnchor | None = None
     parent_anchor: _DirectoryAnchor | None = None
     staging_anchor: _DirectoryAnchor | None = None
@@ -1359,7 +1494,7 @@ def run_gate1_review(
             engineering_ledger, engineering.name, "engineering"
         )
         (
-            verified_engineering_path,
+            _verified_engineering_path,
             verified_engineering_anchor,
             verified_engineering_ledger,
         ) = materialized_context.__enter__()  # type: ignore[attr-defined]
@@ -1368,7 +1503,18 @@ def run_gate1_review(
             raise EvidenceError("repository must be clean for Gate 1")
         repository_before = _repository_code_snapshot(repository_anchor)
         _verify_runtime_sources(repository_anchor, state.commit)
-        verify_completed_session(verified_engineering_path, repository)
+        verify_completed_session_snapshot(
+            engineering,
+            repository,
+            {
+                path: (payload, snapshot.mode)
+                for path, (payload, snapshot) in engineering_ledger.files.items()
+            },
+            {
+                path: mode
+                for path, (_fd, _dev, _ino, mode, _names) in engineering_ledger.directories.items()
+            },
+        )
         verified_engineering_ledger.revalidate("materialized engineering session")
         engineering_ledger.revalidate("engineering session")
         repository_anchor.verify()
@@ -1473,7 +1619,18 @@ def run_gate1_review(
         )
         unsealed_ledger.close()
         unsealed_ledger = None
-        verify_completed_session(verified_engineering_path, repository)
+        verify_completed_session_snapshot(
+            engineering,
+            repository,
+            {
+                path: (payload, snapshot.mode)
+                for path, (payload, snapshot) in engineering_ledger.files.items()
+            },
+            {
+                path: mode
+                for path, (_fd, _dev, _ino, mode, _names) in engineering_ledger.directories.items()
+            },
+        )
         if repository_state(repository) != state:
             raise EvidenceError("repository state changed during Gate 1")
         if _repository_code_snapshot(repository_anchor) != repository_before:
@@ -1495,11 +1652,7 @@ def run_gate1_review(
         os.fsync(parent_anchor.descriptor)
         parent_anchor.verify()
         staging_ledger.revalidate("Gate 1 staging sidecar")
-        _write_anchor_file(staging_anchor, MANIFEST_NAME, retained_manifest)
-        os.chmod(MANIFEST_NAME, 0o400, dir_fd=staging_anchor.descriptor, follow_symlinks=False)
-        os.fsync(staging_anchor.descriptor)
-        staging_anchor.verify()
-        os.fchmod(staging_anchor.descriptor, 0o500)
+        _publish_manifest_and_seal_root(staging_anchor, parent_anchor, retained_manifest)
         published = True
         return output
     finally:
@@ -1559,10 +1712,7 @@ def _expected_tokenized_argv(
     engineering: Path, review_session: Path, engineering_manifest: dict[str, object]
 ) -> list[str]:
     actual = [
-        "$PYTHON",
-        "-I",
-        "-B",
-        "$RUNTIME/scripts/verify_identity_bakeoff.py",
+        *_final_verifier_prefix()[3],
         "--anchored-bundle",
         "$ENGINEERING_SESSION/$ANCHORED_IDENTITY_BUNDLE",
         "--scores",
@@ -1730,7 +1880,7 @@ def verify_gate1_session(
             engineering_ledger, engineering.name, "engineering"
         )
         (
-            verified_engineering,
+            _verified_engineering,
             verified_engineering_anchor,
             verified_engineering_ledger,
         ) = engineering_context.__enter__()  # type: ignore[attr-defined]
@@ -1745,7 +1895,18 @@ def verify_gate1_session(
             raise EvidenceError("repository must be clean for Gate 1 verification")
         repository_before = _repository_code_snapshot(repository_anchor)
         _verify_runtime_sources(repository_anchor, state_before.commit)
-        verify_completed_session(verified_engineering, repository)
+        verify_completed_session_snapshot(
+            engineering,
+            repository,
+            {
+                path: (payload, snapshot.mode)
+                for path, (payload, snapshot) in engineering_ledger.files.items()
+            },
+            {
+                path: mode
+                for path, (_fd, _dev, _ino, mode, _names) in engineering_ledger.directories.items()
+            },
+        )
         verified_engineering_ledger.revalidate("materialized engineering session")
         engineering_ledger.revalidate("engineering session")
         review_ledger.revalidate("Gate 1 sidecar")

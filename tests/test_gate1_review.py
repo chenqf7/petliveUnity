@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import zipfile
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
@@ -155,7 +156,9 @@ def fake_context(
     engineering = _write_engineering_session(tmp_path, commit)
     reviews = _write_reviews(tmp_path, (2, 2, 1, 2, 1, 1))
     monkeypatch.setattr(
-        gate1_review, "verify_completed_session", lambda _session, _repository: object()
+        gate1_review,
+        "verify_completed_session_snapshot",
+        lambda _session, _repository, _files, _directories: object(),
     )
     monkeypatch.setattr(
         gate1_review,
@@ -289,7 +292,11 @@ def test_runner_failure_does_not_publish_completed_sidecar(
     def reject(_session: Path, _repository: Path) -> object:
         raise EvidenceError("untrusted engineering")
 
-    monkeypatch.setattr(gate1_review, "verify_completed_session", reject)
+    monkeypatch.setattr(
+        gate1_review,
+        "verify_completed_session_snapshot",
+        lambda session, repository, _files, _directories: reject(session, repository),
+    )
     with pytest.raises(EvidenceError, match="untrusted engineering"):
         gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
 
@@ -426,7 +433,11 @@ def test_tampered_engineering_review_template_is_rejected_before_output_creation
             raise EvidenceError("review template changed")
         return object()
 
-    monkeypatch.setattr(gate1_review, "verify_completed_session", reject_tampered)
+    monkeypatch.setattr(
+        gate1_review,
+        "verify_completed_session_snapshot",
+        lambda session, repository, _files, _directories: reject_tampered(session, repository),
+    )
     with pytest.raises(EvidenceError, match="review template changed"):
         gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
 
@@ -751,9 +762,12 @@ def test_public_cli_ignores_valid_unchecked_hash_pyc_at_startup(tmp_path: Path) 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from pet_companion.validation.gate1_review import VALUE
-raise SystemExit(0 if '--isolated-worker' in sys.argv and VALUE == 'clean' else 2)
+raise SystemExit(0 if {'--isolated-worker', '--archive-worker'} & set(sys.argv) and VALUE == 'clean' else 2)
 """,
         encoding="utf-8",
+    )
+    (repository / "scripts/verify_identity_bakeoff.py").write_text(
+        "raise SystemExit(2)\n", encoding="utf-8"
     )
     (repository / "src/pet_companion/__init__.py").write_text("", encoding="utf-8")
     (package / "__init__.py").write_text("", encoding="utf-8")
@@ -815,6 +829,33 @@ raise SystemExit(0 if '--isolated-worker' in sys.argv and VALUE == 'clean' else 
     assert _snapshot(repository) == before
 
 
+def test_repository_runtime_snapshot_ignores_bytecode_but_detects_source_change(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    source = repository / "src/pet_companion/example.py"
+    script = repository / "scripts/example.py"
+    contract = repository / "contracts/example.json"
+    for path, payload in (
+        (source, "VALUE = 1\n"),
+        (script, "VALUE = 1\n"),
+        (contract, "{}\n"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+    anchor = gate1_review._open_existing_directory_anchor(repository, "repository")
+    try:
+        before = gate1_review._repository_code_snapshot(anchor)
+        cache = source.parent / "__pycache__"
+        cache.mkdir()
+        (cache / "example.cpython-312.pyc").write_bytes(b"ignored bytecode")
+        assert gate1_review._repository_code_snapshot(anchor) == before
+        source.write_text("VALUE = 2\n", encoding="utf-8")
+        assert gate1_review._repository_code_snapshot(anchor) != before
+    finally:
+        anchor.close()
+
+
 def test_public_cli_rejects_direct_isolated_worker_bypass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -836,7 +877,10 @@ def test_public_cli_rejects_direct_isolated_worker_bypass(
     assert capsys.readouterr().err == verifier.UNTRUSTED + "\n"
 
 
-def test_direct_worker_rejects_before_valid_malicious_pyc_can_execute(tmp_path: Path) -> None:
+@pytest.mark.parametrize("worker_flag", ["--isolated-worker", "--archive-worker"])
+def test_direct_worker_rejects_before_valid_malicious_pyc_can_execute(
+    tmp_path: Path, worker_flag: str
+) -> None:
     marker = tmp_path / "direct-worker-marker"
     malicious_source = tmp_path / "direct-malicious.py"
     malicious_source.write_text(
@@ -859,7 +903,7 @@ def test_direct_worker_rejects_before_valid_malicious_pyc_can_execute(tmp_path: 
             [
                 sys.executable,
                 str(REPOSITORY / "scripts/verify_gate1_review.py"),
-                "--isolated-worker",
+                worker_flag,
                 "--session",
                 "/untrusted/session",
                 "--engineering-session",
@@ -889,10 +933,204 @@ def test_post_publish_close_failure_does_not_turn_success_into_failure(
 
     def fail_staging_close(anchor: gate1_review._DirectoryAnchor) -> None:
         original_close(anchor)
-        if "-staging-" in anchor.path.name:
+        if anchor.path.name == "gate1":
             raise OSError("injected post-publish close failure")
 
     monkeypatch.setattr(gate1_review._DirectoryAnchor, "close", fail_staging_close)
     output = tmp_path / "gate1"
     assert gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY) == output
     assert (output / "manifest.json").is_file()
+
+
+def test_manifest_publish_failure_rolls_back_owned_manifest(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+
+    def reject(_root: Path) -> None:
+        raise OSError("injected after real manifest publication")
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", reject, raising=False)
+    output = tmp_path / "gate1"
+    with pytest.raises(OSError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert output.is_dir()
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
+def test_success_fsyncs_root_and_parent_after_final_mode_transition(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    calls: list[tuple[int, int]] = []
+    original_fsync = gate1_review.os.fsync
+
+    def record(descriptor: int) -> None:
+        metadata = os.fstat(descriptor)
+        calls.append((metadata.st_ino, stat.S_IMODE(metadata.st_mode)))
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(gate1_review.os, "fsync", record)
+    output = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert (output.stat().st_ino, 0o500) in calls
+    assert any(inode == output.parent.stat().st_ino for inode, _mode in calls)
+
+
+@pytest.mark.parametrize("failure", ["root_fchmod", "root_fsync", "parent_fsync"])
+def test_manifest_durability_failure_never_leaves_a_completed_sidecar(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    after_publish = False
+    injected = False
+    sync_index = 0
+    original_fchmod = gate1_review.os.fchmod
+    original_fsync = gate1_review.os.fsync
+
+    def published(_root: Path) -> None:
+        nonlocal after_publish
+        after_publish = True
+
+    def fail_fchmod(descriptor: int, mode: int) -> None:
+        nonlocal injected
+        if after_publish and not injected and failure == "root_fchmod" and mode == 0o500:
+            injected = True
+            raise OSError("injected root fchmod failure")
+        original_fchmod(descriptor, mode)
+
+    def fail_fsync(descriptor: int) -> None:
+        nonlocal injected, sync_index
+        if after_publish and not injected and failure in {"root_fsync", "parent_fsync"}:
+            sync_index += 1
+            target = 1 if failure == "root_fsync" else 2
+            if sync_index == target:
+                injected = True
+                raise OSError(f"injected {failure} failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", published)
+    monkeypatch.setattr(gate1_review.os, "fchmod", fail_fchmod)
+    monkeypatch.setattr(gate1_review.os, "fsync", fail_fsync)
+    with pytest.raises(OSError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert injected
+    assert output.is_dir()
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+    with pytest.raises(EvidenceError):
+        gate1_review.verify_gate1_session(output, engineering, REPOSITORY)
+
+
+def test_manifest_temp_name_rebind_is_detected_and_cannot_publish_completion(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    original_publish = gate1_review._publish_directory_no_replace
+
+    def rebind(parent_descriptor: int, source_name: str, target_name: str) -> None:
+        original_publish(parent_descriptor, source_name, target_name)
+        descriptor = os.open(
+            source_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o400,
+            dir_fd=parent_descriptor,
+        )
+        os.close(descriptor)
+
+    monkeypatch.setattr(gate1_review, "_publish_directory_no_replace", rebind)
+    with pytest.raises(EvidenceError, match="temporary.*still exists"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
+def test_manifest_source_name_substitution_preserves_competitor_and_fails_closed(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    competitor = b"competitor-owned-bytes"
+    original_publish = gate1_review._publish_directory_no_replace
+
+    def substitute(parent_descriptor: int, source_name: str, target_name: str) -> None:
+        os.unlink(source_name, dir_fd=parent_descriptor)
+        descriptor = os.open(
+            source_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o400,
+            dir_fd=parent_descriptor,
+        )
+        try:
+            os.write(descriptor, competitor)
+        finally:
+            os.close(descriptor)
+        original_publish(parent_descriptor, source_name, target_name)
+
+    monkeypatch.setattr(gate1_review, "_publish_directory_no_replace", substitute)
+    with pytest.raises(EvidenceError, match="binding changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert (output / "manifest.json").read_bytes() == competitor
+    with pytest.raises(EvidenceError):
+        gate1_review.verify_gate1_session(output, engineering, REPOSITORY)
+
+
+@pytest.mark.parametrize("script_name", ["run_gate1_review", "verify_gate1_review"])
+@pytest.mark.parametrize("mutation", ["bootstrap", "duplicate", "extra"])
+def test_runtime_archive_rejects_bootstrap_duplicate_and_extra_members(
+    tmp_path: Path, script_name: str, mutation: str
+) -> None:
+    script = _script(script_name)
+    expected = {
+        "__main__.py": script._ARCHIVE_BOOTSTRAP,
+        "gate_worker.py": b"worker",
+        "identity_verifier.py": b"identity",
+    }
+    archive_path = tmp_path / f"{script_name}-{mutation}.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for name, payload in expected.items():
+            if mutation == "bootstrap" and name == "__main__.py":
+                payload = b"print('untrusted')\n"
+            archive.writestr(name, payload)
+        if mutation == "duplicate":
+            archive.writestr("gate_worker.py", b"second worker")
+        elif mutation == "extra":
+            archive.writestr("extra.py", b"raise SystemExit(0)\n")
+    with pytest.raises(RuntimeError, match="duplicate|inventory|bytes"):
+        script._validate_archive_bytes(archive_path, expected)
+
+
+def test_public_cli_rejects_direct_archive_worker_bypass(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    verifier = _script("verify_gate1_review")
+    assert (
+        verifier._public_main(
+            [
+                "--archive-worker",
+                "--session",
+                "/untrusted/session",
+                "--engineering-session",
+                "/untrusted/engineering",
+                "--repository",
+                str(REPOSITORY),
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == verifier.UNTRUSTED + "\n"

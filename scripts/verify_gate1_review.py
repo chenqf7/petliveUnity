@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 verify_gate1_session = None
 EvidenceError = RuntimeError
@@ -23,6 +25,13 @@ EvidenceError = RuntimeError
 PASSED = "gate1_machine_evidence=passed human_review_provenance=unverified product_gate=no_go"
 FAILED = "gate1_machine_evidence=failed human_review_provenance=unverified product_gate=no_go"
 UNTRUSTED = "gate1_machine_evidence=untrusted human_review_provenance=unverified product_gate=no_go"
+
+_ARCHIVE_BOOTSTRAP = (
+    b"import runpy,sys\n"
+    b"identity=sys.argv[1:2]==['--identity-verifier-worker']\n"
+    b"identity and sys.argv.pop(1)\n"
+    b"runpy.run_module('identity_verifier' if identity else 'gate_worker', run_name='__main__')\n"
+)
 
 
 def _parser(*, worker: bool) -> argparse.ArgumentParser:
@@ -178,12 +187,98 @@ def _isolated_argv(args: argparse.Namespace, repository: Path) -> list[str]:
     ]
 
 
+def _runtime_archive(runtime: Path) -> BinaryIO:
+    archive = tempfile.TemporaryFile()  # noqa: SIM115 - returned to caller
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+        output.writestr(
+            "__main__.py",
+            _ARCHIVE_BOOTSTRAP,
+        )
+        output.write(runtime / "scripts/verify_gate1_review.py", "gate_worker.py")
+        output.write(runtime / "scripts/verify_identity_bakeoff.py", "identity_verifier.py")
+        for path in sorted((runtime / "src/pet_companion").rglob("*.py")):
+            output.write(path, path.relative_to(runtime / "src").as_posix())
+        for path in sorted((runtime / "contracts").rglob("*")):
+            if path.is_file():
+                output.write(path, path.relative_to(runtime).as_posix())
+        for path in sorted((runtime / "scripts").glob("*.py")):
+            output.write(path, f"scripts/{path.name}")
+    archive.flush()
+    archive.seek(0)
+    os.fchmod(archive.fileno(), 0o400)
+    read_only = os.open(f"/dev/fd/{archive.fileno()}", os.O_RDONLY)
+    archive.close()
+    return os.fdopen(read_only, "rb")
+
+
+def _validate_archive_worker(repository: Path, commit: str) -> None:
+    marker = os.fspath(Path(__file__))
+    if not marker.startswith("/dev/fd/") or "/gate_worker.py" not in marker:
+        raise RuntimeError("archive worker is not executing from an inherited fd")
+    archive_path = marker.split("/gate_worker.py", 1)[0]
+    root, current = _clean_repository(repository)
+    if current != commit:
+        raise RuntimeError("archive worker commit differs from clean repository")
+    committed = _git(root, "archive", "--format=tar", commit, text=False)
+    assert isinstance(committed, bytes)
+    expected: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(committed), mode="r:") as source:
+        for member in source.getmembers():
+            if not member.isreg():
+                continue
+            path = PurePosixPath(member.name)
+            if not (
+                (path.parts[:2] == ("src", "pet_companion") and path.suffix == ".py")
+                or (path.parts[:1] == ("scripts",) and path.suffix == ".py")
+                or path.parts[:1] == ("contracts",)
+            ):
+                continue
+            extracted = source.extractfile(member)
+            if extracted is not None:
+                name = (
+                    path.relative_to("src").as_posix()
+                    if path.parts[0] == "src"
+                    else path.as_posix()
+                )
+                expected[name] = extracted.read()
+    expected_archive = {
+        "__main__.py": _ARCHIVE_BOOTSTRAP,
+        "gate_worker.py": expected["scripts/verify_gate1_review.py"],
+        "identity_verifier.py": expected["scripts/verify_identity_bakeoff.py"],
+        **expected,
+    }
+    _validate_archive_bytes(archive_path, expected_archive)
+
+
+def _validate_archive_bytes(archive_path: str | Path, expected_archive: dict[str, bytes]) -> None:
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise RuntimeError("archive worker contains duplicate members")
+        for name in names:
+            path = PurePosixPath(name)
+            if (
+                path.is_absolute()
+                or not path.parts
+                or any(part in {"", ".", ".."} for part in path.parts)
+            ):
+                raise RuntimeError("archive worker contains an unsafe member")
+        if set(names) != set(expected_archive):
+            raise RuntimeError("archive worker inventory differs from clean commit")
+        actual = {name: archive.read(name) for name in names}
+        if actual != expected_archive:
+            raise RuntimeError("archive worker bytes differ from clean commit")
+
+
 def _public_main(argv: Sequence[str] | None = None) -> int:
     outer = argparse.ArgumentParser(add_help=False)
     outer.add_argument("--isolated-worker", action="store_true")
+    outer.add_argument("--archive-worker", action="store_true")
     known, remaining = outer.parse_known_args(argv)
     if known.isolated_worker:
         return _worker_main(remaining, enforce_runtime=True)
+    if known.archive_worker:
+        return _worker_main(remaining, enforce_runtime=False, enforce_archive=True)
     args = _parser(worker=False).parse_args(remaining)
     try:
         repository, commit = _clean_repository(args.repository)
@@ -192,19 +287,31 @@ def _public_main(argv: Sequence[str] | None = None) -> int:
             os.chmod(runtime, 0o700)
             _export_runtime(repository, commit, runtime)
             args.runtime_commit = commit
-            result = subprocess.run(
-                _isolated_argv(args, repository),
-                cwd=runtime,
-                env=_git_environment(),
-                check=False,
-            )
+            archive = _runtime_archive(runtime)
+            worker_argv = _isolated_argv(args, repository)
+            worker_argv[3:5] = [f"/dev/fd/{archive.fileno()}", "--archive-worker"]
+            try:
+                result = subprocess.run(
+                    worker_argv,
+                    cwd=runtime,
+                    env=_git_environment(),
+                    check=False,
+                    pass_fds=(archive.fileno(),),
+                )
+            finally:
+                archive.close()
             return result.returncode
     except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
         print(UNTRUSTED, file=sys.stderr)
         return 2
 
 
-def _worker_main(argv: Sequence[str] | None = None, *, enforce_runtime: bool = False) -> int:
+def _worker_main(
+    argv: Sequence[str] | None = None,
+    *,
+    enforce_runtime: bool = False,
+    enforce_archive: bool = False,
+) -> int:
     runtime = Path(__file__).resolve().parents[1]
     args = _parser(worker=True).parse_args(argv)
     if enforce_runtime:
@@ -213,6 +320,20 @@ def _worker_main(argv: Sequence[str] | None = None, *, enforce_runtime: bool = F
                 raise RuntimeError("isolated runtime commit is missing")
             _validate_isolated_runtime(runtime, args.repository, args.runtime_commit)
         except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
+            print(UNTRUSTED, file=sys.stderr)
+            return 2
+    if enforce_archive:
+        try:
+            if args.runtime_commit is None:
+                raise RuntimeError("archive worker commit is missing")
+            _validate_archive_worker(args.repository, args.runtime_commit)
+        except (
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            tarfile.TarError,
+            zipfile.BadZipFile,
+        ):
             print(UNTRUSTED, file=sys.stderr)
             return 2
     sys.path.insert(0, os.fspath(runtime / "src"))
