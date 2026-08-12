@@ -1106,15 +1106,26 @@ async def test_invalid_imagegen_skill_probe_degrades(
     ("initialize_result", "expected_version"),
     [
         ({"userAgent": "codex-cli/0.146 Codex Desktop/2.3.4 extra"}, "2.3.4"),
+        (
+            {
+                "userAgent": (
+                    "petlive/0.146.0-alpha.9.2 (Mac OS 26.3.0; arm64) unknown (petlive; 0.1.0)"
+                )
+            },
+            "0.146.0-alpha.9.2",
+        ),
         ({"userAgent": "Codex Desktop/"}, None),
         ({"userAgent": "prefixCodex Desktop/9.9.9"}, None),
+        ({"userAgent": "prefixpetlive/9.9.9"}, None),
+        ({"userAgent": "other petlive/9.9.9"}, None),
+        ({"userAgent": "petlive/account@example.invalid/Users/private"}, None),
         ({"userAgent": "Codex Desktop/account@example.invalid/Users/private"}, None),
         ({"userAgent": f"Codex Desktop/{'x' * 65}"}, None),
         ({"userAgent": 146}, None),
         ({}, None),
     ],
 )
-async def test_initialize_only_retains_desktop_version_token_without_degrading(
+async def test_initialize_only_retains_supported_version_token_without_degrading(
     tmp_path: Path,
     initialize_result: dict[str, object],
     expected_version: str | None,

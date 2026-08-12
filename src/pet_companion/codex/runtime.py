@@ -1781,6 +1781,11 @@ class CodexRuntime:
             rf"(?:^|\s)Codex Desktop/({_VERSION_TOKEN_PATTERN})(?=\s|$)",
             user_agent,
         )
+        if match is None:
+            match = re.match(
+                rf"petlive/({_VERSION_TOKEN_PATTERN})(?=\s|$)",
+                user_agent,
+            )
         return match.group(1) if match is not None else None
 
     @staticmethod
