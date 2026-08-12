@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from io import BytesIO
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from PIL import Image
+
+from pet_companion.identity.artifact_evidence import verify_identity_bundle
+from pet_companion.identity.evidence import EvidenceError
+from pet_companion.validation import product_proof
+
+REPOSITORY = Path(__file__).parents[1].resolve()
+SENTINELS = (
+    "LoadsExternalIdentityBundle",
+    "ValidationOverlayShowsAngleActionAndSource",
+    "OfflineFallbackSourceIsVisible",
+    "AutonomousSourceIsVisible",
+)
+CHECKLIST_FIELDS = (
+    "front",
+    "three_quarter",
+    "side",
+    "server_source",
+    "offline_source",
+    "autonomous_source",
+    "current_action",
+    "source_authorization",
+)
+
+
+def _script(name: str) -> ModuleType:
+    path = REPOSITORY / "scripts" / f"{name}.py"
+    if not path.is_file():
+        pytest.fail(f"scripts/{name}.py does not exist", pytrace=False)
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    with Image.new("RGB", (3, 2), color=color) as image:
+        output = BytesIO()
+        image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _write_identity_bundle(root: Path) -> tuple[Path, Path]:
+    source = root / "private-source.png"
+    source_payload = _png_bytes((20, 30, 40))
+    source.write_bytes(source_payload)
+    bundle = root / "private-bundle"
+    bundle.mkdir()
+    views: list[dict[str, object]] = []
+    for index, view in enumerate(("front", "three_quarter", "side"), start=1):
+        payload = _png_bytes((index, index + 1, index + 2))
+        (bundle / f"{view}.png").write_bytes(payload)
+        views.append(
+            {
+                "name": view,
+                "file": f"{view}.png",
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "width": 3,
+                "height": 2,
+            }
+        )
+    (bundle / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "source_sha256": hashlib.sha256(source_payload).hexdigest(),
+                "sheet_sha256": "a" * 64,
+                "mime_type": "image/png",
+                "views": views,
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return source, bundle
+
+
+def _write_playmode_xml(path: Path) -> None:
+    cases = "".join(f'<test-case name="{name}" result="Passed" />' for name in SENTINELS)
+    path.write_text(
+        '<test-run testcasecount="4" total="4" passed="4" failed="0" skipped="0" '
+        f'inconclusive="0" unity-version="6000.3.20f1">{cases}</test-run>',
+        encoding="utf-8",
+    )
+
+
+@pytest.fixture
+def private_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    engineering = tmp_path / "engineering-session"
+    engineering.mkdir()
+    (engineering / "manifest.json").write_text(
+        json.dumps(
+            {
+                "session_id": engineering.name,
+                "repository": {"commit": "a" * 40},
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    gate1 = tmp_path / "gate1-session"
+    gate1.mkdir()
+    (gate1 / "manifest.json").write_text(
+        json.dumps({"review_session_id": gate1.name}) + "\n", encoding="utf-8"
+    )
+    authorization = tmp_path / "authorization.json"
+    authorization.write_text(
+        json.dumps({"recorded_at_utc": "2026-08-12T01:02:03Z", "source_use_authorized": True}),
+        encoding="utf-8",
+    )
+    owner_review = tmp_path / "owner-review.json"
+    owner_review.write_text(
+        json.dumps({"reviewed_at_utc": "2026-08-12T01:03:04Z", "likeness_accepted": True}),
+        encoding="utf-8",
+    )
+    source, bundle = _write_identity_bundle(tmp_path)
+    playmode = tmp_path / "playmode.xml"
+    _write_playmode_xml(playmode)
+    recording = tmp_path / "demo.mov"
+    recording.write_bytes(b"\x00\x00\x00\x18ftypqt  " + b"private-recording")
+    checklist = tmp_path / "checklist.json"
+    checklist.write_text(json.dumps(dict.fromkeys(CHECKLIST_FIELDS, True)), encoding="utf-8")
+    monkeypatch.setattr(product_proof, "verify_completed_session", lambda *_args: object())
+    monkeypatch.setattr(product_proof, "verify_gate1_session", lambda *_args: "passed")
+    return {
+        "engineering_session": engineering,
+        "gate1_session": gate1,
+        "authorization_record": authorization,
+        "owner_review_record": owner_review,
+        "source": source,
+        "bundle_dir": bundle,
+        "playmode_xml": playmode,
+        "recording": recording,
+        "checklist": checklist,
+    }
+
+
+def _build_complete(tmp_path: Path, private_inputs: dict[str, Path]) -> Path:
+    output = tmp_path / "private-proof"
+    product_proof.build_product_proof(
+        output_dir=output,
+        repository_root=REPOSITORY,
+        **private_inputs,
+    )
+    return output
+
+
+def _snapshot(root: Path) -> tuple[tuple[str, int, str], ...]:
+    values: list[tuple[str, int, str]] = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_file():
+            values.append(
+                (
+                    relative,
+                    stat.S_IMODE(path.stat().st_mode),
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+        else:
+            values.append((relative + "/", stat.S_IMODE(path.stat().st_mode), ""))
+    return tuple(values)
+
+
+def test_verify_identity_bundle_accepts_exact_single_bundle(tmp_path: Path) -> None:
+    source, bundle = _write_identity_bundle(tmp_path)
+
+    evidence = verify_identity_bundle(source, bundle)
+
+    assert evidence.run_ids == (bundle.name,)
+    assert evidence.view_count == 3
+
+
+def test_builder_seals_complete_private_sidecar_without_product_go(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    source_before = private_inputs["source"].read_bytes()
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+
+    assert manifest["phase_status"] == "complete_waiting_for_owner_confirmation"
+    assert manifest["owner_final_confirmation"] is False
+    assert len(manifest["artifacts"]) == 10
+    assert {item["kind"] for item in manifest["artifacts"]} == set(product_proof.ARTIFACT_KINDS)
+    assert private_inputs["source"].read_bytes() == source_before
+    assert stat.S_IMODE(output.stat().st_mode) == 0o500
+    assert all(
+        stat.S_IMODE(path.stat().st_mode) == 0o400 for path in output.rglob("*") if path.is_file()
+    )
+    assert "product_gate" not in manifest
+    assert str(manifest).find(hashlib.sha256(source_before).hexdigest()) >= 0
+
+
+def test_builder_with_missing_optional_media_seals_waiting(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    output = tmp_path / "waiting-proof"
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["artifacts"] == []
+    assert all(
+        manifest[field] is None
+        for field in (
+            "gate1_evidence",
+            "authorization",
+            "owner_review",
+            "private_identity",
+            "unity",
+            "recording",
+        )
+    )
+
+
+def test_false_checklist_is_valid_waiting_not_complete(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    checklist = private_inputs["checklist"]
+    values = json.loads(checklist.read_text(encoding="utf-8"))
+    values["offline_source"] = False
+    checklist.write_text(json.dumps(values), encoding="utf-8")
+
+    output = _build_complete(tmp_path, private_inputs)
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+
+
+def test_missing_sentinel_is_valid_waiting_not_complete(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    playmode = private_inputs["playmode_xml"]
+    payload = playmode.read_text(encoding="utf-8").replace(
+        '<test-case name="AutonomousSourceIsVisible" result="Passed" />', ""
+    )
+    playmode.write_text(payload, encoding="utf-8")
+
+    output = _build_complete(tmp_path, private_inputs)
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["unity"]["sentinels"] == list(SENTINELS[:-1])
+
+
+def test_source_without_bundle_is_copied_as_valid_waiting_media(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    output = tmp_path / "source-only-proof"
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        source=private_inputs["source"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["private_identity"] is None
+    assert [(item["path"], item["kind"]) for item in manifest["artifacts"]] == [
+        ("identity/source.png", "real_cat_source")
+    ]
+
+
+def test_partial_optional_components_are_retained_as_waiting(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    output = tmp_path / "partial-proof"
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        authorization_record=private_inputs["authorization_record"],
+        recording=private_inputs["recording"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["authorization"]["source_use_authorized"] is True
+    assert manifest["recording"] is None
+    assert {item["kind"] for item in manifest["artifacts"]} == {
+        "authorization_record",
+        "recording",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "payload"),
+    [
+        ("authorization_record", {"recorded_at_utc": "bad", "source_use_authorized": True}),
+        ("owner_review_record", {"reviewed_at_utc": "2026-08-12T01:03:04Z"}),
+        ("checklist", {"front": True}),
+    ],
+)
+def test_supplied_malformed_json_is_integrity_error_and_leaves_no_manifest(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    field: str,
+    payload: dict[str, object],
+) -> None:
+    private_inputs[field].write_text(json.dumps(payload), encoding="utf-8")
+    output = tmp_path / "private-proof"
+
+    with pytest.raises(EvidenceError):
+        product_proof.build_product_proof(
+            output_dir=output,
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+    assert not (output / "manifest.json").exists()
+
+
+def test_supplied_failed_gate1_is_rejected(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(product_proof, "verify_gate1_session", lambda *_args: "failed")
+
+    with pytest.raises(EvidenceError, match="Gate 1"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
+@pytest.mark.parametrize("mutation", ["artifact", "recording-summary", "identity-summary"])
+def test_independent_verifier_rejects_tampering_or_cross_reference_mismatch(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    mutation: str,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    os.chmod(output, 0o700)
+    if mutation == "artifact":
+        target = output / "recording/demo.mov"
+        os.chmod(target, 0o600)
+        target.write_bytes(target.read_bytes() + b"tampered")
+        os.chmod(target, 0o400)
+    else:
+        manifest_path = output / "manifest.json"
+        os.chmod(manifest_path, 0o600)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if mutation == "recording-summary":
+            manifest["recording"]["bytes"] += 1
+        else:
+            manifest["private_identity"]["views"][0]["width"] += 1
+        manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+        os.chmod(manifest_path, 0o400)
+    os.chmod(output, 0o500)
+
+    with pytest.raises(EvidenceError):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+
+def test_independent_verifier_returns_complete_and_waiting(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    complete = _build_complete(tmp_path, private_inputs)
+    waiting = tmp_path / "waiting-proof"
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=waiting,
+        repository_root=REPOSITORY,
+    )
+
+    assert (
+        product_proof.verify_product_proof_session(
+            complete,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+        == "complete"
+    )
+    assert (
+        product_proof.verify_product_proof_session(
+            waiting, private_inputs["engineering_session"], REPOSITORY
+        )
+        == "waiting"
+    )
+
+
+def test_recording_requires_ftyp_magic(tmp_path: Path, private_inputs: dict[str, Path]) -> None:
+    private_inputs["recording"].write_bytes(b"not-a-movie")
+
+    with pytest.raises(EvidenceError, match="recording"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
+@pytest.mark.parametrize("unsafe_kind", ["symlink", "hardlink"])
+def test_recording_must_be_single_link_regular_non_symlink(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    unsafe_kind: str,
+) -> None:
+    original = private_inputs["recording"]
+    unsafe = tmp_path / "unsafe.mov"
+    if unsafe_kind == "symlink":
+        unsafe.symlink_to(original)
+    else:
+        os.link(original, unsafe)
+    private_inputs["recording"] = unsafe
+
+    with pytest.raises(EvidenceError, match="single-link|symlink"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
+def test_supplied_malformed_or_unsafe_playmode_xml_is_integrity_error(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    private_inputs["playmode_xml"].write_bytes(
+        b'<!DOCTYPE x [<!ENTITY e "bad">]><test-run testcasecount="1">&e;</test-run>'
+    )
+
+    with pytest.raises(EvidenceError, match="XML"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
+def test_output_must_be_fresh_and_outside_repository_and_evidence_roots(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    with pytest.raises(EvidenceError):
+        product_proof.build_product_proof(
+            engineering_session=private_inputs["engineering_session"],
+            output_dir=existing,
+            repository_root=REPOSITORY,
+        )
+    with pytest.raises(EvidenceError):
+        product_proof.build_product_proof(
+            engineering_session=private_inputs["engineering_session"],
+            output_dir=REPOSITORY / "private-proof",
+            repository_root=REPOSITORY,
+        )
+
+
+def test_build_preserves_reference_sessions_and_writes_manifest_last(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering_before = _snapshot(private_inputs["engineering_session"])
+    gate1_before = _snapshot(private_inputs["gate1_session"])
+    order: list[str] = []
+    original_write = product_proof._write_file
+
+    def record_write(root: Path, relative: str, payload: bytes) -> None:
+        order.append(relative)
+        original_write(root, relative, payload)
+
+    monkeypatch.setattr(product_proof, "_write_file", record_write)
+
+    _build_complete(tmp_path, private_inputs)
+
+    assert order[-1] == "manifest.json"
+    assert _snapshot(private_inputs["engineering_session"]) == engineering_before
+    assert _snapshot(private_inputs["gate1_session"]) == gate1_before
+
+
+def test_builder_failure_leaves_no_completed_session(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "failed-proof"
+    original_write = product_proof._write_file
+
+    def fail_on_manifest(root: Path, relative: str, payload: bytes) -> None:
+        if relative == "manifest.json":
+            raise OSError("injected manifest failure")
+        original_write(root, relative, payload)
+
+    monkeypatch.setattr(product_proof, "_write_file", fail_on_manifest)
+
+    with pytest.raises(EvidenceError):
+        product_proof.build_product_proof(
+            output_dir=output,
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+    assert not output.exists()
+    with pytest.raises(EvidenceError):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+        )
+
+
+def test_cli_exit_contract_never_prints_product_go(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    complete = _build_complete(tmp_path, private_inputs)
+    waiting = tmp_path / "waiting-proof"
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=waiting,
+        repository_root=REPOSITORY,
+    )
+    verifier = _script("verify_product_proof")
+    monkey_values = {
+        str(complete): "complete",
+        str(waiting): "waiting",
+    }
+    verifier.verify_product_proof_session = lambda session, *_args, **_kwargs: monkey_values[
+        str(session)
+    ]
+    assert verifier.main(["--session", str(complete), "--engineering-session", "eng"]) == 0
+    complete_line = capsys.readouterr().out
+    assert complete_line == (
+        "product_proof=complete owner_confirmation=required product_gate=no_go\n"
+    )
+    assert verifier.main(["--session", str(waiting), "--engineering-session", "eng"]) == 1
+    waiting_line = capsys.readouterr().out
+    assert waiting_line == (
+        "product_proof=waiting owner_confirmation=not_ready product_gate=no_go\n"
+    )
+    verifier.verify_product_proof_session = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        EvidenceError("bad proof")
+    )
+    assert verifier.main(["--session", "bad", "--engineering-session", "eng"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "product_gate" not in captured.err
+
+
+def test_builder_cli_has_exact_arguments_and_maps_integrity_errors_to_two() -> None:
+    builder = _script("build_product_proof")
+    assert {
+        option
+        for action in builder._parser()._actions
+        for option in action.option_strings
+        if option.startswith("--") and option != "--help"
+    } == {
+        "--engineering-session",
+        "--gate1-session",
+        "--authorization-record",
+        "--owner-review-record",
+        "--source",
+        "--bundle-dir",
+        "--playmode-xml",
+        "--recording",
+        "--checklist",
+        "--output-dir",
+    }
+    assert builder.main([]) == 2
+
+
+def test_verifier_rejects_extra_empty_directory(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    os.chmod(output, 0o700)
+    extra = output / "extra"
+    extra.mkdir()
+    os.chmod(extra, 0o500)
+    os.chmod(output, 0o500)
+
+    with pytest.raises(EvidenceError, match="inventory"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+
+def test_verifier_rejects_extra_file_and_hardlinked_artifact(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    os.chmod(output, 0o700)
+    extra = output / "extra.txt"
+    extra.write_text("extra", encoding="utf-8")
+    os.chmod(extra, 0o400)
+    target = output / "authorization.json"
+    duplicate = tmp_path / "authorization-link.json"
+    os.link(target, duplicate)
+    os.chmod(output, 0o500)
+
+    with pytest.raises(EvidenceError, match="inventory|single-link"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+
+def test_public_cli_usage_works_with_isolated_python_environment() -> None:
+    environment = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": "/definitely/not/the/repository",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for script in ("build_product_proof.py", "verify_product_proof.py"):
+        result = subprocess.run(
+            [sys.executable, "-I", str(REPOSITORY / "scripts" / script), "--help"],
+            cwd=Path("/"),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0
+        assert result.stdout.startswith("usage:")

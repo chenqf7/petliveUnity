@@ -49,7 +49,19 @@
       "type": "array",
       "maxItems": 10,
       "uniqueItems": true,
-      "items": {"$ref": "#/$defs/artifact"}
+      "items": {"$ref": "#/$defs/artifact"},
+      "allOf": [
+        {"contains": {"properties": {"kind": {"const": "authorization_record"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "owner_review_record"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "real_cat_source"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "identity_manifest"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "identity_front"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "identity_three_quarter"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "identity_side"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "unity_playmode_xml"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "recording"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"kind": {"const": "recording_checklist"}}}, "minContains": 0, "maxContains": 1}
+      ]
     },
     "owner_final_confirmation": {"const": false}
   },
@@ -268,7 +280,19 @@
         },
         "bytes": {"type": "integer", "minimum": 1},
         "sha256": {"$ref": "#/$defs/sha256"}
-      }
+      },
+      "oneOf": [
+        {"properties": {"kind": {"const": "authorization_record"}, "path": {"const": "authorization.json"}}},
+        {"properties": {"kind": {"const": "owner_review_record"}, "path": {"const": "owner-review.json"}}},
+        {"properties": {"kind": {"const": "real_cat_source"}, "path": {"const": "identity/source.png"}}},
+        {"properties": {"kind": {"const": "identity_manifest"}, "path": {"enum": ["identity/manifest.json", "identity/bundle/manifest.json"]}}},
+        {"properties": {"kind": {"const": "identity_front"}, "path": {"enum": ["identity/front.png", "identity/bundle/front.png"]}}},
+        {"properties": {"kind": {"const": "identity_three_quarter"}, "path": {"enum": ["identity/three-quarter.png", "identity/three_quarter.png", "identity/bundle/three_quarter.png"]}}},
+        {"properties": {"kind": {"const": "identity_side"}, "path": {"enum": ["identity/side.png", "identity/bundle/side.png"]}}},
+        {"properties": {"kind": {"const": "unity_playmode_xml"}, "path": {"const": "unity/playmode.xml"}}},
+        {"properties": {"kind": {"const": "recording"}, "path": {"const": "recording/demo.mov"}}},
+        {"properties": {"kind": {"const": "recording_checklist"}, "path": {"const": "recording/checklist.json"}}}
+      ]
     },
     "completeReadiness": {
       "properties": {

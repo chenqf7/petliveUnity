@@ -314,6 +314,38 @@ def verify_identity_artifacts(
     )
 
 
+def verify_identity_bundle(source_path: Path, bundle_dir: Path) -> ArtifactEvidence:
+    """Verify one exact private three-view bundle against its real source image."""
+
+    resolved_bundle = _require_safe_path(
+        bundle_dir,
+        "identity bundle directory",
+        directory=True,
+        missing_message=f"cannot read identity bundle {bundle_dir}: does not exist",
+    )
+    try:
+        entries = tuple(sorted(path.name for path in bundle_dir.iterdir()))
+    except OSError as error:
+        raise EvidenceError(f"cannot read identity bundle {bundle_dir}: {error}") from error
+    expected = ("front.png", "manifest.json", "side.png", "three_quarter.png")
+    if entries != expected:
+        raise EvidenceError(
+            "identity bundle inventory must contain exactly manifest and three views"
+        )
+    source_sha256 = _validate_run(bundle_dir, resolved_bundle.parent)
+    _require_safe_path(
+        source_path,
+        "private identity source",
+        directory=False,
+        missing_message=f"cannot read private identity source {source_path}: does not exist",
+    )
+    source_bytes = _read_file_bytes(source_path, "private identity source")
+    _read_png_size(source_bytes, f"private identity source {source_path}")
+    if hashlib.sha256(source_bytes).hexdigest() != source_sha256:
+        raise EvidenceError("private identity source sha256 does not match bundle manifest")
+    return ArtifactEvidence((bundle_dir.name,), source_sha256, len(VIEW_NAMES))
+
+
 def verify_identity_artifact_bytes(
     source_bytes: bytes,
     run_files: dict[str, bytes],
@@ -377,4 +409,9 @@ def verify_identity_artifact_bytes(
     return ArtifactEvidence(run_ids, source_sha256, len(run_ids) * len(VIEW_NAMES))
 
 
-__all__ = ["ArtifactEvidence", "verify_identity_artifact_bytes", "verify_identity_artifacts"]
+__all__ = [
+    "ArtifactEvidence",
+    "verify_identity_artifact_bytes",
+    "verify_identity_artifacts",
+    "verify_identity_bundle",
+]
