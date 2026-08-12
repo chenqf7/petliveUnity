@@ -1327,6 +1327,155 @@ def test_manifest_mutation_during_durability_barrier_cannot_report_success(
     assert not (output / "manifest.json").exists()
 
 
+@pytest.mark.parametrize("mutation", ["same_inode", "public_name"])
+def test_final_manifest_read_detects_post_read_mutation(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    calls = 0
+    original_pread = gate1_review.os.pread
+
+    def mutate_after_read(descriptor: int, size: int, offset: int) -> bytes:
+        nonlocal calls
+        retained = original_pread(descriptor, size, offset)
+        calls += 1
+        if calls != 2:
+            return retained
+        manifest = output / "manifest.json"
+        if mutation == "same_inode":
+            os.chmod(manifest, 0o600)
+            manifest.write_bytes(b"x" * len(retained))
+            os.chmod(manifest, 0o400)
+        else:
+            os.chmod(output, 0o700)
+            original = output / ".original-manifest"
+            manifest.rename(original)
+            manifest.write_bytes(b"x" * len(retained))
+            os.chmod(manifest, 0o400)
+            original.unlink()
+            os.chmod(output, 0o500)
+        return retained
+
+    monkeypatch.setattr(gate1_review.os, "pread", mutate_after_read)
+    with pytest.raises(EvidenceError, match="manifest changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert calls >= 2
+    assert not (output / "manifest.json").exists() or mutation == "public_name"
+
+
+@pytest.mark.parametrize("manifest_read", [2, 3])
+def test_artifact_mutation_during_final_manifest_read_is_detected(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    manifest_read: int,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    calls = 0
+    original_pread = gate1_review.os.pread
+
+    def mutate_artifact_after_read(descriptor: int, size: int, offset: int) -> bytes:
+        nonlocal calls
+        retained = original_pread(descriptor, size, offset)
+        calls += 1
+        if calls == manifest_read:
+            canonical = output / gate1_review.CANONICAL_PATH
+            os.chmod(canonical, 0o600)
+            canonical.write_bytes(canonical.read_bytes() + b"late-artifact-mutation")
+        return retained
+
+    monkeypatch.setattr(gate1_review.os, "pread", mutate_artifact_after_read)
+    with pytest.raises(EvidenceError, match="artifact.*changed|file changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert calls >= manifest_read
+    assert not (output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("mutation", ["same_inode", "public_name"])
+def test_final_unified_ledger_detects_post_read_artifact_mutation(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    active = False
+    mutated = False
+    original_read = gate1_review.os.read
+    original_revalidate = gate1_review._TreeLedger.revalidate
+
+    def final_revalidate(
+        ledger: gate1_review._TreeLedger,
+        description: str,
+    ) -> None:
+        nonlocal active
+        if description == "Gate 1 complete publication during final closure":
+            active = True
+        try:
+            original_revalidate(ledger, description)
+        finally:
+            active = False
+
+    def mutate_after_read(descriptor: int, size: int) -> bytes:
+        nonlocal mutated
+        retained = original_read(descriptor, size)
+        canonical = output / gate1_review.CANONICAL_PATH
+        if not active or mutated or not retained or not canonical.exists():
+            return retained
+        opened = os.fstat(descriptor)
+        public = canonical.stat()
+        if (opened.st_dev, opened.st_ino) != (public.st_dev, public.st_ino):
+            return retained
+        if mutation == "same_inode":
+            os.chmod(canonical, 0o600)
+            canonical.write_bytes(b"x" * public.st_size)
+            os.chmod(canonical, 0o400)
+        else:
+            displaced = tmp_path / "displaced-canonical.csv"
+            os.chmod(output, 0o700)
+            canonical.rename(displaced)
+            canonical.write_bytes(b"x" * public.st_size)
+            os.chmod(canonical, 0o400)
+            os.chmod(output, 0o500)
+        mutated = True
+        return retained
+
+    monkeypatch.setattr(gate1_review._TreeLedger, "revalidate", final_revalidate)
+    monkeypatch.setattr(gate1_review.os, "read", mutate_after_read)
+    with pytest.raises(EvidenceError, match="artifact.*changed|file changed|publication.*changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert mutated
+    assert not (output / "manifest.json").exists()
+
+
+def test_staging_handoff_rejects_same_byte_file_inode_rebind(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def rebind_same_bytes(root: Path) -> None:
+        canonical = root / gate1_review.CANONICAL_PATH
+        payload = canonical.read_bytes()
+        replacement = root / ".canonical-replacement"
+        replacement.write_bytes(payload)
+        os.chmod(replacement, 0o400)
+        replacement.replace(canonical)
+
+    monkeypatch.setattr(gate1_review, "_PRE_STAGING_LEDGER_HOOK", rebind_same_bytes)
+    with pytest.raises(EvidenceError, match="identity|inode|binding|provenance"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
 def test_success_fsyncs_root_and_parent_after_final_mode_transition(
     tmp_path: Path,
     fake_context: tuple[Path, list[tuple[str, Path]], str],

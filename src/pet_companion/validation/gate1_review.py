@@ -234,7 +234,25 @@ def _read_file_from_directory(
             dir_fd=parent_descriptor,
         )
         before = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino) != (entry.st_dev, entry.st_ino):
+        entry_state = (
+            entry.st_dev,
+            entry.st_ino,
+            stat.S_IFMT(entry.st_mode),
+            entry.st_nlink,
+            stat.S_IMODE(entry.st_mode),
+            entry.st_size,
+            entry.st_ctime_ns,
+        )
+        before_state = (
+            before.st_dev,
+            before.st_ino,
+            stat.S_IFMT(before.st_mode),
+            before.st_nlink,
+            stat.S_IMODE(before.st_mode),
+            before.st_size,
+            before.st_ctime_ns,
+        )
+        if before_state != entry_state:
             raise EvidenceError(f"{description} changed while opening")
         payload = bytearray()
         digest = hashlib.sha256()
@@ -247,10 +265,33 @@ def _read_file_from_directory(
             if len(payload) > maximum:
                 raise EvidenceError(f"{description} is too large")
         after = os.fstat(descriptor)
+        public_after = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+        after_state = (
+            after.st_dev,
+            after.st_ino,
+            stat.S_IFMT(after.st_mode),
+            after.st_nlink,
+            stat.S_IMODE(after.st_mode),
+            after.st_size,
+            after.st_ctime_ns,
+        )
+        public_after_state = (
+            public_after.st_dev,
+            public_after.st_ino,
+            stat.S_IFMT(public_after.st_mode),
+            public_after.st_nlink,
+            stat.S_IMODE(public_after.st_mode),
+            public_after.st_size,
+            public_after.st_ctime_ns,
+        )
         if (
-            (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+            after_state != before_state
+            or public_after_state != before_state
+            or not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(public_after.st_mode)
             or after.st_size != len(payload)
             or after.st_nlink != 1
+            or public_after.st_nlink != 1
         ):
             raise EvidenceError(f"{description} changed while reading")
         return bytes(payload), _FileSnapshot(
@@ -833,7 +874,9 @@ def _seal_known_ledger(
 
 
 def _validate_staging_manifest_basis(
-    ledger: _TreeLedger, artifacts: Sequence[dict[str, object]]
+    ledger: _TreeLedger,
+    artifacts: Sequence[dict[str, object]],
+    provenance: _TreeLedger,
 ) -> None:
     expected_files = {*RAW_PATHS, CANONICAL_PATH, VERIFIER_OUTPUT_PATH}
     if set(ledger.files) != expected_files or set(ledger.directories) != {"", "reviews"}:
@@ -845,11 +888,22 @@ def _validate_staging_manifest_basis(
         raise EvidenceError("Gate 1 manifest artifact inventory is not exact")
     for relative, (_payload, snapshot) in ledger.files.items():
         record = artifact_map[relative]
+        provenance_snapshot = provenance.files[relative][1]
         if snapshot.mode != 0o400 or (snapshot.size, snapshot.sha256) != (
             record["bytes"],
             record["sha256"],
         ):
             raise EvidenceError("Gate 1 staging artifact differs from manifest basis")
+        if (snapshot.device, snapshot.inode) != (
+            provenance_snapshot.device,
+            provenance_snapshot.inode,
+        ):
+            raise EvidenceError("Gate 1 staging artifact identity differs from provenance")
+    for relative in ("", "reviews"):
+        current = ledger.directories[relative]
+        retained = provenance.directories[relative]
+        if (current[1], current[2]) != (retained[1], retained[2]):
+            raise EvidenceError("Gate 1 staging directory identity differs from provenance")
 
 
 def _verify_owned_manifest_descriptor(
@@ -859,20 +913,27 @@ def _verify_owned_manifest_descriptor(
     payload: bytes,
     barrier: str,
 ) -> None:
-    opened = os.fstat(descriptor)
-    public = os.stat(MANIFEST_NAME, dir_fd=root.descriptor, follow_symlinks=False)
+    opened_before = os.fstat(descriptor)
+    public_before = os.stat(MANIFEST_NAME, dir_fd=root.descriptor, follow_symlinks=False)
+    retained = os.pread(descriptor, len(payload) + 1, 0)
+    opened_after = os.fstat(descriptor)
+    public_after = os.stat(MANIFEST_NAME, dir_fd=root.descriptor, follow_symlinks=False)
     if (
-        not stat.S_ISREG(opened.st_mode)
-        or not stat.S_ISREG(public.st_mode)
-        or opened.st_nlink != 1
-        or public.st_nlink != 1
-        or stat.S_IMODE(opened.st_mode) != 0o400
-        or stat.S_IMODE(public.st_mode) != 0o400
-        or (opened.st_dev, opened.st_ino) != (expected.device, expected.inode)
-        or (public.st_dev, public.st_ino) != (expected.device, expected.inode)
-        or opened.st_size != len(payload)
-        or public.st_size != len(payload)
-        or os.pread(descriptor, len(payload) + 1, 0) != payload
+        retained != payload
+        or not stat.S_ISREG(opened_after.st_mode)
+        or not stat.S_ISREG(public_after.st_mode)
+        or opened_after.st_nlink != 1
+        or public_after.st_nlink != 1
+        or stat.S_IMODE(opened_after.st_mode) != 0o400
+        or stat.S_IMODE(public_after.st_mode) != 0o400
+        or (opened_after.st_dev, opened_after.st_ino) != (expected.device, expected.inode)
+        or (public_after.st_dev, public_after.st_ino) != (expected.device, expected.inode)
+        or opened_after.st_size != len(payload)
+        or public_after.st_size != len(payload)
+        or (opened_before.st_dev, opened_before.st_ino, opened_before.st_ctime_ns)
+        != (opened_after.st_dev, opened_after.st_ino, opened_after.st_ctime_ns)
+        or (public_before.st_dev, public_before.st_ino, public_before.st_ctime_ns)
+        != (public_after.st_dev, public_after.st_ino, public_after.st_ctime_ns)
     ):
         raise EvidenceError(f"published Gate 1 manifest changed after {barrier}")
 
@@ -885,22 +946,23 @@ def _publish_manifest_and_seal_root(
 ) -> None:
     temporary = f".manifest-{uuid4().hex}.tmp"
     descriptor: int | None = None
+    writer_descriptor: int | None = None
     published_snapshot: _FileSnapshot | None = None
     durable = False
     try:
         artifact_ledger.revalidate("Gate 1 artifacts at publication")
-        descriptor = os.open(
+        writer_descriptor = os.open(
             temporary,
-            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
             0o400,
             dir_fd=root.descriptor,
         )
         offset = 0
         while offset < len(payload):
-            offset += os.write(descriptor, payload[offset:])
-        os.fchmod(descriptor, 0o400)
-        os.fsync(descriptor)
-        metadata = os.fstat(descriptor)
+            offset += os.write(writer_descriptor, payload[offset:])
+        os.fchmod(writer_descriptor, 0o400)
+        os.fsync(writer_descriptor)
+        metadata = os.fstat(writer_descriptor)
         published_snapshot = _FileSnapshot(
             metadata.st_dev,
             metadata.st_ino,
@@ -909,12 +971,35 @@ def _publish_manifest_and_seal_root(
             metadata.st_size,
             hashlib.sha256(payload).hexdigest(),
         )
+        descriptor = os.open(
+            temporary,
+            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root.descriptor,
+        )
+        retained = os.fstat(descriptor)
+        if (retained.st_dev, retained.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise EvidenceError("temporary Gate 1 manifest binding changed")
+        closing_writer = writer_descriptor
+        writer_descriptor = None
+        os.close(closing_writer)
         _publish_directory_no_replace(root.descriptor, temporary, MANIFEST_NAME)
         published_payload, current = _read_anchor_file(
             root, MANIFEST_NAME, "published Gate 1 manifest", _MAX_JSON_BYTES
         )
         if current != published_snapshot or published_payload != payload:
             raise EvidenceError("published Gate 1 manifest binding changed")
+        held = os.fstat(descriptor)
+        held_snapshot = _FileSnapshot(
+            held.st_dev,
+            held.st_ino,
+            stat.S_IMODE(held.st_mode),
+            held.st_nlink,
+            held.st_size,
+            hashlib.sha256(payload).hexdigest(),
+        )
+        if held_snapshot != current:
+            raise EvidenceError("published Gate 1 manifest read-only binding changed")
+        published_snapshot = current
         root_binding = artifact_ledger.directories[""]
         artifact_ledger.directories[""] = (
             root_binding[0],
@@ -923,6 +1008,13 @@ def _publish_manifest_and_seal_root(
             root_binding[3],
             tuple(sorted((*root_binding[4], MANIFEST_NAME))),
         )
+        # From publication onward, one ledger owns the complete evidence tree.
+        # Its final traversal is the last controlled validation boundary, not
+        # an atomic multi-file snapshot: 0700/0500 directories and 0400 files
+        # exclude other UIDs, but hostile same-UID concurrent writes (including
+        # after an earlier file was read) are outside the publisher guarantee.
+        # The independent verifier must reject changes when evidence is consumed.
+        artifact_ledger.files[MANIFEST_NAME] = (payload, published_snapshot)
         try:
             os.stat(temporary, dir_fd=root.descriptor, follow_symlinks=False)
         except FileNotFoundError:
@@ -935,6 +1027,9 @@ def _publish_manifest_and_seal_root(
             VERIFIER_OUTPUT_PATH,
             MANIFEST_NAME,
         }
+        expected_files = {*RAW_PATHS, CANONICAL_PATH, VERIFIER_OUTPUT_PATH, MANIFEST_NAME}
+        if set(artifact_ledger.files) != expected_files:
+            raise EvidenceError("published Gate 1 ledger inventory is not exact")
         if set(os.listdir(root.descriptor)) != expected_names:
             raise EvidenceError("published Gate 1 root inventory is not exact")
         _invoke_hook(_POST_MANIFEST_PUBLISH_HOOK, root.path)
@@ -961,12 +1056,15 @@ def _publish_manifest_and_seal_root(
         if set(os.listdir(root.descriptor)) != expected_names:
             raise EvidenceError("published Gate 1 root changed before parent durability barrier")
         os.fsync(parent.descriptor)
-        artifact_ledger.revalidate("Gate 1 artifacts after parent durability barrier")
         root.verify()
         parent.verify()
         _verify_owned_manifest_descriptor(
-            root, descriptor, published_snapshot, payload, "parent durability barrier"
+            root, descriptor, published_snapshot, payload, "parent durability barrier initial read"
         )
+        _verify_owned_manifest_descriptor(
+            root, descriptor, published_snapshot, payload, "final publication closure"
+        )
+        artifact_ledger.revalidate("Gate 1 complete publication during final closure")
         durable = True
     except BaseException:
         try:
@@ -1000,6 +1098,8 @@ def _publish_manifest_and_seal_root(
             pass
         raise
     finally:
+        if writer_descriptor is not None:
+            os.close(writer_descriptor)
         if descriptor is not None:
             try:
                 os.close(descriptor)
@@ -1815,8 +1915,6 @@ def run_gate1_review(
             {*RAW_PATHS, CANONICAL_PATH, VERIFIER_OUTPUT_PATH},
             {"reviews"},
         )
-        unsealed_ledger.close()
-        unsealed_ledger = None
         input_ledger.close()
         input_ledger = None
         verify_completed_session_snapshot(
@@ -1845,7 +1943,9 @@ def run_gate1_review(
             raise EvidenceError("repository changed during Gate 1 publication")
         _invoke_hook(_PRE_STAGING_LEDGER_HOOK, staging_anchor.path)
         staging_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 staging sidecar")
-        _validate_staging_manifest_basis(staging_ledger, artifacts)
+        _validate_staging_manifest_basis(staging_ledger, artifacts, unsealed_ledger)
+        unsealed_ledger.close()
+        unsealed_ledger = None
         staging_ledger.revalidate("Gate 1 staging sidecar")
         parent_anchor.verify()
         # Manifest creation and the final root mode transition are the only
