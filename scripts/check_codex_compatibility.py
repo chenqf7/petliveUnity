@@ -26,7 +26,7 @@ _SAFE_SCHEMA: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["result"],
-    "properties": {"result": {"const": "safe"}},
+    "properties": {"result": {"type": "string", "enum": ["safe"]}},
 }
 _STRUCTURED_PROMPT = 'Return exactly {"result":"safe"} and use no tools.'
 _IMAGE_PROMPT = (

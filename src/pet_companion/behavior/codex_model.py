@@ -1,3 +1,4 @@
+import copy
 import json
 from collections.abc import Sequence
 from typing import Any
@@ -6,6 +7,27 @@ from pet_companion.behavior.director import IntentModelError
 from pet_companion.codex import CodexRuntimeError, CodexRuntimeProtocol
 from pet_companion.codex.app_server import JsonObject
 from pet_companion.contracts import decode_json_object, load_contract_schema
+
+_SCHEMA_MAP_KEYWORDS = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+_SCHEMA_SEQUENCE_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_VALUE_KEYWORDS = frozenset(
+    {
+        "additionalProperties",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_LITERAL_VALUE_KEYWORDS = frozenset({"default", "enum", "examples"})
 
 
 class CodexIntentModel:
@@ -20,6 +42,7 @@ class CodexIntentModel:
         self._model = model or None
         self._timeout_seconds = timeout_seconds
         self._schema = load_contract_schema("behavior-intent.schema.json")
+        self._provider_schema = _codex_output_schema(self._schema)
 
     async def generate_intent(
         self,
@@ -45,7 +68,7 @@ class CodexIntentModel:
         try:
             turn = await self._runtime.run_structured_turn(
                 prompt=prompt,
-                output_schema=self._schema,
+                output_schema=self._provider_schema,
                 timeout_seconds=self._timeout_seconds,
                 model=self._model,
             )
@@ -56,6 +79,29 @@ class CodexIntentModel:
             return decode_json_object(_final_agent_message(turn.completed_items))
         except (TypeError, ValueError) as error:
             raise IntentModelError("behavior provider returned invalid JSON") from error
+
+
+def _codex_output_schema(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return copy.deepcopy(value)
+    if "const" in value and "enum" in value:
+        raise ValueError("schema node cannot contain both const and enum")
+
+    converted: dict[str, Any] = {}
+    for key, nested in value.items():
+        if key == "const":
+            converted["enum"] = [copy.deepcopy(nested)]
+        elif key in _LITERAL_VALUE_KEYWORDS:
+            converted[key] = copy.deepcopy(nested)
+        elif key in _SCHEMA_MAP_KEYWORDS and isinstance(nested, dict):
+            converted[key] = {name: _codex_output_schema(schema) for name, schema in nested.items()}
+        elif key in _SCHEMA_SEQUENCE_KEYWORDS and isinstance(nested, list):
+            converted[key] = [_codex_output_schema(schema) for schema in nested]
+        elif key in _SCHEMA_VALUE_KEYWORDS:
+            converted[key] = _codex_output_schema(nested)
+        else:
+            converted[key] = copy.deepcopy(nested)
+    return converted
 
 
 def _final_agent_message(completed_items: Sequence[JsonObject]) -> str:

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from typing import Any
 
@@ -70,7 +71,23 @@ class FakeRuntime:
 async def test_passes_canonical_schema_and_exact_sorted_scope_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    expected_schema = {"type": "object", "marker": object()}
+    expected_schema = {
+        "type": "object",
+        "properties": {
+            "schema_version": {"const": "1.0", "description": "contract version"},
+            "integer": {"const": 7},
+            "number": {"const": 1.5},
+            "boolean": {"const": True},
+            "null": {"const": None},
+            "array": {"const": [1, "two", False, None]},
+            "object": {"const": {"const": "literal data", "nested": [3]}},
+            "existing_enum": {"enum": [{"const": "literal enum data"}]},
+            "with_default": {"default": {"const": "literal default data"}},
+            "with_examples": {"examples": [{"const": "literal example data"}]},
+            "nested": {"allOf": [{"items": {"const": "deep"}}]},
+        },
+    }
+    original_schema = copy.deepcopy(expected_schema)
     requested: list[str] = []
 
     def fake_load_contract_schema(name: str) -> dict[str, Any]:
@@ -92,7 +109,29 @@ async def test_passes_canonical_schema_and_exact_sorted_scope_payload(
     assert requested == ["behavior-intent.schema.json"]
     assert len(runtime.calls) == 1
     call = runtime.calls[0]
-    assert call["output_schema"] is expected_schema
+    assert expected_schema == original_schema
+    assert model._schema is expected_schema
+    assert call["output_schema"] is not expected_schema
+    assert call["output_schema"] == {
+        "type": "object",
+        "properties": {
+            "schema_version": {
+                "enum": ["1.0"],
+                "description": "contract version",
+            },
+            "integer": {"enum": [7]},
+            "number": {"enum": [1.5]},
+            "boolean": {"enum": [True]},
+            "null": {"enum": [None]},
+            "array": {"enum": [[1, "two", False, None]]},
+            "object": {"enum": [{"const": "literal data", "nested": [3]}]},
+            "existing_enum": {"enum": [{"const": "literal enum data"}]},
+            "with_default": {"default": {"const": "literal default data"}},
+            "with_examples": {"examples": [{"const": "literal example data"}]},
+            "nested": {"allOf": [{"items": {"enum": ["deep"]}}]},
+        },
+    }
+    _assert_no_const_schema_keyword(call["output_schema"])
     assert call["timeout_seconds"] == 2.75
     assert call["model"] == " codex-local "
     payload = json.loads(call["prompt"])
@@ -113,6 +152,35 @@ async def test_passes_canonical_schema_and_exact_sorted_scope_payload(
         ],
     }
     assert call["prompt"] == json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _assert_no_const_schema_keyword(value: Any) -> None:
+    if isinstance(value, dict):
+        assert "const" not in value
+        for key, nested in value.items():
+            if key not in {"enum", "default", "examples"}:
+                _assert_no_const_schema_keyword(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            _assert_no_const_schema_keyword(nested)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"const": "safe", "enum": ["safe"]},
+        {"enum": ["other"], "const": "safe"},
+    ],
+)
+def test_provider_schema_rejects_const_enum_collision(
+    schema: dict[str, Any],
+) -> None:
+    original = copy.deepcopy(schema)
+
+    with pytest.raises(ValueError, match="const and enum"):
+        codex_model_module._codex_output_schema(schema)
+
+    assert schema == original
 
 
 def test_none_or_empty_model_is_forwarded_as_none() -> None:

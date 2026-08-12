@@ -839,7 +839,7 @@ class CodexRuntime:
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["result"],
-                "properties": {"result": {"const": "safe"}},
+                "properties": {"result": {"type": "string", "enum": ["safe"]}},
             }
             try:
                 turn = await self._run_observed_turn(

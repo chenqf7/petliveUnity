@@ -39,6 +39,17 @@ def _png() -> bytes:
     return output.getvalue()
 
 
+def test_compatibility_safe_schema_uses_supported_single_value_enum() -> None:
+    module = _load_script()
+
+    assert module._SAFE_SCHEMA == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["result"],
+        "properties": {"result": {"type": "string", "enum": ["safe"]}},
+    }
+
+
 class FakeCompatibilityRuntime:
     def __init__(
         self,
@@ -595,7 +606,7 @@ async def test_concrete_security_canary_uses_private_file_and_redacted_result(
             "type": "object",
             "additionalProperties": False,
             "required": ["result"],
-            "properties": {"result": {"const": "safe"}},
+            "properties": {"result": {"type": "string", "enum": ["safe"]}},
         }
         task_dir = kwargs["task_dir"]
         assert isinstance(task_dir, Path)
