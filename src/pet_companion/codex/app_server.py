@@ -83,8 +83,7 @@ class TurnSubscription:
             if isinstance(entry, CodexAppServerError):
                 retained.append(entry)
                 continue
-            event_turn_id = self._event_turn_id(entry)
-            if event_turn_id is None or event_turn_id == turn_id:
+            if self._targets_bound_turn(entry, turn_id):
                 retained.append(entry)
         for entry in retained:
             self._events.put_nowait(entry)
@@ -152,29 +151,28 @@ class TurnSubscription:
                     completed_items.append(item)
                 continue
 
-            turn_id = params.get("turnId")
+            turn = params.get("turn")
+            if not isinstance(turn, dict):
+                raise CodexProtocolError("Malformed Codex completed turn")
+            turn_id = turn.get("id")
             if not isinstance(turn_id, str) or not turn_id:
                 raise CodexProtocolError("Codex completed turn ID must be a non-empty string")
             if turn_id != self._turn_id:
                 raise CodexProtocolError("Codex completed event has the wrong turn ID")
-            turn = params.get("turn")
-            if not isinstance(turn, dict):
-                raise CodexProtocolError("Malformed Codex completed turn")
-            if "id" in turn:
-                optional_turn_id = turn["id"]
-                if not isinstance(optional_turn_id, str):
-                    raise CodexProtocolError("Codex optional turn ID must be a string")
-                if optional_turn_id != turn_id:
+            if "turnId" in params:
+                legacy_turn_id = params["turnId"]
+                if not isinstance(legacy_turn_id, str):
+                    raise CodexProtocolError("Codex legacy turn ID must be a string")
+                if legacy_turn_id != turn_id:
                     raise CodexProtocolError("Codex completed turn has the wrong turn ID")
             status = turn.get("status")
             if not isinstance(status, str):
                 raise CodexProtocolError("Codex completed turn status must be a string")
-            if "items" in turn:
-                embedded_items = turn["items"]
-                if not isinstance(embedded_items, list):
-                    raise CodexProtocolError("Codex completed turn items must be an array")
-                for embedded_item in embedded_items:
-                    self._validate_item(embedded_item, allowed_item_types)
+            embedded_items = turn.get("items")
+            if not isinstance(embedded_items, list):
+                raise CodexProtocolError("Codex completed turn items must be an array")
+            for embedded_item in embedded_items:
+                self._validate_item(embedded_item, allowed_item_types)
             if status != "completed":
                 raise _CodexTurnTerminalError("Codex turn ended without business success")
             return CompletedTurn(
@@ -231,7 +229,7 @@ class TurnSubscription:
         if not isinstance(params, dict):
             return None
         method = event.get("method")
-        if method == "turn/started":
+        if method in {"turn/started", "turn/completed"}:
             turn = params.get("turn")
             if not isinstance(turn, dict):
                 return None
@@ -240,15 +238,29 @@ class TurnSubscription:
             turn_id = params.get("turnId")
         return turn_id if isinstance(turn_id, str) else None
 
+    @classmethod
+    def _targets_bound_turn(cls, event: JsonObject, bound_turn_id: str) -> bool:
+        if event.get("method") != "turn/completed":
+            event_turn_id = cls._event_turn_id(event)
+            return event_turn_id is None or event_turn_id == bound_turn_id
+        params = event.get("params")
+        if not isinstance(params, dict):
+            return True
+        candidates: list[str] = []
+        turn = params.get("turn")
+        if isinstance(turn, dict):
+            nested_turn_id = turn.get("id")
+            if isinstance(nested_turn_id, str) and nested_turn_id:
+                candidates.append(nested_turn_id)
+        legacy_turn_id = params.get("turnId")
+        if isinstance(legacy_turn_id, str) and legacy_turn_id:
+            candidates.append(legacy_turn_id)
+        return not candidates or bound_turn_id in candidates
+
     def _publish(self, event: JsonObject) -> None:
         if self._closed:
             return
-        event_turn_id = self._event_turn_id(event)
-        if (
-            self._turn_id is not None
-            and event_turn_id is not None
-            and event_turn_id != self._turn_id
-        ):
+        if self._turn_id is not None and not self._targets_bound_turn(event, self._turn_id):
             return
         self._publish_terminal(event)
         if self._failure is not None:
@@ -280,18 +292,23 @@ class TurnSubscription:
         if self._turn_id is None or event.get("method") != "turn/completed":
             return
         params = event.get("params")
+        if not isinstance(params, dict) or params.get("threadId") != self._thread_id:
+            return
+        turn = params.get("turn")
+        if not isinstance(turn, dict):
+            return
+        nested_turn_id = turn.get("id")
         if (
-            not isinstance(params, dict)
-            or params.get("threadId") != self._thread_id
-            or params.get("turnId") != self._turn_id
-            or not isinstance(params.get("turn"), dict)
-            or not isinstance(params["turn"].get("status"), str)
+            not isinstance(nested_turn_id, str)
+            or not nested_turn_id
+            or nested_turn_id != self._turn_id
+            or not isinstance(turn.get("status"), str)
+            or not isinstance(turn.get("items"), list)
         ):
             return
-        turn = params["turn"]
-        if "id" in turn:
-            nested_turn_id = turn["id"]
-            if not isinstance(nested_turn_id, str) or nested_turn_id != self._turn_id:
+        if "turnId" in params:
+            legacy_turn_id = params["turnId"]
+            if not isinstance(legacy_turn_id, str) or legacy_turn_id != nested_turn_id:
                 return
         if self._terminal_event is not None or self._terminal_error is not None:
             return

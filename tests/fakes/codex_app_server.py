@@ -117,8 +117,7 @@ def _handle_image(message: dict[str, Any]) -> None:
             "method": "turn/completed",
             "params": {
                 "threadId": thread_id,
-                "turnId": turn_id,
-                "turn": {"status": "completed"},
+                "turn": {"id": turn_id, "items": [], "status": "completed"},
             },
         }
     )
@@ -261,7 +260,11 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
                     },
                 }
             )
-        completion = {"status": "failed" if scenario == "failed-turn" else "completed"}
+        completion = {
+            "id": turn_id,
+            "items": [],
+            "status": "failed" if scenario == "failed-turn" else "completed",
+        }
         if scenario == "failed-turn":
             completion["error"] = "synthetic failure"
         _emit(
@@ -269,7 +272,6 @@ def _handle_turn_scenario(scenario: str, message: dict[str, Any]) -> bool:
                 "method": "turn/completed",
                 "params": {
                     "threadId": event_thread,
-                    "turnId": turn_id,
                     "turn": completion,
                 },
             }

@@ -1600,9 +1600,6 @@ class CodexRuntime:
             "ephemeral": True,
             "approvalPolicy": "never",
             "sandbox": "workspace-write" if image else "read-only",
-            "dynamicTools": [],
-            "environments": [],
-            "runtimeWorkspaceRoots": [str(task_dir)],
             "developerInstructions": (_IMAGE_INSTRUCTIONS if image else _BEHAVIOR_INSTRUCTIONS),
         }
         if not image and model:

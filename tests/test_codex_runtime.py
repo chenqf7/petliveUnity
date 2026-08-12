@@ -1753,8 +1753,7 @@ class _A5Subscription:
             "method": "turn/completed",
             "params": {
                 "threadId": self.thread_id,
-                "turnId": self.turn_id,
-                "turn": {"status": "completed"},
+                "turn": {"id": self.turn_id, "items": [], "status": "completed"},
             },
         }
 
@@ -1990,9 +1989,6 @@ async def test_structured_turn_uses_exact_0146_shapes_shared_budget_and_caps(
         "ephemeral": True,
         "approvalPolicy": "never",
         "sandbox": "read-only",
-        "dynamicTools": [],
-        "environments": [],
-        "runtimeWorkspaceRoots": [str(task_root)],
         "developerInstructions": (
             "Do not call tools, commands, files, URLs, MCP servers, subagents, "
             "or image generation. Return only the requested JSON object."
@@ -2081,9 +2077,6 @@ async def test_image_turn_uses_discovered_skill_and_exact_workspace_policy(
         "ephemeral": True,
         "approvalPolicy": "never",
         "sandbox": "workspace-write",
-        "dynamicTools": [],
-        "environments": [],
-        "runtimeWorkspaceRoots": [str(resolved_root)],
         "developerInstructions": (
             "Use only the selected native imagegen capability; do not run commands, "
             "change files through agent tools, access URLs/MCP, invoke dynamic tools "

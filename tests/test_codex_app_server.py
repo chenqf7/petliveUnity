@@ -379,12 +379,16 @@ def terminal_event(
     turn_id: object = "turn-route",
     status: object = "completed",
     items: object = None,
+    legacy_turn_id: bool = True,
 ) -> dict[str, object]:
     turn: dict[str, object] = {"id": turn_id, "status": status}
     turn["items"] = [] if items is None else items
+    params: dict[str, object] = {"threadId": thread_id, "turn": turn}
+    if legacy_turn_id:
+        params["turnId"] = turn_id
     return {
         "method": "turn/completed",
-        "params": {"threadId": thread_id, "turnId": turn_id, "turn": turn},
+        "params": params,
     }
 
 
@@ -513,6 +517,53 @@ async def test_binding_discards_queued_events_for_other_turns() -> None:
             timeout_seconds=0.5, allowed_item_types={"agentMessage"}
         )
         assert [item["id"] for item in completed.completed_items] == ["item-current"]
+    finally:
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_0146_terminal_uses_nested_turn_id_without_legacy_top_level() -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    event = terminal_event(legacy_turn_id=False)
+    terminal_wait = asyncio.create_task(subscription.wait_terminal(timeout_seconds=0.5))
+    try:
+        client._route_message(event)
+
+        completed = await subscription.wait_completed(
+            timeout_seconds=0.5,
+            allowed_item_types={"agentMessage"},
+        )
+        assert completed.turn_id == "turn-route"
+        assert await terminal_wait == event
+    finally:
+        if not terminal_wait.done():
+            terminal_wait.cancel()
+            await asyncio.gather(terminal_wait, return_exceptions=True)
+        subscription.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_turn_id", [7, "", "turn-conflict"])
+async def test_optional_legacy_terminal_turn_id_must_match_nested_and_bound(
+    legacy_turn_id: object,
+) -> None:
+    client = await spawn_fake("hang-turn")
+    subscription = client.register_turn("thread-route")
+    subscription.bind_turn_id("turn-route")
+    try:
+        event = terminal_event()
+        event["params"]["turnId"] = legacy_turn_id  # type: ignore[index]
+        client._route_message(event)
+
+        with pytest.raises(CodexProtocolError, match="turn ID"):
+            await subscription.wait_completed(
+                timeout_seconds=0.5,
+                allowed_item_types={"agentMessage"},
+            )
     finally:
         subscription.close()
         await client.close()
