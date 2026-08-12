@@ -80,6 +80,21 @@ PRECHECK_RE = re.compile(
 REVIEW_PACKET_OUTPUT = (
     b"review_packet=created candidates=5 templates=3 human_review_provenance=not_collected\n"
 )
+COMMAND_TIMEOUT_SECONDS: dict[CommandName, float] = {
+    "sync": 300.0,
+    "pytest": 300.0,
+    "ruff_check": 300.0,
+    "ruff_format": 300.0,
+    "wheel": 300.0,
+    "codex_compatibility": 300.0,
+    "behavior_bakeoff": 300.0,
+    "identity_fixture": 300.0,
+    "identity_bakeoff": 1_800.0,
+    "identity_precheck": 300.0,
+    "unity_editmode": 900.0,
+    "unity_playmode": 900.0,
+    "review_packet": 300.0,
+}
 COMPATIBILITY_FIELDS = frozenset(
     {
         "app_server_version",
@@ -742,6 +757,8 @@ def _build_invocations(
     session: Path,
     unity_editor: Path,
 ) -> tuple[CommandInvocation, ...]:
+    if tuple(COMMAND_TIMEOUT_SECONDS) != p0_evidence.COMMAND_ORDER:
+        raise RuntimeError("command timeout policy does not match command order")
     argv = _command_argv(repository, session)
 
     def sync_parser(_stdout: bytes, _stderr: bytes) -> DependencySyncSummary:
@@ -914,7 +931,7 @@ def _build_invocations(
             exact_argv,
             parser,
             env_overrides=unity_environment if name.startswith("unity_") else None,
-            timeout_seconds=900.0 if name.startswith("unity_") else 300.0,
+            timeout_seconds=COMMAND_TIMEOUT_SECONDS[name],
         )
         for name, exact_argv, parser in zip(names, argv, parsers, strict=True)
     )

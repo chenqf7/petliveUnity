@@ -454,6 +454,12 @@ Inject the command runner in tests. Require this fixed order:
 14. `uv run python scripts/build_identity_review_packet.py`;
 15. final repository clean/HEAD check and manifest publication.
 
+Command timeouts are assigned centrally by command name: 300 seconds for ordinary
+commands, 900 seconds for each Unity test command, and 1,800 seconds for the serial
+five-run `identity_bakeoff` aggregate. The aggregate budget covers five unchanged
+300-second per-image deadlines plus bounded runtime startup and atomic publication
+overhead; it does not alter the per-image timeout or run count.
+
 Use only session-internal output arguments. Expected locations are:
 
 ```text

@@ -961,6 +961,48 @@ def test_pytest_command_has_exactly_one_quiet_flag(tmp_path: Path) -> None:
     ]
 
 
+def test_p0_command_timeouts_match_each_workload_exactly(tmp_path: Path) -> None:
+    runner = _load_p0_runner()
+    invocations = runner._build_invocations(
+        REPOSITORY_ROOT,
+        tmp_path / "session",
+        Path("/Applications/Unity/FakeEditor"),
+    )
+
+    expected = {
+        "sync": 300.0,
+        "pytest": 300.0,
+        "ruff_check": 300.0,
+        "ruff_format": 300.0,
+        "wheel": 300.0,
+        "codex_compatibility": 300.0,
+        "behavior_bakeoff": 300.0,
+        "identity_fixture": 300.0,
+        "identity_bakeoff": 1_800.0,
+        "identity_precheck": 300.0,
+        "unity_editmode": 900.0,
+        "unity_playmode": 900.0,
+        "review_packet": 300.0,
+    }
+    assert runner.COMMAND_TIMEOUT_SECONDS == expected
+    assert {invocation.name: invocation.timeout_seconds for invocation in invocations} == expected
+
+
+def test_p0_command_timeout_policy_must_cover_exact_command_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _load_p0_runner()
+    monkeypatch.delitem(runner.COMMAND_TIMEOUT_SECONDS, "review_packet")
+
+    with pytest.raises(RuntimeError, match="command timeout policy does not match command order"):
+        runner._build_invocations(
+            REPOSITORY_ROOT,
+            tmp_path / "session",
+            Path("/Applications/Unity/FakeEditor"),
+        )
+
+
 def _run_fake_p0(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
