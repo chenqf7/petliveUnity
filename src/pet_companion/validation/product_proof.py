@@ -34,10 +34,8 @@ from pet_companion.validation.gate1_review import (
 )
 from pet_companion.validation.p0_evidence import (
     EVIDENCE_FORMAT_CHECKER,
-    _validate_nunit_counts,
     verify_completed_session,
 )
-from pet_companion.validation.p0_evidence import EvidenceError as P0EvidenceError
 
 SCHEMA_VERSION = "1.0"
 MANIFEST_NAME = "manifest.json"
@@ -104,6 +102,15 @@ class _Snapshot:
     mtime_ns: int
     ctime_ns: int
     sha256: str
+
+
+@dataclass(frozen=True)
+class _NUnitCounts:
+    total: int
+    passed: int
+    failed: int
+    skipped: int
+    inconclusive: int
 
 
 def _absolute(path: Path) -> Path:
@@ -266,6 +273,58 @@ def _artifact(path: str, kind: str, payload: bytes) -> dict[str, object]:
     }
 
 
+def _nunit_count(container: ET.Element, name: str) -> int:
+    raw = container.get(name)
+    if raw is None or not raw.isascii() or not raw.isdecimal():
+        raise EvidenceError("Unity PlayMode XML count is malformed")
+    return int(raw)
+
+
+def _expected_nunit_result(counts: _NUnitCounts) -> str:
+    if counts.failed:
+        return "Failed"
+    if counts.inconclusive:
+        return "Inconclusive"
+    if counts.skipped:
+        return "Skipped"
+    return "Passed"
+
+
+def _parse_nunit_counts(
+    container: ET.Element,
+    *,
+    label: str,
+) -> tuple[_NUnitCounts, list[ET.Element]]:
+    counts = _NUnitCounts(
+        total=_nunit_count(container, "total"),
+        passed=_nunit_count(container, "passed"),
+        failed=_nunit_count(container, "failed"),
+        skipped=_nunit_count(container, "skipped"),
+        inconclusive=_nunit_count(container, "inconclusive"),
+    )
+    if counts.passed + counts.failed + counts.skipped + counts.inconclusive != counts.total:
+        raise EvidenceError(f"Unity PlayMode XML {label} counts do not sum to total")
+    if container.get("result") != _expected_nunit_result(counts):
+        raise EvidenceError(f"Unity PlayMode XML {label} result contradicts its counts")
+
+    cases = list(container.iter("test-case"))
+    actual = {"Passed": 0, "Failed": 0, "Skipped": 0, "Inconclusive": 0}
+    for case in cases:
+        result = case.get("result")
+        if result not in actual:
+            raise EvidenceError("Unity PlayMode XML contains an invalid child test result")
+        actual[result] += 1
+    if (
+        counts.total != len(cases)
+        or counts.passed != actual["Passed"]
+        or counts.failed != actual["Failed"]
+        or counts.skipped != actual["Skipped"]
+        or counts.inconclusive != actual["Inconclusive"]
+    ):
+        raise EvidenceError(f"Unity PlayMode XML {label} count does not match descendant tests")
+    return counts, cases
+
+
 def _parse_playmode(
     payload: bytes,
     artifact_path: str = ARTIFACT_PATHS["unity_playmode_xml"],
@@ -281,10 +340,7 @@ def _parse_playmode(
 
     if root.tag != "test-run":
         raise EvidenceError("Unity PlayMode XML root must be test-run")
-    try:
-        counts, cases = _validate_nunit_counts(root, label="root")
-    except P0EvidenceError as error:
-        raise EvidenceError(str(error)) from error
+    counts, cases = _parse_nunit_counts(root, label="root")
     testcase_count = root.get("testcasecount")
     if testcase_count is not None and (
         not testcase_count.isascii()
@@ -293,20 +349,18 @@ def _parse_playmode(
     ):
         raise EvidenceError("Unity PlayMode XML testcasecount does not match descendant tests")
     for suite in root.iter("test-suite"):
-        try:
-            _validate_nunit_counts(suite, label="child test-suite")
-        except P0EvidenceError as error:
-            raise EvidenceError(str(error)) from error
+        _parse_nunit_counts(suite, label="child test-suite")
     passed_sentinels: list[str] = []
     for sentinel in SENTINELS:
         matches = [
             case
             for case in cases
             if (case.get("fullname") or case.get("name", "")).rsplit(".", 1)[-1] == sentinel
+            and case.get("result") == "Passed"
         ]
         if len(matches) > 1:
-            raise EvidenceError("each Unity sentinel may appear at most once")
-        if matches and matches[0].get("result") == "Passed":
+            raise EvidenceError("each passed Unity sentinel may appear at most once")
+        if matches:
             passed_sentinels.append(sentinel)
     environment = next(iter(root.iter("environment")), None)
     unity_version = root.attrib.get("unity-version") or (
@@ -1019,15 +1073,22 @@ def verify_product_proof_session(
         actual = _parse_playmode(payloads[unity_path], unity_path)
         if actual != manifest["unity"]:
             raise EvidenceError("Unity summary does not match PlayMode XML")
-    if manifest["recording"] is not None:
-        video = artifact_payload("recording")
+    video = artifact_payload("recording") if "recording" in kind_map else None
+    if video is not None:
         _check_recording(video)
-        checklist_value = _exact_record(
+    checklist_value = (
+        _exact_record(
             artifact_payload("recording_checklist"),
             "recording checklist",
             CHECKLIST_FIELDS,
             None,
         )
+        if "recording_checklist" in kind_map
+        else None
+    )
+    if manifest["recording"] is not None:
+        if video is None or checklist_value is None:
+            raise EvidenceError("recording summary requires video and checklist artifacts")
         recording_value = manifest["recording"]
         if (
             checklist_value != recording_value["checklist"]  # type: ignore[index]

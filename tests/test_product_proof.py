@@ -192,6 +192,21 @@ def _snapshot(root: Path) -> tuple[tuple[str, int, str], ...]:
     return tuple(values)
 
 
+def _replace_sealed_artifact(output: Path, kind: str, payload: bytes) -> None:
+    manifest_path = output / "manifest.json"
+    os.chmod(manifest_path, 0o600)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    record = next(item for item in manifest["artifacts"] if item["kind"] == kind)
+    artifact_path = output / record["path"]
+    os.chmod(artifact_path, 0o600)
+    artifact_path.write_bytes(payload)
+    os.chmod(artifact_path, 0o400)
+    record["bytes"] = len(payload)
+    record["sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o400)
+
+
 def test_verify_identity_bundle_accepts_exact_single_bundle(tmp_path: Path) -> None:
     source, bundle = _write_identity_bundle(tmp_path)
 
@@ -282,6 +297,80 @@ def test_missing_sentinel_is_valid_waiting_not_complete(
     assert manifest["unity"]["sentinels"] == list(SENTINELS[:-1])
 
 
+def test_consistent_failed_playmode_run_is_valid_waiting(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    playmode = private_inputs["playmode_xml"]
+    payload = playmode.read_text(encoding="utf-8")
+    payload = payload.replace(
+        "</test-run>",
+        '<test-case name="OrdinaryFailure" result="Failed" /></test-run>',
+    )
+    payload = payload.replace('testcasecount="4"', 'testcasecount="5"')
+    payload = payload.replace('total="4"', 'total="5"').replace('passed="4"', 'passed="4"')
+    payload = payload.replace('failed="0"', 'failed="1"').replace(
+        'result="Passed" unity-version=', 'result="Failed" unity-version='
+    )
+    playmode.write_text(payload, encoding="utf-8")
+
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["unity"]["failures"] == 1
+    assert manifest["unity"]["sentinels"] == list(SENTINELS)
+    assert (
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+        == "waiting"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_result", "root_result", "count_name"),
+    [("Skipped", "Skipped", "skipped"), ("Inconclusive", "Inconclusive", "inconclusive")],
+)
+def test_consistent_nonpassing_playmode_boundary_is_valid_waiting(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    case_result: str,
+    root_result: str,
+    count_name: str,
+) -> None:
+    playmode = private_inputs["playmode_xml"]
+    payload = playmode.read_text(encoding="utf-8")
+    payload = payload.replace(
+        "</test-run>",
+        f'<test-case name="Ordinary{case_result}" result="{case_result}" /></test-run>',
+    )
+    payload = payload.replace('testcasecount="4"', 'testcasecount="5"')
+    payload = payload.replace('total="4"', 'total="5"')
+    payload = payload.replace(f'{count_name}="0"', f'{count_name}="1"')
+    payload = payload.replace(
+        'result="Passed" unity-version=', f'result="{root_result}" unity-version='
+    )
+    playmode.write_text(payload, encoding="utf-8")
+
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["unity"][count_name] == 1
+    assert (
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+        == "waiting"
+    )
+
+
 def test_source_without_bundle_is_copied_as_valid_waiting_media(
     tmp_path: Path, private_inputs: dict[str, Path]
 ) -> None:
@@ -329,6 +418,41 @@ def test_bundle_without_source_is_valid_verified_waiting_media(
         )
         == "waiting"
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "input_name", "invalid_payload"),
+    [
+        ("recording", "recording", b"not-a-recording"),
+        (
+            "recording_checklist",
+            "checklist",
+            json.dumps(dict.fromkeys(CHECKLIST_FIELDS[:-1], True)).encode("utf-8"),
+        ),
+    ],
+)
+def test_verifier_semantically_validates_orphan_recording_artifacts(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    kind: str,
+    input_name: str,
+    invalid_payload: bytes,
+) -> None:
+    output = tmp_path / f"{kind}-only-proof"
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+        **{input_name: private_inputs[input_name]},
+    )
+    _replace_sealed_artifact(output, kind, invalid_payload)
+
+    with pytest.raises(EvidenceError, match="recording|checklist"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+        )
 
 
 def test_bundle_without_source_still_requires_exact_inventory(
