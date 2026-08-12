@@ -54,6 +54,8 @@ _POST_LEDGER_CAPTURE_HOOK: object | None = None
 _POST_MANIFEST_PUBLISH_HOOK: object | None = None
 _PRE_UNSEALED_LEDGER_HOOK: object | None = None
 _PRE_INPUT_LEDGER_HOOK: object | None = None
+_PRE_STAGING_LEDGER_HOOK: object | None = None
+_PRE_RAW_LEDGER_HOOK: object | None = None
 
 
 @dataclass(frozen=True)
@@ -830,6 +832,51 @@ def _seal_known_ledger(
     ledger.root.verify()
 
 
+def _validate_staging_manifest_basis(
+    ledger: _TreeLedger, artifacts: Sequence[dict[str, object]]
+) -> None:
+    expected_files = {*RAW_PATHS, CANONICAL_PATH, VERIFIER_OUTPUT_PATH}
+    if set(ledger.files) != expected_files or set(ledger.directories) != {"", "reviews"}:
+        raise EvidenceError("Gate 1 staging inventory differs from manifest basis")
+    if ledger.directories[""][3] != 0o700 or ledger.directories["reviews"][3] != 0o500:
+        raise EvidenceError("Gate 1 staging directory modes differ from manifest basis")
+    artifact_map = {item["path"]: item for item in artifacts}
+    if set(artifact_map) != expected_files or len(artifact_map) != len(expected_files):
+        raise EvidenceError("Gate 1 manifest artifact inventory is not exact")
+    for relative, (_payload, snapshot) in ledger.files.items():
+        record = artifact_map[relative]
+        if snapshot.mode != 0o400 or (snapshot.size, snapshot.sha256) != (
+            record["bytes"],
+            record["sha256"],
+        ):
+            raise EvidenceError("Gate 1 staging artifact differs from manifest basis")
+
+
+def _verify_owned_manifest_descriptor(
+    root: _DirectoryAnchor,
+    descriptor: int,
+    expected: _FileSnapshot,
+    payload: bytes,
+    barrier: str,
+) -> None:
+    opened = os.fstat(descriptor)
+    public = os.stat(MANIFEST_NAME, dir_fd=root.descriptor, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(public.st_mode)
+        or opened.st_nlink != 1
+        or public.st_nlink != 1
+        or stat.S_IMODE(opened.st_mode) != 0o400
+        or stat.S_IMODE(public.st_mode) != 0o400
+        or (opened.st_dev, opened.st_ino) != (expected.device, expected.inode)
+        or (public.st_dev, public.st_ino) != (expected.device, expected.inode)
+        or opened.st_size != len(payload)
+        or public.st_size != len(payload)
+        or os.pread(descriptor, len(payload) + 1, 0) != payload
+    ):
+        raise EvidenceError(f"published Gate 1 manifest changed after {barrier}")
+
+
 def _publish_manifest_and_seal_root(
     root: _DirectoryAnchor,
     parent: _DirectoryAnchor,
@@ -844,7 +891,7 @@ def _publish_manifest_and_seal_root(
         artifact_ledger.revalidate("Gate 1 artifacts at publication")
         descriptor = os.open(
             temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
             0o400,
             dir_fd=root.descriptor,
         )
@@ -907,6 +954,9 @@ def _publish_manifest_and_seal_root(
         if current != published_snapshot or published_payload != payload:
             raise EvidenceError("published Gate 1 manifest changed before durability barrier")
         os.fsync(root.descriptor)
+        _verify_owned_manifest_descriptor(
+            root, descriptor, published_snapshot, payload, "root durability barrier"
+        )
         artifact_ledger.revalidate("Gate 1 artifacts after root durability barrier")
         if set(os.listdir(root.descriptor)) != expected_names:
             raise EvidenceError("published Gate 1 root changed before parent durability barrier")
@@ -914,21 +964,26 @@ def _publish_manifest_and_seal_root(
         artifact_ledger.revalidate("Gate 1 artifacts after parent durability barrier")
         root.verify()
         parent.verify()
+        _verify_owned_manifest_descriptor(
+            root, descriptor, published_snapshot, payload, "parent durability barrier"
+        )
         durable = True
     except BaseException:
         try:
             os.fchmod(root.descriptor, 0o700)
             if published_snapshot is not None:
                 try:
-                    _current_payload, current = _read_anchor_file(
-                        root, MANIFEST_NAME, "Gate 1 manifest rollback", _MAX_JSON_BYTES
+                    current_metadata = os.stat(
+                        MANIFEST_NAME,
+                        dir_fd=root.descriptor,
+                        follow_symlinks=False,
                     )
-                except EvidenceError:
-                    current = None
-                if current is not None and (current.device, current.inode) == (
-                    published_snapshot.device,
-                    published_snapshot.inode,
-                ):
+                except FileNotFoundError:
+                    current_metadata = None
+                if current_metadata is not None and (
+                    current_metadata.st_dev,
+                    current_metadata.st_ino,
+                ) == (published_snapshot.device, published_snapshot.inode):
                     os.unlink(MANIFEST_NAME, dir_fd=root.descriptor)
                 try:
                     temporary_payload, temporary_snapshot = _read_anchor_file(
@@ -1648,7 +1703,14 @@ def run_gate1_review(
             if before != after:
                 raise EvidenceError("completed review changed while being copied")
             review_digests.append(digest)
+        _invoke_hook(_PRE_RAW_LEDGER_HOOK, staging_anchor.path)
         raw_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 retained raw reviews")
+        for (_digest, _source, source_payload, _snapshot), relative in zip(
+            normalized_reviews, RAW_PATHS, strict=True
+        ):
+            retained_payload, retained_snapshot = raw_ledger.files[relative]
+            if retained_snapshot.mode != 0o600 or retained_payload != source_payload:
+                raise EvidenceError("completed review copy differs from retained source bytes")
         raw_inputs = [
             {
                 "reviewer_id_digest": digest,
@@ -1781,7 +1843,9 @@ def run_gate1_review(
             or _repository_code_snapshot(repository_anchor) != repository_before
         ):
             raise EvidenceError("repository changed during Gate 1 publication")
+        _invoke_hook(_PRE_STAGING_LEDGER_HOOK, staging_anchor.path)
         staging_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 staging sidecar")
+        _validate_staging_manifest_basis(staging_ledger, artifacts)
         staging_ledger.revalidate("Gate 1 staging sidecar")
         parent_anchor.verify()
         # Manifest creation and the final root mode transition are the only

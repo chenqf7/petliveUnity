@@ -1141,6 +1141,30 @@ def test_manifest_publish_failure_removes_mutated_owned_inode(
     assert not (output / "manifest.json").exists()
 
 
+def test_manifest_publish_failure_removes_oversized_owned_inode(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def enlarge_owned_manifest(root: Path) -> None:
+        manifest = root / "manifest.json"
+        inode = manifest.stat().st_ino
+        os.chmod(manifest, 0o600)
+        with manifest.open("wb") as stream:
+            stream.truncate(gate1_review._MAX_JSON_BYTES + 1)
+        assert manifest.stat().st_ino == inode
+        raise OSError("injected after oversized owned manifest mutation")
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", enlarge_owned_manifest)
+    with pytest.raises(OSError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
 def test_artifact_mutation_after_manifest_publication_is_detected_and_rolled_back(
     tmp_path: Path,
     fake_context: tuple[Path, list[tuple[str, Path]], str],
@@ -1208,6 +1232,27 @@ def test_artifact_change_at_manifest_publisher_boundary_cannot_publish(
     assert not (output / "manifest.json").exists()
 
 
+def test_artifact_change_between_manifest_basis_and_staging_capture_is_rejected(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def append_semantic_whitespace(root: Path) -> None:
+        raw = root / gate1_review.RAW_PATHS[0]
+        os.chmod(root, 0o700)
+        os.chmod(raw.parent, 0o700)
+        os.chmod(raw, 0o600)
+        raw.write_bytes(raw.read_bytes() + b"\n")
+
+    monkeypatch.setattr(gate1_review, "_PRE_STAGING_LEDGER_HOOK", append_semantic_whitespace)
+    with pytest.raises(EvidenceError, match="manifest|artifact|changed|retained"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
 def test_raw_review_change_between_retained_ledgers_loses_provenance_and_is_rejected(
     tmp_path: Path,
     fake_context: tuple[Path, list[tuple[str, Path]], str],
@@ -1223,6 +1268,62 @@ def test_raw_review_change_between_retained_ledgers_loses_provenance_and_is_reje
     monkeypatch.setattr(gate1_review, "_PRE_INPUT_LEDGER_HOOK", append_semantic_whitespace)
     with pytest.raises(EvidenceError, match="review.*changed|provenance|retained"):
         gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
+def test_raw_review_copy_must_match_original_retained_source_bytes(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def change_first_copy(root: Path) -> None:
+        raw = root / gate1_review.RAW_PATHS[0]
+        raw.write_bytes(raw.read_bytes() + b"\n")
+
+    monkeypatch.setattr(gate1_review, "_PRE_RAW_LEDGER_HOOK", change_first_copy)
+    with pytest.raises(EvidenceError, match="source bytes"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("barrier", ["root", "parent"])
+def test_manifest_mutation_during_durability_barrier_cannot_report_success(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    barrier: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    published = False
+    mutated = False
+    original_fsync = gate1_review.os.fsync
+
+    def mark_published(_root: Path) -> None:
+        nonlocal published
+        published = True
+
+    def mutate_after_barrier(descriptor: int) -> None:
+        nonlocal mutated
+        original_fsync(descriptor)
+        if not published or mutated:
+            return
+        target_inode = output.stat().st_ino if barrier == "root" else output.parent.stat().st_ino
+        if os.fstat(descriptor).st_ino != target_inode:
+            return
+        manifest = output / "manifest.json"
+        os.chmod(manifest, 0o600)
+        manifest.write_bytes(b"mutated-during-durability-barrier")
+        mutated = True
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", mark_published)
+    monkeypatch.setattr(gate1_review.os, "fsync", mutate_after_barrier)
+    with pytest.raises(EvidenceError, match="manifest changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert mutated
     assert not (output / "manifest.json").exists()
 
 
