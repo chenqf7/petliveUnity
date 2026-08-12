@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from pet_companion.identity.pipeline import generate_avatar_views
+from pet_companion.identity.pipeline import _split_sheet, generate_avatar_views
 
 PANEL_COLORS = ((210, 30, 20), (20, 190, 40), (30, 60, 220))
 
@@ -27,6 +27,20 @@ def _sheet_png(width: int = 12, height: int = 4) -> bytes:
                     color,
                     (index * panel_width, 0, (index + 1) * panel_width, height),
                 )
+        output = BytesIO()
+        image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _striped_sheet_png(width: int, height: int = 3) -> bytes:
+    with Image.new("RGBA", (width, height)) as image:
+        image.putdata(
+            [
+                (column % 256, (column // 256) % 256, row, 255)
+                for row in range(height)
+                for column in range(width)
+            ]
+        )
         output = BytesIO()
         image.save(output, format="PNG")
     return output.getvalue()
@@ -86,6 +100,49 @@ async def test_pipeline_splits_three_ordered_equal_views(tmp_path: Path) -> None
                 assert rgba.getpixel((2, 2)) == (*expected_color, 255)
 
 
+@pytest.mark.parametrize(
+    ("width", "expected_widths"),
+    [
+        (6, (2, 2, 2)),
+        (7, (2, 2, 3)),
+        (8, (2, 3, 3)),
+        (1915, (638, 638, 639)),
+    ],
+    ids=["mod-0", "mod-1", "mod-2", "observed-image2-width"],
+)
+def test_split_sheet_preserves_every_pixel_in_order(
+    width: int,
+    expected_widths: tuple[int, int, int],
+) -> None:
+    height = 3
+    sheet_bytes = _striped_sheet_png(width, height)
+
+    panels = _split_sheet(sheet_bytes)
+
+    assert [name for name, *_ in panels] == ["front", "three_quarter", "side"]
+    widths = tuple(panel_width for _, _, panel_width, _ in panels)
+    assert widths == expected_widths
+    assert sum(widths) == width
+    assert max(widths) - min(widths) <= 1
+    assert [panel_height for _, _, _, panel_height in panels] == [height] * 3
+
+    with (
+        Image.open(BytesIO(sheet_bytes)) as source,
+        Image.new("RGBA", (width, height)) as reconstructed,
+    ):
+        expected_pixels = source.convert("RGBA").tobytes()
+        left = 0
+        for _, panel_bytes, panel_width, panel_height in panels:
+            with Image.open(BytesIO(panel_bytes)) as panel:
+                assert panel.size == (panel_width, panel_height)
+                with panel.convert("RGBA") as rgba:
+                    reconstructed.paste(rgba, (left, 0))
+            left += panel_width
+
+        assert left == width
+        assert reconstructed.tobytes() == expected_pixels
+
+
 @pytest.mark.asyncio
 async def test_manifest_on_disk_matches_return_value_and_view_hashes(
     tmp_path: Path,
@@ -102,17 +159,21 @@ async def test_manifest_on_disk_matches_return_value_and_view_hashes(
 
 
 @pytest.mark.asyncio
-async def test_non_divisible_sheet_fails_before_writing_outputs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("width", [1, 2])
+async def test_too_narrow_sheet_fails_before_writing_outputs(
+    tmp_path: Path,
+    width: int,
+) -> None:
     output_dir = tmp_path / "avatar"
 
     with pytest.raises(
         ValueError,
-        match="^identity sheet width must be divisible by three$",
+        match="^identity sheet must be at least three pixels wide$",
     ):
         await generate_avatar_views(
             source=_source_png(),
             mime_type="image/png",
-            provider=FakeIdentityProvider(_sheet_png(width=10)),
+            provider=FakeIdentityProvider(_sheet_png(width=width)),
             output_dir=output_dir,
         )
 

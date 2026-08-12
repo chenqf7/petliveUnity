@@ -2355,13 +2355,13 @@ def generate_avatar_views(
     output_dir.mkdir(parents=True, exist_ok=True)
     sheet_bytes = provider.generate_sheet(source, mime_type)
     sheet = Image.open(BytesIO(sheet_bytes)).convert("RGBA")
-    if sheet.width % 3 != 0:
-        raise ValueError("identity sheet width must be divisible by three")
+    if sheet.width < 3:
+        raise ValueError("identity sheet must be at least three pixels wide")
 
-    panel_width = sheet.width // 3
+    boundaries = tuple((index * sheet.width) // 3 for index in range(4))
     views: list[dict[str, object]] = []
     for index, name in enumerate(VIEW_NAMES):
-        panel = sheet.crop((index * panel_width, 0, (index + 1) * panel_width, sheet.height))
+        panel = sheet.crop((boundaries[index], 0, boundaries[index + 1], sheet.height))
         file_name = f"{name}.png"
         path = output_dir / file_name
         panel.save(path)

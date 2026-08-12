@@ -20,16 +20,18 @@ def _raise_if_output_exists(output_dir: Path) -> None:
 def _split_sheet(sheet_bytes: bytes) -> list[tuple[str, bytes, int, int]]:
     try:
         with Image.open(BytesIO(sheet_bytes)) as opened, opened.convert("RGBA") as sheet:
-            if sheet.width % 3 != 0:
-                raise ValueError("identity sheet width must be divisible by three")
+            if sheet.width < len(VIEW_NAMES):
+                raise ValueError("identity sheet must be at least three pixels wide")
 
-            panel_width = sheet.width // 3
+            boundaries = tuple(
+                index * sheet.width // len(VIEW_NAMES) for index in range(len(VIEW_NAMES) + 1)
+            )
             panels: list[tuple[str, bytes, int, int]] = []
             for index, name in enumerate(VIEW_NAMES):
                 box = (
-                    index * panel_width,
+                    boundaries[index],
                     0,
-                    (index + 1) * panel_width,
+                    boundaries[index + 1],
                     sheet.height,
                 )
                 with sheet.crop(box) as panel:
