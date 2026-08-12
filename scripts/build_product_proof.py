@@ -228,11 +228,21 @@ def _public_main(argv: Sequence[str] | None = None) -> int:
                 env=_git_environment(),
                 check=False,
                 pass_fds=(archive.fileno(),),
+                capture_output=True,
             )
         finally:
             archive.close()
-        return result.returncode
-    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
+        if result.returncode == 0 and result.stdout == result.stderr == b"":
+            return 0
+        if (
+            result.returncode == 2
+            and result.stdout == b""
+            and result.stderr == f"{_UNTRUSTED}\n".encode()
+        ):
+            print(_UNTRUSTED, file=sys.stderr)
+            return 2
+        raise RuntimeError("archive worker violated its output contract")
+    except Exception:  # noqa: BLE001
         print(_UNTRUSTED, file=sys.stderr)
         return 2
 
@@ -244,30 +254,20 @@ def _worker_main(
 ) -> int:
     args = _parser(worker=enforce_archive).parse_args(argv)
     repository = args.repository if enforce_archive else Path.cwd()
-    if enforce_archive:
-        try:
-            _validate_archive_worker(repository, args.runtime_commit)
-        except (
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-            tarfile.TarError,
-            zipfile.BadZipFile,
-        ):
-            print(_UNTRUSTED, file=sys.stderr)
-            return 2
-    runtime = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, os.fspath(runtime))
-    global EvidenceError, build_product_proof
-    if build_product_proof is None:
-        from pet_companion.identity.evidence import EvidenceError as ImportedEvidenceError
-        from pet_companion.validation.product_proof import (
-            build_product_proof as imported_build,
-        )
-
-        EvidenceError = ImportedEvidenceError
-        build_product_proof = imported_build
     try:
+        if enforce_archive:
+            _validate_archive_worker(repository, args.runtime_commit)
+        runtime = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, os.fspath(runtime))
+        global EvidenceError, build_product_proof
+        if build_product_proof is None:
+            from pet_companion.identity.evidence import EvidenceError as ImportedEvidenceError
+            from pet_companion.validation.product_proof import (
+                build_product_proof as imported_build,
+            )
+
+            EvidenceError = ImportedEvidenceError
+            build_product_proof = imported_build
         build_product_proof(
             engineering_session=args.engineering_session,
             gate1_session=args.gate1_session,
@@ -281,8 +281,8 @@ def _worker_main(
             output_dir=args.output_dir,
             repository_root=repository,
         )
-    except (EvidenceError, OSError, RuntimeError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        print(_UNTRUSTED, file=sys.stderr)
         return 2
     return 0
 

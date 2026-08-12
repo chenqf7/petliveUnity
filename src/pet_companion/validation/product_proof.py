@@ -136,32 +136,42 @@ def _write_file(
     payload: bytes,
     *,
     mtime_ns: int | None = None,
-) -> None:
+    retained_descriptors: list[int] | None = None,
+) -> FileRecord:
     anchor = root if isinstance(root, DirectoryAnchor) else open_directory_anchor(root, "output")
     try:
-        write_bytes(anchor, relative, payload, mtime_ns=mtime_ns)
+        return write_bytes(
+            anchor,
+            relative,
+            payload,
+            mtime_ns=mtime_ns,
+            retained_descriptors=retained_descriptors,
+        )
     finally:
         if not isinstance(root, DirectoryAnchor):
             anchor.close()
 
 
-def _invalidate_owned_manifest(
-    root_descriptor: int,
-    expected_binding: tuple[int, int] | None,
-) -> None:
-    if expected_binding is None:
-        return
-    try:
-        current = os.stat(MANIFEST_NAME, dir_fd=root_descriptor, follow_symlinks=False)
-        if (
-            stat.S_ISREG(current.st_mode)
-            and current.st_nlink == 1
-            and (current.st_dev, current.st_ino) == expected_binding
-        ):
-            os.unlink(MANIFEST_NAME, dir_fd=root_descriptor)
-            os.fsync(root_descriptor)
-    except OSError:
-        pass
+def _close_owned_files(descriptors: list[int], *, sanitize: bool) -> None:
+    for descriptor in reversed(descriptors):
+        if sanitize:
+            try:
+                os.ftruncate(descriptor, 0)
+            except OSError:
+                pass
+            try:
+                os.fchmod(descriptor, 0)
+            except OSError:
+                pass
+            try:
+                os.fsync(descriptor)
+            except OSError:
+                pass
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+    descriptors.clear()
 
 
 def _reference_manifest(
@@ -413,7 +423,7 @@ def build_product_proof(
     staging_anchor, staging_name = create_staging_directory(parent_anchor, output.name)
     staging = staging_anchor.path
     published = False
-    owned_manifest_binding: tuple[int, int] | None = None
+    retained_descriptors: list[int] = []
     staging_ledger: TreeLedger | None = None
     try:
         artifacts: list[dict[str, object]] = []
@@ -423,6 +433,7 @@ def build_product_proof(
                 ARTIFACT_PATHS[kind],
                 payload,
                 mtime_ns=_snapshot.mtime_ns if kind == "unity_playmode_xml" else None,
+                retained_descriptors=retained_descriptors,
             )
             artifacts.append(_artifact(ARTIFACT_PATHS[kind], kind, payload))
         if recording_path is not None and recording_snapshot is not None:
@@ -433,6 +444,7 @@ def build_product_proof(
                 _artifact_policy("recording"),
                 recording_snapshot,
                 "recording",
+                retained_descriptors=retained_descriptors,
             )
             artifacts.append(
                 _artifact_from_record(
@@ -449,7 +461,12 @@ def build_product_proof(
                 ("side.png", "identity_side"),
             ):
                 payload = bundle_payloads[name]
-                _write_file(staging_anchor, ARTIFACT_PATHS[kind], payload)
+                _write_file(
+                    staging_anchor,
+                    ARTIFACT_PATHS[kind],
+                    payload,
+                    retained_descriptors=retained_descriptors,
+                )
                 artifacts.append(_artifact(ARTIFACT_PATHS[kind], kind, payload))
         artifacts.sort(key=lambda item: str(item["path"]))
         manifest = {
@@ -491,13 +508,18 @@ def build_product_proof(
         manifest_payload = (
             json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        _write_file(staging_anchor, MANIFEST_NAME, manifest_payload)
-        manifest_metadata = os.stat(
+        manifest_record = _write_file(
+            staging_anchor,
             MANIFEST_NAME,
-            dir_fd=staging_anchor.descriptor,
-            follow_symlinks=False,
+            manifest_payload,
+            retained_descriptors=retained_descriptors,
         )
-        owned_manifest_binding = (manifest_metadata.st_dev, manifest_metadata.st_ino)
+        owned_manifest_binding = (manifest_record.device, manifest_record.inode)
+        if not retained_descriptors:
+            raise EvidenceError("product-proof manifest ownership was not retained")
+        retained_manifest = os.fstat(retained_descriptors[-1])
+        if (retained_manifest.st_dev, retained_manifest.st_ino) != owned_manifest_binding:
+            raise EvidenceError("product-proof manifest ownership binding changed")
 
         _same_snapshot(
             engineering / MANIFEST_NAME,
@@ -588,8 +610,7 @@ def build_product_proof(
     except (OSError, TypeError, ValueError, KeyError, IndexError) as error:
         raise EvidenceError("cannot build private product-proof sidecar") from error
     finally:
-        if not published:
-            _invalidate_owned_manifest(staging_anchor.descriptor, owned_manifest_binding)
+        _close_owned_files(retained_descriptors, sanitize=not published)
         if staging_ledger is not None:
             staging_ledger.close()
         staging_anchor.close()

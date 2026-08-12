@@ -214,11 +214,25 @@ def _public_main(argv: Sequence[str] | None = None) -> int:
                 env=_git_environment(),
                 check=False,
                 pass_fds=(archive.fileno(),),
+                capture_output=True,
             )
         finally:
             archive.close()
+        expected = {
+            0: (f"{COMPLETE}\n".encode(), b""),
+            1: (f"{WAITING}\n".encode(), b""),
+            2: (b"", f"{UNTRUSTED}\n".encode()),
+        }
+        if expected.get(result.returncode) != (result.stdout, result.stderr):
+            raise RuntimeError("archive worker violated its output contract")
+        if result.returncode == 0:
+            print(COMPLETE)
+        elif result.returncode == 1:
+            print(WAITING)
+        else:
+            print(UNTRUSTED, file=sys.stderr)
         return result.returncode
-    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
+    except Exception:  # noqa: BLE001
         print(UNTRUSTED, file=sys.stderr)
         return 2
 
@@ -229,36 +243,26 @@ def _worker_main(
     enforce_archive: bool = False,
 ) -> int:
     args = _parser(worker=enforce_archive).parse_args(argv)
-    if enforce_archive:
-        try:
-            _validate_archive_worker(args.repository, args.runtime_commit)
-        except (
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-            tarfile.TarError,
-            zipfile.BadZipFile,
-        ):
-            print(UNTRUSTED, file=sys.stderr)
-            return 2
-    global EvidenceError, verify_product_proof_session
-    if verify_product_proof_session is None:
-        from pet_companion.identity.evidence import EvidenceError as ImportedEvidenceError
-        from pet_companion.validation.product_proof import (
-            verify_product_proof_session as imported_verify,
-        )
-
-        EvidenceError = ImportedEvidenceError
-        verify_product_proof_session = imported_verify
     try:
+        if enforce_archive:
+            _validate_archive_worker(args.repository, args.runtime_commit)
+        global EvidenceError, verify_product_proof_session
+        if verify_product_proof_session is None:
+            from pet_companion.identity.evidence import EvidenceError as ImportedEvidenceError
+            from pet_companion.validation.product_proof import (
+                verify_product_proof_session as imported_verify,
+            )
+
+            EvidenceError = ImportedEvidenceError
+            verify_product_proof_session = imported_verify
         outcome = verify_product_proof_session(
             args.session,
             args.engineering_session,
             args.repository,
             gate1_session=args.gate1_session,
         )
-    except (EvidenceError, OSError, RuntimeError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        print(UNTRUSTED, file=sys.stderr)
         return 2
     if outcome == "complete":
         print(COMPLETE)
@@ -266,7 +270,7 @@ def _worker_main(
     if outcome == "waiting":
         print(WAITING)
         return 1
-    print("error: product-proof verifier returned an invalid outcome", file=sys.stderr)
+    print(UNTRUSTED, file=sys.stderr)
     return 2
 
 

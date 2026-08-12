@@ -70,11 +70,15 @@ def _fake_committed_product_cli_repository(
             "def build_product_proof(**values):\n"
             "    output = Path(values['output_dir'])\n"
             "    if output.name == 'error': raise EvidenceError('bad proof')\n"
+            "    if output.name == 'unexpected': raise KeyError('/private/example')\n"
+            "    if output.name == 'protocol': print('/private/example')\n"
             "    output.mkdir()\n"
             "    return output\n"
             "def verify_product_proof_session(session, *_args, **_kwargs):\n"
             "    outcome = Path(session).name\n"
             "    if outcome == 'error': raise EvidenceError('bad proof')\n"
+            "    if outcome == 'unexpected': raise KeyError('/private/example')\n"
+            "    if outcome == 'protocol': print('/private/example'); return 'complete'\n"
             "    return outcome\n"
         ),
         "contracts/placeholder.json": "{}\n",
@@ -905,9 +909,16 @@ def test_build_preserves_reference_sessions_and_writes_manifest_last(
         payload: bytes,
         *,
         mtime_ns: int | None = None,
-    ) -> None:
+        retained_descriptors: list[int] | None = None,
+    ) -> object:
         order.append(relative)
-        original_write(root, relative, payload, mtime_ns=mtime_ns)
+        return original_write(
+            root,
+            relative,
+            payload,
+            mtime_ns=mtime_ns,
+            retained_descriptors=retained_descriptors,
+        )
 
     monkeypatch.setattr(product_proof, "_write_file", record_write)
 
@@ -955,7 +966,10 @@ def test_builder_reverifies_complete_reference_before_publication(
         )
 
     assert calls == 2
-    assert not (output / "manifest.json").exists()
+    manifest = output / "manifest.json"
+    assert not manifest.exists() or (
+        manifest.stat().st_size == 0 and stat.S_IMODE(manifest.stat().st_mode) == 0
+    )
 
 
 @pytest.mark.parametrize("reference", ["engineering", "gate1"])
@@ -1044,6 +1058,100 @@ def test_failed_post_publish_rollback_preserves_replacement_output(
     assert competitor_marker.read_text(encoding="utf-8") == "keep"
 
 
+@pytest.mark.parametrize("failure_point", ["prepublish", "postpublish"])
+def test_failed_build_sanitizes_only_builder_owned_files_and_closes_descriptors(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    owned = tmp_path / f"owned-{failure_point}"
+    competitor = tmp_path / f"competitor-{failure_point}.txt"
+    sanitized_descriptors: list[int] = []
+    original_ftruncate = product_proof.os.ftruncate
+
+    def record_sanitize(descriptor: int, length: int) -> None:
+        assert length == 0
+        original_ftruncate(descriptor, length)
+        sanitized_descriptors.append(descriptor)
+
+    def fail_before_publish(staging: Path, _published: Path) -> None:
+        staging.rename(owned)
+        staging.mkdir(mode=0o700)
+        competitor.write_bytes(b"competitor-private-bytes")
+        (staging / "competitor.txt").write_bytes(competitor.read_bytes())
+
+    def fail_after_publish(_staging: Path, published: Path) -> None:
+        published.rename(owned)
+        published.mkdir(mode=0o700)
+        competitor.write_bytes(b"competitor-private-bytes")
+        (published / "competitor.txt").write_bytes(competitor.read_bytes())
+        raise OSError("injected post-publish failure")
+
+    monkeypatch.setattr(product_proof.os, "ftruncate", record_sanitize)
+    monkeypatch.setattr(
+        product_proof,
+        "_PRE_PUBLISH_HOOK" if failure_point == "prepublish" else "_POST_PUBLISH_HOOK",
+        fail_before_publish if failure_point == "prepublish" else fail_after_publish,
+        raising=False,
+    )
+
+    with pytest.raises(EvidenceError):
+        _build_complete(tmp_path, private_inputs)
+
+    owned_files = [path for path in owned.rglob("*") if path.is_file()]
+    assert owned_files
+    assert all(path.stat().st_size == 0 for path in owned_files)
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0 for path in owned_files)
+    assert competitor.read_bytes() == b"competitor-private-bytes"
+    assert sanitized_descriptors
+    for descriptor in sanitized_descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+def test_manifest_rebinding_does_not_adopt_or_delete_competitor(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    competitor_payload = b"competitor manifest must remain"
+    original_write = product_proof._write_file
+    competitor: Path | None = None
+    owned_manifest: Path | None = None
+
+    def replace_manifest_after_write(
+        root: object,
+        relative: str,
+        payload: bytes,
+        *,
+        mtime_ns: int | None = None,
+        retained_descriptors: list[int] | None = None,
+    ) -> object:
+        nonlocal competitor, owned_manifest
+        options: dict[str, object] = {"mtime_ns": mtime_ns}
+        if retained_descriptors is not None:
+            options["retained_descriptors"] = retained_descriptors
+        record = original_write(root, relative, payload, **options)
+        if relative == "manifest.json":
+            root_path = root.path  # type: ignore[attr-defined]
+            competitor = root_path / relative
+            owned_manifest = root_path / "manifest-owned-moved.json"
+            competitor.rename(owned_manifest)
+            competitor.write_bytes(competitor_payload)
+            competitor.chmod(0o400)
+        return record
+
+    monkeypatch.setattr(product_proof, "_write_file", replace_manifest_after_write)
+
+    with pytest.raises(EvidenceError):
+        _build_complete(tmp_path, private_inputs)
+
+    assert competitor is not None and competitor.read_bytes() == competitor_payload
+    assert owned_manifest is not None and owned_manifest.stat().st_size == 0
+    assert stat.S_IMODE(owned_manifest.stat().st_mode) == 0
+
+
 def test_write_file_applies_timestamp_before_seal_and_final_fsync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1074,6 +1182,50 @@ def test_write_file_applies_timestamp_before_seal_and_final_fsync(
     seal = events.index("fchmod", timestamp)
     durable = events.index("fsync", seal)
     assert timestamp < seal < durable
+
+
+def test_staging_creation_failure_closes_anchor_without_path_deletion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    anchor = evidence_io.open_directory_anchor(tmp_path, "parent")
+    opened: list[int] = []
+    original_fsync = evidence_io.os.fsync
+    original_fstat = evidence_io.os.fstat
+    original_rmdir = evidence_io.os.rmdir
+
+    def fail_staging_fsync(descriptor: int) -> None:
+        metadata = original_fstat(descriptor)
+        if stat.S_ISDIR(metadata.st_mode) and (metadata.st_dev, metadata.st_ino) != (
+            anchor.device,
+            anchor.inode,
+        ):
+            opened.append(descriptor)
+            raise OSError("injected staging fsync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(evidence_io.os, "fsync", fail_staging_fsync)
+    monkeypatch.setattr(
+        evidence_io.os,
+        "rmdir",
+        lambda *_args, **_kwargs: pytest.fail("staging cleanup must not delete by pathname"),
+    )
+    try:
+        with pytest.raises(EvidenceError):
+            evidence_io.create_staging_directory(anchor, "proof")
+    finally:
+        anchor.close()
+
+    residue = list(tmp_path.iterdir())
+    assert len(residue) == 1
+    assert residue[0].is_dir()
+    assert stat.S_IMODE(residue[0].stat().st_mode) == 0
+    assert opened
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    residue[0].chmod(0o700)
+    original_rmdir(residue[0])
 
 
 def test_timestamp_durability_failure_leaves_no_completed_session(
@@ -1117,10 +1269,23 @@ def test_builder_failure_leaves_no_completed_session(
     output = tmp_path / "failed-proof"
     original_write = product_proof._write_file
 
-    def fail_on_manifest(root: Path, relative: str, payload: bytes) -> None:
+    def fail_on_manifest(
+        root: Path,
+        relative: str,
+        payload: bytes,
+        *,
+        mtime_ns: int | None = None,
+        retained_descriptors: list[int] | None = None,
+    ) -> object:
         if relative == "manifest.json":
             raise OSError("injected manifest failure")
-        original_write(root, relative, payload)
+        return original_write(
+            root,
+            relative,
+            payload,
+            mtime_ns=mtime_ns,
+            retained_descriptors=retained_descriptors,
+        )
 
     monkeypatch.setattr(product_proof, "_write_file", fail_on_manifest)
 
@@ -1176,7 +1341,9 @@ def test_cli_exit_contract_never_prints_product_go(
     assert verifier.main(["--session", "bad", "--engineering-session", "eng"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "product_gate" not in captured.err
+    assert captured.err == (
+        "product_proof=untrusted owner_confirmation=not_ready product_gate=no_go\n"
+    )
 
 
 def test_builder_cli_has_exact_arguments_and_maps_integrity_errors_to_two() -> None:
@@ -1355,6 +1522,57 @@ def test_verifier_rejects_file_mutation_during_anchored_read(
     assert hook_called
 
 
+@pytest.mark.parametrize("entry_kind", ["regular", "fifo"])
+def test_verifier_rejects_entry_added_during_ledger_revalidation(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    entry_kind: str,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    policies = {
+        "manifest.json": evidence_io.FilePolicy(1024 * 1024),
+        **{
+            str(record["path"]): product_proof._artifact_policy(str(record["kind"]))
+            for record in manifest["artifacts"]
+        },
+    }
+    anchor = evidence_io.open_directory_anchor(output, "product-proof sidecar")
+    ledger = evidence_io.TreeLedger.capture(
+        anchor,
+        policies,
+        "product-proof sidecar",
+        root_mode=0o700,
+        directory_mode=0o500,
+        file_mode=0o400,
+    )
+    original_read = evidence_io.read_file_at
+    mutated = False
+
+    def add_entry_during_read(*args: object, **kwargs: object) -> object:
+        nonlocal mutated
+        if not mutated:
+            mutated = True
+            unexpected = output / f"unexpected.{entry_kind}"
+            if entry_kind == "fifo":
+                os.mkfifo(unexpected, mode=0o400)
+            else:
+                unexpected.write_bytes(b"late entry")
+                unexpected.chmod(0o400)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(evidence_io, "read_file_at", add_entry_during_read)
+    try:
+        with pytest.raises(EvidenceError, match="directory|inventory|unsafe|changed"):
+            ledger.revalidate()
+    finally:
+        ledger.close()
+        anchor.close()
+
+    assert mutated
+
+
 def test_recording_is_copied_and_verified_without_retaining_full_payload(
     tmp_path: Path,
     private_inputs: dict[str, Path],
@@ -1382,10 +1600,17 @@ def test_recording_is_copied_and_verified_without_retaining_full_payload(
         payload: bytes,
         *,
         mtime_ns: int | None = None,
-    ) -> None:
+        retained_descriptors: list[int] | None = None,
+    ) -> object:
         if relative == "recording/demo.mov":
             pytest.fail("recording bytes must not be retained for _write_file")
-        original_write_file(root, relative, payload, mtime_ns=mtime_ns)
+        return original_write_file(
+            root,
+            relative,
+            payload,
+            mtime_ns=mtime_ns,
+            retained_descriptors=retained_descriptors,
+        )
 
     def bounded_read(descriptor: int, count: int) -> bytes:
         read_requests.append(count)
@@ -1750,3 +1975,50 @@ def test_public_product_builder_runs_committed_runtime_and_rejects_dirty_reposit
     )
     assert dirty.returncode == 2
     assert not (tmp_path / "second-proof").exists()
+
+
+@pytest.mark.parametrize("script_name", ["build_product_proof", "verify_product_proof"])
+@pytest.mark.parametrize("failure", ["unexpected", "protocol"])
+def test_public_product_cli_sanitizes_unexpected_worker_result(
+    tmp_path: Path,
+    script_name: str,
+    failure: str,
+) -> None:
+    repository = _fake_committed_product_cli_repository(tmp_path, script_name)
+    command = [sys.executable, "-I", str(repository / f"scripts/{script_name}.py")]
+    if script_name == "build_product_proof":
+        command.extend(
+            (
+                "--engineering-session",
+                str(tmp_path / "engineering"),
+                "--output-dir",
+                str(tmp_path / failure),
+            )
+        )
+    else:
+        command.extend(
+            (
+                "--session",
+                str(tmp_path / failure),
+                "--engineering-session",
+                str(tmp_path / "engineering"),
+                "--repository",
+                str(repository),
+            )
+        )
+
+    result = subprocess.run(
+        command,
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == (
+        "product_proof=untrusted owner_confirmation=not_ready product_gate=no_go\n"
+    )
+    assert "/private/example" not in result.stderr
+    assert "Traceback" not in result.stderr

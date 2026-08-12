@@ -67,7 +67,10 @@ class DirectoryAnchor:
         descriptor = self.descriptor
         self.descriptor = -1
         if descriptor >= 0:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -154,6 +157,7 @@ def create_staging_directory(
         except FileExistsError:
             continue
         descriptor: int | None = None
+        anchor: DirectoryAnchor | None = None
         try:
             descriptor = os.open(name, _directory_flags(), dir_fd=parent.descriptor)
             metadata = os.fstat(descriptor)
@@ -170,9 +174,26 @@ def create_staging_directory(
             os.fsync(anchor.descriptor)
             os.fsync(parent.descriptor)
             return anchor, name
-        except BaseException:
+        except BaseException as error:
             if descriptor is not None:
-                os.close(descriptor)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if anchor is not None:
+                try:
+                    os.fchmod(anchor.descriptor, 0)
+                except OSError:
+                    pass
+                try:
+                    os.fsync(anchor.descriptor)
+                except OSError:
+                    pass
+                anchor.close()
+            if isinstance(error, EvidenceError):
+                raise
+            if isinstance(error, OSError):
+                raise EvidenceError("cannot create durable staging directory") from error
             raise
     raise EvidenceError("cannot allocate a fresh staging directory")
 
@@ -218,6 +239,21 @@ def _metadata_state(metadata: os.stat_result) -> tuple[int, int, int, int, int, 
         metadata.st_mtime_ns,
         metadata.st_ctime_ns,
     )
+
+
+def _retain_descriptor(descriptor: int, sink: list[int] | None) -> None:
+    if sink is None:
+        return
+    retained = os.dup(descriptor)
+    try:
+        os.set_inheritable(retained, False)
+    except BaseException:
+        try:
+            os.close(retained)
+        except OSError:
+            pass
+        raise
+    sink.append(retained)
 
 
 def _file_record(
@@ -340,6 +376,7 @@ def write_bytes(
     payload: bytes,
     *,
     mtime_ns: int | None = None,
+    retained_descriptors: list[int] | None = None,
 ) -> FileRecord:
     components = _components(relative)
     parent = _open_or_create_parent(root, components[:-1])
@@ -351,6 +388,7 @@ def write_bytes(
             0o600,
             dir_fd=parent,
         )
+        _retain_descriptor(descriptor, retained_descriptors)
         offset = 0
         while offset < len(payload):
             offset += os.write(descriptor, payload[offset:])
@@ -390,6 +428,8 @@ def copy_external_file(
     policy: FilePolicy,
     expected_source: FileRecord,
     description: str,
+    *,
+    retained_descriptors: list[int] | None = None,
 ) -> FileRecord:
     absolute = Path(os.path.abspath(source.expanduser()))
     source_parent = open_directory_anchor(absolute.parent, f"{description} parent")
@@ -419,6 +459,7 @@ def copy_external_file(
             0o600,
             dir_fd=destination_parent,
         )
+        _retain_descriptor(destination_descriptor, retained_descriptors)
         size, digest, prefix, _payload = _read_open_file(
             source_descriptor,
             policy.maximum,
@@ -602,27 +643,40 @@ class TreeLedger:
 
     def revalidate(self, description: str | None = None) -> None:
         label = description or self.description
-        self.root.verify()
-        for relative, expected_directory in self.directories.items():
-            current = os.fstat(expected_directory.descriptor)
-            if (
-                (current.st_dev, current.st_ino)
-                != (expected_directory.device, expected_directory.inode)
-                or stat.S_IMODE(current.st_mode) != expected_directory.mode
-                or tuple(sorted(os.listdir(expected_directory.descriptor)))
-                != expected_directory.names
-            ):
-                raise EvidenceError(f"{label} anchored directory changed")
-            if relative:
-                parts = _components(relative)
-                parent_relative = "/".join(parts[:-1])
-                parent = self.directories[parent_relative].descriptor
-                public = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-                if not stat.S_ISDIR(public.st_mode) or (public.st_dev, public.st_ino) != (
-                    expected_directory.device,
-                    expected_directory.inode,
-                ):
-                    raise EvidenceError(f"{label} directory binding changed")
+
+        def validate_directories() -> None:
+            self.root.verify()
+            try:
+                for relative, expected_directory in self.directories.items():
+                    current = os.fstat(expected_directory.descriptor)
+                    if (
+                        (current.st_dev, current.st_ino)
+                        != (expected_directory.device, expected_directory.inode)
+                        or stat.S_IMODE(current.st_mode) != expected_directory.mode
+                        or tuple(sorted(os.listdir(expected_directory.descriptor)))
+                        != expected_directory.names
+                    ):
+                        raise EvidenceError(f"{label} anchored directory changed")
+                    if relative:
+                        parts = _components(relative)
+                        parent_relative = "/".join(parts[:-1])
+                        parent = self.directories[parent_relative].descriptor
+                        public = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                        if not stat.S_ISDIR(public.st_mode) or (
+                            public.st_dev,
+                            public.st_ino,
+                        ) != (
+                            expected_directory.device,
+                            expected_directory.inode,
+                        ):
+                            raise EvidenceError(f"{label} directory binding changed")
+            except EvidenceError:
+                raise
+            except OSError as error:
+                raise EvidenceError(f"{label} anchored directory changed") from error
+            self.root.verify()
+
+        validate_directories()
         for relative, expected_file in self.files.items():
             parts = _components(relative)
             parent_relative = "/".join(parts[:-1])
@@ -636,7 +690,7 @@ class TreeLedger:
             )
             if current != expected_file:
                 raise EvidenceError(f"{label} anchored file changed")
-        self.root.verify()
+        validate_directories()
 
     def seal_directories(self) -> None:
         self.revalidate()
