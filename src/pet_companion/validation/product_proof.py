@@ -419,13 +419,15 @@ def build_product_proof(
     )
     phase = PHASE_COMPLETE if ready else PHASE_WAITING
     proof_id = output.name
-    parent_anchor = open_directory_anchor(parent, "product-proof output parent")
-    staging_anchor, staging_name = create_staging_directory(parent_anchor, output.name)
-    staging = staging_anchor.path
+    parent_anchor: DirectoryAnchor | None = None
+    staging_anchor: DirectoryAnchor | None = None
     published = False
     retained_descriptors: list[int] = []
     staging_ledger: TreeLedger | None = None
     try:
+        parent_anchor = open_directory_anchor(parent, "product-proof output parent")
+        staging_anchor, staging_name = create_staging_directory(parent_anchor, output.name)
+        staging = staging_anchor.path
         artifacts: list[dict[str, object]] = []
         for kind, (payload, _snapshot, _path, _maximum) in supplied_payloads.items():
             _write_file(
@@ -613,8 +615,10 @@ def build_product_proof(
         _close_owned_files(retained_descriptors, sanitize=not published)
         if staging_ledger is not None:
             staging_ledger.close()
-        staging_anchor.close()
-        parent_anchor.close()
+        if staging_anchor is not None:
+            staging_anchor.close()
+        if parent_anchor is not None:
+            parent_anchor.close()
 
 
 def _artifact_map(manifest: dict[str, object]) -> dict[str, dict[str, object]]:

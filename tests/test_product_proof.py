@@ -1228,6 +1228,32 @@ def test_staging_creation_failure_closes_anchor_without_path_deletion(
     original_rmdir(residue[0])
 
 
+def test_builder_closes_parent_anchor_when_staging_creation_fails(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent_descriptor: int | None = None
+
+    def fail_staging(parent: object, _output_name: str) -> tuple[object, str]:
+        nonlocal parent_descriptor
+        parent_descriptor = parent.descriptor  # type: ignore[attr-defined]
+        raise EvidenceError("injected staging creation failure")
+
+    monkeypatch.setattr(product_proof, "create_staging_directory", fail_staging)
+
+    with pytest.raises(EvidenceError, match="staging creation failure"):
+        product_proof.build_product_proof(
+            engineering_session=private_inputs["engineering_session"],
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+        )
+
+    assert parent_descriptor is not None
+    with pytest.raises(OSError):
+        os.fstat(parent_descriptor)
+
+
 def test_timestamp_durability_failure_leaves_no_completed_session(
     tmp_path: Path,
     private_inputs: dict[str, Path],
