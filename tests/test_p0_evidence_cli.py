@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import selectors
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,7 +18,9 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from pet_companion.identity.artifact_evidence import ArtifactEvidence
 from pet_companion.identity.evidence import SCORE_FIELDS
+from pet_companion.identity.review_packet import render_contact_sheet_bytes
 from pet_companion.validation import p0_evidence
 from pet_companion.validation.p0_evidence import (
     CommandRecord,
@@ -41,6 +44,17 @@ def _load_p0_runner() -> ModuleType:
     if not path.is_file():
         pytest.fail("scripts/run_p0_evidence.py does not exist", pytrace=False)
     spec = importlib.util.spec_from_file_location("run_p0_evidence", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_p0_verifier() -> ModuleType:
+    path = Path(__file__).parents[1] / "scripts" / "verify_p0_evidence.py"
+    if not path.is_file():
+        pytest.fail("scripts/verify_p0_evidence.py does not exist", pytrace=False)
+    spec = importlib.util.spec_from_file_location("verify_p0_evidence", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -474,6 +488,32 @@ P0_COMMAND_NAMES = (
     "unity_playmode",
     "review_packet",
 )
+REPOSITORY_ROOT = Path(__file__).parents[1].resolve()
+
+
+def _verify_p0_args(session: Path, repository: Path = REPOSITORY_ROOT) -> list[str]:
+    return ["--session", str(session), "--repository", str(repository)]
+
+
+@pytest.fixture(autouse=True)
+def _clean_repository_for_verifier_tests(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if "p0_verifier" not in request.node.name:
+        return
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    monkeypatch.setattr(
+        p0_evidence,
+        "repository_state",
+        lambda _path: RepositoryState(commit=commit, dirty=False),
+    )
 
 
 def _png_bytes(size: tuple[int, int] = (3, 2)) -> bytes:
@@ -610,7 +650,15 @@ def _fake_outputs(script: ModuleType, invocation: Any, session: Path) -> bytes:
         packet = session / "identity/review-packet"
         packet.mkdir(parents=True)
         for label in "ABCDE":
-            (packet / f"candidate-{label}.png").write_bytes(_png_bytes((1536, 432)))
+            run_id = f"run-{ord(label) - ord('A') + 1}"
+            source = (session / "identity/source.png").read_bytes()
+            views = tuple(
+                (session / "identity/runs" / run_id / f"{view}.png").read_bytes()
+                for view in ("front", "three_quarter", "side")
+            )
+            (packet / f"candidate-{label}.png").write_bytes(
+                render_contact_sheet_bytes(source, views, label)  # type: ignore[arg-type]
+            )
         (packet / "blind-map.json").write_text(
             json.dumps(dict(zip("ABCDE", (f"run-{i}" for i in range(1, 6)), strict=True))),
             encoding="utf-8",
@@ -639,6 +687,61 @@ def _restore_tree_permissions(path: Path) -> None:
             os.chmod(Path(root) / directory, 0o700)
         for file_name in files:
             os.chmod(Path(root) / file_name, 0o600)
+
+
+def _seal_tree_permissions(path: Path) -> None:
+    for root, directories, files in os.walk(path, topdown=False):
+        for file_name in files:
+            os.chmod(Path(root) / file_name, 0o400)
+        for directory in directories:
+            os.chmod(Path(root) / directory, 0o500)
+        os.chmod(root, 0o500)
+
+
+def _artifact_record(manifest: dict[str, Any], relative: str) -> dict[str, Any]:
+    matches = [item for item in manifest["artifacts"] if item["path"] == relative]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def _rewrite_artifact(session: Path, relative: str, payload: bytes) -> None:
+    path = session / relative
+    path.write_bytes(payload)
+    manifest_path = session / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    record = _artifact_record(manifest, relative)
+    record["bytes"] = len(payload)
+    record["sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def _copy_mutable_session(source: Path, target: Path) -> Path:
+    shutil.copytree(source, target)
+    _restore_tree_permissions(target)
+    manifest_path = target / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["session_id"] = target.name
+    source_text = str(source)
+    target_text = str(target)
+    for command in manifest["commands"]:
+        command["argv"] = [
+            argument.replace(source_text, target_text) for argument in command["argv"]
+        ]
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
+    return target
+
+
+def _session_snapshot(session: Path) -> tuple[tuple[str, int, str], ...]:
+    return tuple(
+        sorted(
+            (
+                path.relative_to(session).as_posix(),
+                stat.S_IMODE(path.stat().st_mode),
+                hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "directory",
+            )
+            for path in (session, *session.rglob("*"))
+        )
+    )
 
 
 def _expected_p0_argv(repository: Path, session: Path) -> list[list[str]]:
@@ -758,6 +861,16 @@ def _run_fake_p0(
         "repository_state",
         lambda _repository: RepositoryState(commit=commit, dirty=False),
     )
+    timestamp_calls = 0
+
+    def fake_session_timestamp() -> str:
+        nonlocal timestamp_calls
+        timestamp_calls += 1
+        return (
+            "2026-08-12T01:00:00.000000Z" if timestamp_calls == 1 else "2026-08-12T01:59:59.000000Z"
+        )
+
+    monkeypatch.setattr(script, "_utc_timestamp", fake_session_timestamp)
     real_swap = script._swap_sibling_directories
     if missing_atomic_swap:
 
@@ -825,11 +938,12 @@ def _run_fake_p0(
         if fail_at == invocation.name:
             if add_unknown_directory:
                 (context.session_dir / "unknown-private-directory").mkdir()
+            minute = len(invocations)
             record = CommandRecord(
                 name=invocation.name,
                 argv=tuple(invocation.argv),
-                started_at_utc="2026-08-12T01:02:03.000000Z",
-                ended_at_utc="2026-08-12T01:02:04.000000Z",
+                started_at_utc=f"2026-08-12T01:{minute:02}:00.000000Z",
+                ended_at_utc=f"2026-08-12T01:{minute:02}:30.000000Z",
                 exit_code=9,
                 status="failed",
                 summary=FailureSummary(kind="failure", category=failure_category),  # type: ignore[arg-type]
@@ -933,8 +1047,8 @@ def _run_fake_p0(
             CommandRecord(
                 name=invocation.name,
                 argv=tuple(invocation.argv),
-                started_at_utc="2026-08-12T01:02:03.000000Z",
-                ended_at_utc="2026-08-12T01:02:04.000000Z",
+                started_at_utc=f"2026-08-12T01:{len(invocations):02}:00.000000Z",
+                ended_at_utc=f"2026-08-12T01:{len(invocations):02}:30.000000Z",
                 exit_code=0,
                 status="passed",
                 summary=summary,
@@ -994,6 +1108,19 @@ def _run_fake_p0(
     ]
     assert len(sessions) == 1
     return script, exit_code, invocations, sessions[0]
+
+
+@pytest.fixture(scope="module")
+def complete_fake_sealed_session(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("complete-p0-session")
+    patcher = pytest.MonkeyPatch()
+    try:
+        _script, exit_code, _invocations, session = _run_fake_p0(root, patcher)
+        assert exit_code == 0
+        yield session
+    finally:
+        _restore_tree_permissions(root)
+        patcher.undo()
 
 
 def test_p0_runner_uses_fixed_commands_internal_outputs_and_seals_success(
@@ -2283,3 +2410,692 @@ def test_p0_runner_rejects_duplicate_private_identity_manifest_field(
     assert invocations[-1].name == "identity_bakeoff"
     assert not (session / "manifest.json").exists()
     assert not list(session.parent.glob(".staging-*"))
+
+
+def test_p0_verifier_accepts_complete_fake_sealed_session_without_mutation(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "verified-success")
+    _seal_tree_permissions(session)
+    capsys.readouterr()
+    before = _session_snapshot(session)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "p0_engineering_evidence=passed behavior_runs=20 identity_runs=5 "
+        "identity_views=15 editmode=passed playmode=passed "
+        "gate1=waiting_for_human product_gate=no_go\n"
+    )
+    assert captured.err == ""
+    assert _session_snapshot(session) == before
+    _restore_tree_permissions(session)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unknown_manifest_field",
+        "wrong_phase",
+        "dirty_repository",
+        "nonzero_command",
+        "failed_capability",
+        "human_review_complete",
+        "gate1_pass_wording",
+        "product_go_wording",
+        "escaping_artifact_path",
+        "wrong_command_order",
+        "timestamp_order",
+        "timestamp_chain",
+        "unity_revision",
+        "second_commit",
+    ],
+)
+def test_p0_verifier_rejects_manifest_semantic_claims(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    capsys.readouterr()
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / f"mutated-{mutation}")
+    manifest_path = session / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    if mutation == "unknown_manifest_field":
+        manifest["private_prompt"] = "secret"
+    elif mutation == "wrong_phase":
+        manifest["phase_status"] = "failed"
+        manifest["caveats"] = ["ordinary failure"]
+    elif mutation == "dirty_repository":
+        manifest["repository"]["dirty"] = True
+    elif mutation == "nonzero_command":
+        manifest["commands"][3]["exit_code"] = 4
+    elif mutation == "failed_capability":
+        manifest["codex"]["authenticated"] = False
+        manifest["commands"][5]["summary"]["authenticated"] = False
+    elif mutation == "human_review_complete":
+        manifest["identity"]["human_review_status"] = "complete"
+    elif mutation == "gate1_pass_wording":
+        manifest["caveats"] = ["Gate 1 PASS"]
+    elif mutation == "product_go_wording":
+        manifest["caveats"] = ["product_gate=go"]
+    elif mutation == "escaping_artifact_path":
+        manifest["artifacts"][0]["path"] = "../outside"
+    elif mutation == "wrong_command_order":
+        manifest["commands"][0], manifest["commands"][1] = (
+            manifest["commands"][1],
+            manifest["commands"][0],
+        )
+    elif mutation == "timestamp_order":
+        manifest["commands"][0]["started_at_utc"] = "2026-08-12T01:02:05.000000Z"
+        manifest["commands"][0]["ended_at_utc"] = "2026-08-12T01:02:04.000000Z"
+    elif mutation == "timestamp_chain":
+        manifest["commands"][1]["started_at_utc"] = "2026-08-12T01:01:00.000000Z"
+    elif mutation == "unity_revision":
+        manifest["unity"]["revision"] = "f" * 12
+    elif mutation == "second_commit":
+        manifest["commands"][0]["argv"].append("f" * 40)
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
+    _seal_tree_permissions(session)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    captured = capsys.readouterr()
+    assert "gate1=passed" not in captured.out + captured.err
+    assert "product_gate=go" not in captured.out + captured.err
+    _restore_tree_permissions(session)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "same_size_manifest_tamper",
+        "missing_artifact",
+        "hash_drift",
+        "absolute_artifact_path",
+        "extra_regular",
+        "extra_directory",
+        "artifact_symlink",
+        "special_file",
+        "hardlink",
+        "wrong_file_mode",
+        "wrong_directory_mode",
+        "wrong_artifact_kind",
+    ],
+)
+def test_p0_verifier_rejects_unsafe_or_tampered_inventory(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    capsys.readouterr()
+    session = _copy_mutable_session(
+        complete_fake_sealed_session, tmp_path / f"inventory-{mutation}"
+    )
+    manifest_path = session / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    if mutation == "same_size_manifest_tamper":
+        payload = manifest_path.read_bytes()
+        changed = payload.replace(b'"schema_version":"1.0"', b'"schema_version":"1.1"')
+        assert len(payload) == len(changed) and payload != changed
+        manifest_path.write_bytes(changed)
+    elif mutation == "missing_artifact":
+        (session / "python/wheel/summary.json").unlink()
+    elif mutation == "hash_drift":
+        path = session / "identity/precheck.txt"
+        payload = path.read_bytes()
+        path.write_bytes(payload.replace(b"passed", b"failed"))
+    elif mutation == "absolute_artifact_path":
+        manifest["artifacts"][0]["path"] = "/tmp/outside"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    elif mutation == "extra_regular":
+        (session / "extra.txt").write_text("extra", encoding="utf-8")
+    elif mutation == "extra_directory":
+        (session / "extra-empty-directory").mkdir()
+    elif mutation == "artifact_symlink":
+        path = session / "identity/precheck.txt"
+        path.unlink()
+        path.symlink_to(session / "python/wheel/summary.json")
+    elif mutation == "special_file":
+        os.mkfifo(session / "unexpected.fifo")
+    elif mutation == "hardlink":
+        second = session / "identity/review-packet/reviewer-2.csv"
+        second.unlink()
+        os.link(session / "identity/review-packet/reviewer-1.csv", second)
+    elif mutation == "wrong_artifact_kind":
+        _artifact_record(manifest, "identity/precheck.txt")["kind"] = "schema"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _seal_tree_permissions(session)
+    if mutation == "wrong_file_mode":
+        os.chmod(session / "identity/precheck.txt", 0o600)
+    elif mutation == "wrong_directory_mode":
+        os.chmod(session / "identity", 0o700)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "compatibility_private_field",
+        "compatibility_duplicate_field",
+        "behavior_duplicate_index",
+        "behavior_negative_latency",
+        "behavior_nonfinite_latency",
+        "behavior_over_latency",
+        "behavior_too_degraded",
+        "behavior_missing_result",
+        "behavior_private_field",
+        "behavior_bad_digest",
+        "identity_source_mismatch",
+        "precheck_claims_gate1",
+        "wheel_contract_count",
+        "schema_snapshot",
+        "schema_byte_format",
+        "review_map",
+        "review_template",
+        "review_contact_sheet",
+        "unity_missing_sentinel",
+    ],
+)
+def test_p0_verifier_recomputes_retained_artifact_semantics(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    script = _load_p0_runner()
+    capsys.readouterr()
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / f"semantic-{mutation}")
+    if mutation.startswith("compatibility"):
+        relative = "codex/compatibility.json"
+        payload = (session / relative).read_bytes()
+        if mutation == "compatibility_private_field":
+            value = json.loads(payload)
+            value["private_prompt"] = "do not retain"
+            payload = json.dumps(value).encode()
+        else:
+            payload = b'{"cli_version":"other",' + payload[1:]
+        _rewrite_artifact(session, relative, payload)
+    elif mutation.startswith("behavior"):
+        relative = "behavior/bakeoff.json"
+        value = json.loads((session / relative).read_bytes())
+        if mutation == "behavior_duplicate_index":
+            value["results"][1]["index"] = 1
+        elif mutation == "behavior_negative_latency":
+            value["results"][0]["elapsed_ms"] = -1
+        elif mutation == "behavior_nonfinite_latency":
+            value["results"][0]["elapsed_ms"] = float("nan")
+        elif mutation == "behavior_over_latency":
+            value["results"][0]["elapsed_ms"] = 30_001
+        elif mutation == "behavior_too_degraded":
+            value["degraded_runs"] = 3
+            for row in value["results"][:3]:
+                row["degraded"] = True
+                row["reason"] = "model_error"
+        elif mutation == "behavior_missing_result":
+            value["results"].pop()
+            value["completed_runs"] = 19
+        elif mutation == "behavior_private_field":
+            value["results"][0]["prompt"] = "do not retain"
+        else:
+            value["results"][0]["plan_sha256"] = "not-a-digest"
+        _rewrite_artifact(session, relative, json.dumps(value, allow_nan=True).encode())
+    elif mutation == "identity_source_mismatch":
+        for number in range(1, 6):
+            relative = f"identity/runs/run-{number}/manifest.json"
+            value = json.loads((session / relative).read_bytes())
+            value["source_sha256"] = "0" * 64
+            _rewrite_artifact(session, relative, json.dumps(value).encode())
+    elif mutation == "precheck_claims_gate1":
+        relative = "identity/precheck.txt"
+        payload = (
+            (session / relative)
+            .read_bytes()
+            .replace(b"gate1=not_evaluated", b"gate1=passed_______")
+        )
+        _rewrite_artifact(session, relative, payload)
+    elif mutation == "wheel_contract_count":
+        _rewrite_artifact(session, "python/wheel/summary.json", b'{"passed":true,"contracts":4}\n')
+    elif mutation == "schema_snapshot":
+        relative = "contracts/action-plan.schema.json"
+        value = json.loads((session / relative).read_bytes())
+        value["title"] = "tampered canonical schema"
+        _rewrite_artifact(session, relative, json.dumps(value).encode())
+    elif mutation == "schema_byte_format":
+        relative = "contracts/action-plan.schema.json"
+        value = json.loads((session / relative).read_bytes())
+        _rewrite_artifact(session, relative, json.dumps(value, indent=4).encode())
+    elif mutation == "review_map":
+        _rewrite_artifact(
+            session,
+            "identity/review-packet/blind-map.json",
+            b'{"A":"run-1","B":"run-1"}\n',
+        )
+    elif mutation == "review_template":
+        _rewrite_artifact(
+            session,
+            "identity/review-packet/reviewer-2.csv",
+            b"blind_id,private_prompt\nA,secret\n",
+        )
+    elif mutation == "review_contact_sheet":
+        _rewrite_artifact(
+            session,
+            "identity/review-packet/candidate-A.png",
+            _png_bytes((1536, 432)),
+        )
+    elif mutation == "unity_missing_sentinel":
+        _rewrite_artifact(session, "unity/editmode.xml", _unity_xml(script.EDITMODE_SENTINELS[1:]))
+    _seal_tree_permissions(session)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+def test_p0_verifier_rejects_duplicate_and_nonfinite_manifest_json(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    capsys.readouterr()
+    for name, prefix in (
+        ("duplicate", b'{"schema_version":"private",'),
+        ("nonfinite", b'{"private":NaN,'),
+    ):
+        session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / name)
+        manifest = session / "manifest.json"
+        manifest.write_bytes(prefix + manifest.read_bytes()[1:])
+        _seal_tree_permissions(session)
+        assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+        _restore_tree_permissions(session)
+
+
+def test_p0_verifier_rejects_failed_and_untrusted_aborted_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _script, exit_code, _invocations, failed = _run_fake_p0(
+        tmp_path / "failed", monkeypatch, fail_at="ruff_check"
+    )
+    assert exit_code == 1
+    capsys.readouterr()
+    assert _load_p0_verifier().main(_verify_p0_args(failed)) == 1
+    captured = capsys.readouterr()
+    assert captured.out == (
+        "p0_engineering_evidence=incomplete gate1=not_evaluated product_gate=no_go\n"
+    )
+    assert captured.err == ""
+
+    aborted = tmp_path / "aborted"
+    aborted.mkdir()
+    assert _load_p0_verifier().main(_verify_p0_args(aborted)) == 2
+
+
+@pytest.mark.parametrize("mutation", ["extra_file", "wrong_root_mode", "manifest_tamper"])
+def test_p0_verifier_rejects_unsafe_or_tampered_failed_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    _script, exit_code, _invocations, failed = _run_fake_p0(
+        tmp_path / mutation, monkeypatch, fail_at="ruff_check"
+    )
+    assert exit_code == 1
+    capsys.readouterr()
+    if mutation == "extra_file":
+        (failed / "extra.txt").write_text("unregistered", encoding="utf-8")
+    elif mutation == "wrong_root_mode":
+        os.chmod(failed, 0o755)
+    else:
+        manifest = failed / "manifest.json"
+        payload = manifest.read_bytes()
+        changed = payload.replace(b'"phase_status":"failed"', b'"phase_status":"foiled"')
+        assert len(changed) == len(payload)
+        manifest.write_bytes(changed)
+
+    assert _load_p0_verifier().main(_verify_p0_args(failed)) == 2
+
+
+def test_p0_verifier_rejects_symlinked_public_session_path(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    capsys.readouterr()
+    alias = tmp_path / "session-alias"
+    alias.symlink_to(complete_fake_sealed_session, target_is_directory=True)
+
+    assert _load_p0_verifier().main(_verify_p0_args(alias)) == 2
+
+
+def test_p0_verifier_requires_only_session_and_repository_arguments() -> None:
+    parsed = _load_p0_verifier()._parse_args(
+        ["--session", "/tmp/example", "--repository", str(REPOSITORY_ROOT)]
+    )
+    assert parsed.session == Path("/tmp/example")
+    assert parsed.repository == REPOSITORY_ROOT
+    with pytest.raises(SystemExit) as error:
+        _load_p0_verifier()._parse_args(
+            [
+                "--session",
+                "/tmp/example",
+                "--repository",
+                str(REPOSITORY_ROOT),
+                "--extra",
+            ]
+        )
+    assert error.value.code == 2
+
+
+def test_p0_verifier_parses_identity_and_unity_from_registered_byte_snapshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    capsys.readouterr()
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "snapshot-proof")
+    source_digest = hashlib.sha256((session / "identity/source.png").read_bytes()).hexdigest()
+    relative = "identity/runs/run-1/manifest.json"
+    identity_manifest = json.loads((session / relative).read_bytes())
+    identity_manifest["sheet_sha256"] = "invalid"
+    _rewrite_artifact(session, relative, json.dumps(identity_manifest).encode())
+    _rewrite_artifact(session, "unity/editmode.xml", b"<test-run />")
+    _seal_tree_permissions(session)
+
+    import pet_companion.identity.artifact_evidence as identity_artifact_evidence
+
+    monkeypatch.setattr(
+        identity_artifact_evidence,
+        "verify_identity_artifacts",
+        lambda *_args, **_kwargs: ArtifactEvidence(
+            run_ids=tuple(f"run-{number}" for number in range(1, 6)),
+            source_sha256=source_digest,
+            view_count=15,
+        ),
+    )
+    monkeypatch.setattr(
+        p0_evidence,
+        "verify_unity_xml",
+        lambda _path, required: p0_evidence.UnityXmlCounts(
+            total=len(required),
+            passed=len(required),
+            failed=0,
+            skipped=0,
+            inconclusive=0,
+        ),
+    )
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "Gate 1 is PASS",
+        "gate_1-was-passed",
+        "GATE 1 HAS: PASSED",
+        "Gate 1 has been passed",
+        "Gate 1 status: approved",
+        "gate one is a success",
+        "product gate is GO",
+        "product_gate-was-go",
+        "product gate status greenlight",
+        "product gate is ready",
+        "Gate 1 is no longer pending and is approved",
+        "Gate 1 not pending, approved",
+        "product gate no longer pending: GO",
+        "Gate 1 status remains under review but is now passed",
+        "Approved for Gate 1",
+        "PASS: Gate 1",
+        "GO decision for product gate",
+        "GREENLIGHT -- PRODUCT_GATE",
+    ],
+)
+def test_p0_verifier_rejects_normalized_affirmative_gate_claims(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    claim: str,
+) -> None:
+    session = _copy_mutable_session(
+        complete_fake_sealed_session, tmp_path / hashlib.sha256(claim.encode()).hexdigest()[:12]
+    )
+    relative = "codex/compatibility.json"
+    compatibility = json.loads((session / relative).read_bytes())
+    compatibility["cli_version"] = claim
+    _rewrite_artifact(session, relative, json.dumps(compatibility).encode())
+    manifest_path = session / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["codex"]["cli_version"] = claim
+    manifest["commands"][5]["summary"]["cli_version"] = claim
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
+    _seal_tree_permissions(session)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "Gate 1 waiting for human",
+        "Gate 1 pending",
+        "Gate 1 unverified",
+        "Gate 1 not evaluated",
+        "product gate no_go",
+    ],
+)
+def test_gate_claim_wording_allows_exact_non_affirmative_statuses(statement: str) -> None:
+    p0_evidence._reject_gate_claim_wording(statement)
+
+
+def test_p0_verifier_rejects_dirty_repository_even_when_manifest_claims_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_fake_sealed_session: Path,
+) -> None:
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "dirty-repository")
+    _seal_tree_permissions(session)
+    commit = json.loads((session / "manifest.json").read_bytes())["repository"]["commit"]
+    monkeypatch.setattr(
+        p0_evidence,
+        "repository_state",
+        lambda _path: RepositoryState(commit=commit, dirty=True),
+    )
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+def test_p0_verifier_rejects_same_bytes_new_inode_after_first_inventory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_fake_sealed_session: Path,
+) -> None:
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "inode-replacement")
+    _seal_tree_permissions(session)
+
+    def replace_one_file(_session: Path) -> None:
+        path = session / "identity/precheck.txt"
+        payload = path.read_bytes()
+        os.chmod(path.parent, 0o700)
+        path.unlink()
+        path.write_bytes(payload)
+        os.chmod(path, 0o400)
+        os.chmod(path.parent, 0o500)
+
+    monkeypatch.setattr(
+        p0_evidence,
+        "_POST_SEMANTIC_VERIFY_HOOK",
+        replace_one_file,
+        raising=False,
+    )
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+def test_p0_verifier_rejects_repository_state_change_between_snapshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_fake_sealed_session: Path,
+) -> None:
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "repository-race")
+    _seal_tree_permissions(session)
+    commit = json.loads((session / "manifest.json").read_bytes())["repository"]["commit"]
+    states = iter(
+        (
+            RepositoryState(commit=commit, dirty=False),
+            RepositoryState(commit=commit, dirty=True),
+        )
+    )
+    monkeypatch.setattr(p0_evidence, "repository_state", lambda _path: next(states))
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 2
+    _restore_tree_permissions(session)
+
+
+def test_p0_verifier_git_reads_disable_replace_objects_and_optional_locks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_fake_sealed_session: Path,
+) -> None:
+    session = _copy_mutable_session(complete_fake_sealed_session, tmp_path / "git-environment")
+    _seal_tree_permissions(session)
+    calls: list[dict[str, str]] = []
+    real_run = p0_evidence.subprocess.run
+
+    def record_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if argv[0] == "git":
+            calls.append(dict(kwargs.get("env", {})))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(p0_evidence.subprocess, "run", record_run)
+
+    assert _load_p0_verifier().main(_verify_p0_args(session)) == 0
+    assert calls
+    assert all(
+        call.get("GIT_NO_REPLACE_OBJECTS") == "1" and call.get("GIT_OPTIONAL_LOCKS") == "0"
+        for call in calls
+    )
+    _restore_tree_permissions(session)
+
+
+def test_p0_verifier_does_not_read_canonical_bytes_through_git_replace_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = tmp_path / "repository"
+    subprocess.run(["git", "init", "-q", repository], check=True)
+    subprocess.run(["git", "-C", repository, "config", "user.name", "Tester"], check=True)
+    subprocess.run(
+        ["git", "-C", repository, "config", "user.email", "tester@example.com"], check=True
+    )
+    contract = repository / "contracts/example.json"
+    contract.parent.mkdir()
+    contract.write_text('{"value":"real"}\n')
+    subprocess.run(["git", "-C", repository, "add", "."], check=True)
+    subprocess.run(["git", "-C", repository, "commit", "-qm", "real"], check=True)
+    real_commit = subprocess.run(
+        ["git", "-C", repository, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    contract.write_text('{"value":"replacement"}\n')
+    subprocess.run(["git", "-C", repository, "commit", "-qam", "replacement"], check=True)
+    replacement = subprocess.run(
+        ["git", "-C", repository, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", repository, "replace", real_commit, replacement], check=True)
+
+    assert p0_evidence._git_blob(repository, real_commit, "contracts/example.json") == (
+        b'{"value":"real"}\n'
+    )
+
+
+def test_p0_verifier_git_environment_removes_repository_and_config_redirects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    poisoned = {
+        "GIT_DIR": "/tmp/wrong.git",
+        "GIT_WORK_TREE": "/tmp/wrong-tree",
+        "GIT_COMMON_DIR": "/tmp/wrong-common",
+        "GIT_INDEX_FILE": "/tmp/wrong-index",
+        "GIT_OBJECT_DIRECTORY": "/tmp/wrong-objects",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/wrong-alternates",
+        "GIT_CEILING_DIRECTORIES": "/tmp",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/tmp/wrong-global",
+        "GIT_CONFIG_SYSTEM": "/tmp/wrong-system",
+        "GIT_CONFIG_PARAMETERS": "'diff.ignoreSubmodules=all'",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.repositoryformatversion",
+        "GIT_CONFIG_VALUE_0": "999",
+    }
+    for key, value in poisoned.items():
+        monkeypatch.setenv(key, value)
+
+    environment = p0_evidence._read_only_git_environment()
+
+    assert all(key not in environment for key in poisoned)
+    assert environment["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert environment["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_repository_state_ignores_injected_git_dir_for_real_repository_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = tmp_path / "repository"
+    other = tmp_path / "other"
+    for path, content in ((repository, "real"), (other, "poison")):
+        subprocess.run(["git", "init", "-q", path], check=True)
+        subprocess.run(["git", "-C", path, "config", "user.name", "Tester"], check=True)
+        subprocess.run(
+            ["git", "-C", path, "config", "user.email", "tester@example.com"], check=True
+        )
+        (path / "value.txt").write_text(content)
+        subprocess.run(["git", "-C", path, "add", "."], check=True)
+        subprocess.run(["git", "-C", path, "commit", "-qm", content], check=True)
+    expected = subprocess.run(
+        ["git", "-C", repository, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+
+    assert p0_evidence.repository_state(repository) == RepositoryState(commit=expected, dirty=False)
+
+
+def test_p0_verifier_rejects_cyclic_repository_path_without_traceback(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+
+    assert (
+        _load_p0_verifier().main(
+            ["--session", str(complete_fake_sealed_session), "--repository", str(loop)]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "p0_engineering_evidence=untrusted product_gate=no_go\n"
+    assert "Traceback" not in captured.err

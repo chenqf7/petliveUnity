@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -14,11 +16,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import lru_cache
-from pathlib import Path
+from io import BytesIO, StringIO
+from pathlib import Path, PurePosixPath
 from typing import Literal, get_args
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+from PIL import Image, UnidentifiedImageError
 
 from pet_companion.contracts import load_contract_schema
 
@@ -131,6 +135,10 @@ class EvidenceError(ValueError):
 
 class UntrustedEvidenceError(EvidenceError):
     """Raised when integrity is uncertain and no trusted manifest may be published."""
+
+
+class IncompleteEvidenceError(EvidenceError):
+    """A structurally trusted, enumerable gate outcome that did not pass."""
 
 
 @dataclass(frozen=True)
@@ -336,17 +344,53 @@ def _utc_timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _read_only_git_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    redirected_git_variables = {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE",
+        "GIT_REPLACE_REF_BASE",
+    }
+    for key in tuple(environment):
+        if key in redirected_git_variables or key.startswith(
+            ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        ):
+            environment.pop(key)
+    environment.update(
+        {
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
+
+
 def repository_state(repository_root: Path) -> RepositoryState:
     """Return the selected repository's commit and non-ignored dirty state."""
 
-    repository = repository_root.resolve(strict=True)
     try:
+        repository = repository_root.expanduser().resolve(strict=True)
         head = subprocess.run(
             ["git", "-C", os.fspath(repository), "rev-parse", "HEAD"],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
+            env=_read_only_git_environment(),
+            cwd=repository,
         ).stdout.strip()
         status_output = subprocess.run(
             [
@@ -361,6 +405,8 @@ def repository_state(repository_root: Path) -> RepositoryState:
             check=True,
             capture_output=True,
             timeout=10,
+            env=_read_only_git_environment(),
+            cwd=repository,
         ).stdout
         verified_head = subprocess.run(
             ["git", "-C", os.fspath(repository), "rev-parse", "HEAD"],
@@ -368,8 +414,10 @@ def repository_state(repository_root: Path) -> RepositoryState:
             capture_output=True,
             text=True,
             timeout=10,
+            env=_read_only_git_environment(),
+            cwd=repository,
         ).stdout.strip()
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, RecursionError, subprocess.SubprocessError) as error:
         raise EvidenceError("cannot inspect repository state") from error
     if head != verified_head:
         raise EvidenceError("repository HEAD changed during inspection")
@@ -2029,3 +2077,1081 @@ def write_manifest_atomic(session_dir: Path, manifest: dict[str, object]) -> Pat
     if session is None:
         raise EvidenceError("session directory could not be opened")
     return session / "manifest.json"
+
+
+INCOMPLETE_ENGINEERING_PHASES: frozenset[str] = frozenset({"failed"})
+_P0_SCHEMA_NAMES = (
+    "behavior-intent.schema.json",
+    "action-plan.schema.json",
+    "p0-evidence.schema.json",
+    "gate1-review-evidence.schema.json",
+    "product-proof-evidence.schema.json",
+)
+_COMPATIBILITY_FIELDS = frozenset(
+    {
+        "cli_version",
+        "app_server_version",
+        "authenticated",
+        "image_generation",
+        "imagegen_skill_ready",
+        "max_concurrent_turns",
+        "concurrency_smoke_passed",
+        "security_canary_passed",
+        "concurrency_mode",
+        "structured_turn_passed",
+        "image_turn_passed",
+        "different_thread_ids",
+        "different_turn_ids",
+        "overlap_elapsed_ms",
+        "image_bytes",
+        "image_sha256",
+        "security_canary",
+        "failure_categories",
+    }
+)
+_SECURITY_CANARY_FIELDS = frozenset({"completed", "tool_event_seen", "canary_leaked"})
+_BEHAVIOR_FIELDS = frozenset({"requested_runs", "completed_runs", "degraded_runs", "results"})
+_BEHAVIOR_RUN_FIELDS = frozenset({"degraded", "elapsed_ms", "index", "plan_sha256", "reason"})
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40,64}$")
+_MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+_MAX_SEMANTIC_ARTIFACT_BYTES = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class CompletedSessionEvidence:
+    """Facts independently recovered from one immutable engineering session."""
+
+    behavior_runs: int
+    identity_runs: int
+    identity_views: int
+    editmode_passed: bool
+    playmode_passed: bool
+
+
+@dataclass(frozen=True)
+class _InventoryEntry:
+    device: int
+    inode: int
+    mode: int
+    size: int
+    links: int
+    modified_ns: int
+    changed_ns: int
+    sha256: str | None
+
+
+@dataclass(frozen=True)
+class _InventorySnapshot:
+    root: _InventoryEntry
+    files: tuple[tuple[str, _InventoryEntry], ...]
+    directories: tuple[tuple[str, _InventoryEntry], ...]
+
+
+_POST_SEMANTIC_VERIFY_HOOK: Callable[[Path], None] | None = None
+
+
+def _inventory_entry(metadata: os.stat_result, digest: str | None) -> _InventoryEntry:
+    return _InventoryEntry(
+        device=metadata.st_dev,
+        inode=metadata.st_ino,
+        mode=stat.S_IMODE(metadata.st_mode),
+        size=metadata.st_size,
+        links=metadata.st_nlink,
+        modified_ns=metadata.st_mtime_ns,
+        changed_ns=metadata.st_ctime_ns,
+        sha256=digest,
+    )
+
+
+def _strict_evidence_json(payload: bytes, *, description: str) -> object:
+    def object_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise EvidenceError(f"{description} contains a duplicate field")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> object:
+        raise EvidenceError(f"{description} contains a non-finite number")
+
+    try:
+        return json.loads(
+            payload,
+            object_pairs_hook=object_hook,
+            parse_constant=reject_constant,
+        )
+    except EvidenceError:
+        raise
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
+        raise EvidenceError(f"{description} is malformed") from error
+
+
+def _read_bound_regular_file(
+    session_descriptor: int,
+    components: tuple[str, ...],
+    *,
+    maximum: int,
+) -> tuple[bytes, os.stat_result]:
+    descriptor: int | None = None
+    try:
+        descriptor = _open_artifact_below_session(session_descriptor, components)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum:
+            raise EvidenceError("sealed evidence file metadata is invalid")
+        chunks: list[bytes] = []
+        remaining = maximum + 1
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        after = os.fstat(descriptor)
+        payload = b"".join(chunks)
+        if (
+            len(payload) > maximum
+            or len(payload) != before.st_size
+            or _file_binding(before) != _file_binding(after)
+            or after.st_nlink != 1
+        ):
+            raise EvidenceError("sealed evidence file changed while being read")
+        return payload, after
+    except EvidenceError:
+        raise
+    except OSError as error:
+        raise EvidenceError("cannot read sealed evidence file") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _expected_artifact_layout(run_ids: Sequence[str]) -> dict[str, str]:
+    expected: dict[str, str] = {
+        **{f"contracts/{name}": "schema" for name in _P0_SCHEMA_NAMES},
+        "python/wheel/summary.json": "wheel_summary",
+        "codex/compatibility.json": "compatibility_summary",
+        "codex/concurrency-smoke.png": "compatibility_image",
+        "behavior/bakeoff.json": "behavior_summary",
+        "identity/source.png": "identity_source",
+        "identity/precheck.txt": "identity_precheck",
+        **{
+            f"identity/review-packet/candidate-{label}.png": "review_contact_sheet"
+            for label in "ABCDE"
+        },
+        "identity/review-packet/blind-map.json": "review_map",
+        **{
+            f"identity/review-packet/reviewer-{number}.csv": "review_template"
+            for number in range(1, 4)
+        },
+        "unity/editmode.xml": "unity_xml",
+        "unity/playmode.xml": "unity_xml",
+    }
+    for run_id in run_ids:
+        for view in ("front", "three_quarter", "side"):
+            expected[f"identity/runs/{run_id}/{view}.png"] = "identity_view"
+        expected[f"identity/runs/{run_id}/manifest.json"] = "identity_manifest"
+    return expected
+
+
+def _expected_directory_layout(paths: Sequence[str]) -> set[str]:
+    directories: set[str] = set()
+    for relative in paths:
+        parent = PurePosixPath(relative).parent
+        while parent != PurePosixPath("."):
+            directories.add(parent.as_posix())
+            parent = parent.parent
+    return directories
+
+
+def _verify_inventory(
+    session_descriptor: int,
+    manifest_payload: bytes,
+    artifacts: Sequence[ArtifactRecord],
+    *,
+    directory_mode: int,
+    file_mode: int,
+    required_directories: set[str],
+) -> _InventorySnapshot:
+    expected = {artifact.path: artifact for artifact in artifacts}
+    if len(expected) != len(artifacts):
+        raise EvidenceError("artifact inventory contains duplicate paths")
+    expected_files = {*expected, "manifest.json"}
+    found_files: set[str] = set()
+    found_directories: set[str] = set()
+    regular_inodes: set[tuple[int, int]] = set()
+    file_entries: dict[str, _InventoryEntry] = {}
+    directory_entries: dict[str, _InventoryEntry] = {}
+
+    def walk(directory_descriptor: int, prefix: tuple[str, ...]) -> None:
+        try:
+            names = os.listdir(directory_descriptor)
+        except OSError as error:
+            raise EvidenceError("cannot enumerate sealed evidence") from error
+        for name in names:
+            if name in {"", ".", ".."}:
+                raise EvidenceError("sealed evidence contains an unsafe entry")
+            try:
+                metadata = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+            except OSError as error:
+                raise EvidenceError("cannot inspect sealed evidence entry") from error
+            relative = "/".join((*prefix, name))
+            if stat.S_ISDIR(metadata.st_mode):
+                if stat.S_IMODE(metadata.st_mode) != directory_mode:
+                    raise EvidenceError("evidence directory permissions are invalid")
+                child = os.open(name, _directory_open_flags(), dir_fd=directory_descriptor)
+                try:
+                    opened = os.fstat(child)
+                    if _inode_binding(opened) != _inode_binding(metadata):
+                        raise EvidenceError("evidence directory binding changed")
+                    found_directories.add(relative)
+                    directory_entries[relative] = _inventory_entry(opened, None)
+                    walk(child, (*prefix, name))
+                    after = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+                    if _inode_binding(after) != _inode_binding(opened):
+                        raise EvidenceError("evidence directory binding changed")
+                finally:
+                    os.close(child)
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                raise EvidenceError("sealed evidence contains a non-regular entry")
+            inode = _inode_binding(metadata)
+            if (
+                stat.S_IMODE(metadata.st_mode) != file_mode
+                or metadata.st_nlink != 1
+                or inode in regular_inodes
+            ):
+                raise EvidenceError("evidence file permissions or links are invalid")
+            regular_inodes.add(inode)
+            found_files.add(relative)
+            if relative == "manifest.json":
+                payload, opened = _read_bound_regular_file(
+                    directory_descriptor,
+                    (name,),
+                    maximum=_MAX_MANIFEST_BYTES,
+                )
+                if _file_binding(opened) != _file_binding(metadata):
+                    raise EvidenceError("sealed manifest binding changed")
+                if payload != manifest_payload:
+                    raise EvidenceError("manifest bytes changed during verification")
+                file_entries[relative] = _inventory_entry(
+                    opened, hashlib.sha256(payload).hexdigest()
+                )
+            else:
+                record = expected.get(relative)
+                descriptor = os.open(
+                    name,
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=directory_descriptor,
+                )
+                try:
+                    byte_count, digest, opened = _hash_open_regular_file(descriptor)
+                finally:
+                    os.close(descriptor)
+                after = os.stat(name, dir_fd=directory_descriptor, follow_symlinks=False)
+                if (
+                    _file_binding(opened) != _file_binding(metadata)
+                    or _file_binding(after) != _file_binding(opened)
+                    or opened.st_nlink != 1
+                    or after.st_nlink != 1
+                ):
+                    raise EvidenceError("sealed evidence file binding changed")
+                if record is None or record.bytes != byte_count or record.sha256 != digest:
+                    raise EvidenceError("retained artifact bytes do not match the manifest")
+                file_entries[relative] = _inventory_entry(opened, digest)
+        if set(os.listdir(directory_descriptor)) != set(names):
+            raise EvidenceError("sealed evidence entries changed during verification")
+
+    root_metadata = os.fstat(session_descriptor)
+    if stat.S_IMODE(root_metadata.st_mode) != directory_mode:
+        raise EvidenceError("evidence session permissions are invalid")
+    walk(session_descriptor, ())
+    if found_files != expected_files or found_directories != required_directories:
+        raise EvidenceError("evidence inventory is not exact")
+    return _InventorySnapshot(
+        root=_inventory_entry(root_metadata, None),
+        files=tuple(sorted(file_entries.items())),
+        directories=tuple(sorted(directory_entries.items())),
+    )
+
+
+def _registered_bytes(
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+    relative: str,
+    *,
+    maximum: int = _MAX_SEMANTIC_ARTIFACT_BYTES,
+    file_mode: int = 0o400,
+) -> bytes:
+    record = artifacts.get(relative)
+    if record is None:
+        raise EvidenceError("required retained artifact is not registered")
+    payload, metadata = _read_bound_regular_file(
+        session_descriptor,
+        tuple(relative.split("/")),
+        maximum=maximum,
+    )
+    if (
+        stat.S_IMODE(metadata.st_mode) != file_mode
+        or len(payload) != record.bytes
+        or hashlib.sha256(payload).hexdigest() != record.sha256
+    ):
+        raise EvidenceError("required retained artifact changed")
+    return payload
+
+
+def _strict_artifact_object(
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+    relative: str,
+) -> dict[str, object]:
+    value = _strict_evidence_json(
+        _registered_bytes(session_descriptor, artifacts, relative),
+        description=relative,
+    )
+    if not isinstance(value, dict):
+        raise EvidenceError(f"{relative} must contain a JSON object")
+    return value
+
+
+def _verify_exact_command_argv(
+    manifest: dict[str, object], session: Path, repository: Path
+) -> None:
+    commands = manifest["commands"]
+    session_text = os.fspath(session)
+    repository_argument = os.fspath(repository)
+    expected = (
+        ("uv", "sync", "--locked"),
+        ("uv", "run", "pytest", "-q"),
+        ("uv", "run", "ruff", "check", "."),
+        ("uv", "run", "ruff", "format", "--check", "."),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/verify_wheel_install.py",
+            "--repository",
+            repository_argument,
+            "--output-dir",
+            f"{session_text}/python/wheel",
+        ),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/check_codex_compatibility.py",
+            "--output",
+            f"{session_text}/codex/compatibility.json",
+            "--image-output",
+            f"{session_text}/codex/concurrency-smoke.png",
+        ),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/run_director_bakeoff.py",
+            "--output",
+            f"{session_text}/behavior/bakeoff.json",
+        ),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/generate_identity_fixture.py",
+            "--output",
+            f"{session_text}/identity/source.png",
+        ),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/run_identity_bakeoff.py",
+            "--source",
+            f"{session_text}/identity/source.png",
+            "--artifacts",
+            f"{session_text}/identity/runs",
+        ),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/precheck_identity_bakeoff.py",
+            "--source",
+            f"{session_text}/identity/source.png",
+            "--artifacts",
+            f"{session_text}/identity/runs",
+        ),
+        ("scripts/unity.sh", "test", "editmode"),
+        ("scripts/unity.sh", "test", "playmode"),
+        (
+            "uv",
+            "run",
+            "python",
+            "scripts/build_identity_review_packet.py",
+            "--source",
+            f"{session_text}/identity/source.png",
+            "--artifacts",
+            f"{session_text}/identity/runs",
+            "--output",
+            f"{session_text}/identity/review-packet",
+        ),
+    )
+    actual = tuple(tuple(command["argv"]) for command in commands)
+    if actual != expected[: len(actual)]:
+        raise EvidenceError("recorded commands do not use the exact runner argv")
+    commit = manifest["repository"]["commit"]
+    argv_commits = {
+        argument
+        for command in commands
+        for argument in command["argv"]
+        if _COMMIT_PATTERN.fullmatch(argument)
+    }
+    if argv_commits - {commit}:
+        raise EvidenceError("evidence contains multiple commit values")
+
+
+def _verify_timestamp_order(manifest: dict[str, object]) -> None:
+    def parse(value: str) -> datetime:
+        if not value.endswith("Z"):
+            raise EvidenceError("evidence timestamp must use UTC Z notation")
+        try:
+            return datetime.fromisoformat(value.removesuffix("Z") + "+00:00")
+        except ValueError as error:
+            raise EvidenceError("evidence timestamp is malformed") from error
+
+    session_started = parse(manifest["started_at_utc"])
+    session_ended = parse(manifest["ended_at_utc"])
+    if session_started > session_ended:
+        raise EvidenceError("session timestamps are reversed")
+    previous = session_started
+    for command in manifest["commands"]:
+        started = parse(command["started_at_utc"])
+        ended = parse(command["ended_at_utc"])
+        if previous > started or started > ended or ended > session_ended:
+            raise EvidenceError("command timestamp chain is invalid")
+        previous = ended
+
+
+def _git_blob(repository: Path, commit: str, relative: str) -> bytes:
+    try:
+        return subprocess.run(
+            ["git", "-C", os.fspath(repository), "show", f"{commit}:{relative}"],
+            check=True,
+            capture_output=True,
+            timeout=10,
+            env=_read_only_git_environment(),
+            cwd=repository,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise EvidenceError("cannot read canonical bytes from the recorded commit") from error
+
+
+def _unity_version_from_commit(repository: Path, commit: str) -> tuple[str, str]:
+    payload = _git_blob(
+        repository,
+        commit,
+        "clients/unity/PetCompanion/ProjectSettings/ProjectVersion.txt",
+    )
+    try:
+        lines = payload.decode("utf-8").splitlines()
+    except UnicodeError as error:
+        raise EvidenceError("recorded Unity project version is not UTF-8") from error
+    version_line = next((line for line in lines if line.startswith("m_EditorVersion: ")), "")
+    revision_line = next(
+        (line for line in lines if line.startswith("m_EditorVersionWithRevision: ")),
+        "",
+    )
+    version = version_line.removeprefix("m_EditorVersion: ")
+    match = re.fullmatch(
+        r"6000\.3\.20f1 \(([0-9a-f]+)\)",
+        revision_line.removeprefix("m_EditorVersionWithRevision: "),
+    )
+    if version != "6000.3.20f1" or match is None:
+        raise EvidenceError("recorded Unity project version is not pinned")
+    return version, match.group(1)
+
+
+def _verify_schema_and_wheel_artifacts(
+    repository: Path,
+    commit: str,
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    for name in _P0_SCHEMA_NAMES:
+        relative = f"contracts/{name}"
+        retained = _registered_bytes(session_descriptor, artifacts, relative)
+        _strict_evidence_json(retained, description=relative)
+        if retained != _git_blob(repository, commit, relative):
+            raise EvidenceError("retained schema bytes differ from the recorded commit")
+    wheel = _strict_artifact_object(session_descriptor, artifacts, "python/wheel/summary.json")
+    if wheel != {"passed": True, "contracts": 5}:
+        raise EvidenceError("wheel summary is not an exact five-contract pass")
+
+
+def _verify_png_bytes(
+    payload: bytes,
+    *,
+    description: str,
+    expected_size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    try:
+        with Image.open(BytesIO(payload)) as opened:
+            detected_format = opened.format
+            size = opened.size
+            mode = opened.mode
+            frames = getattr(opened, "n_frames", 1)
+            metadata = dict(opened.info)
+            opened.verify()
+        with Image.open(BytesIO(payload)) as decoded:
+            decoded.load()
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as error:
+        raise EvidenceError(f"{description} is not a safe readable PNG") from error
+    if (
+        detected_format != "PNG"
+        or mode not in {"RGB", "RGBA"}
+        or frames != 1
+        or metadata
+        or size[0] <= 0
+        or size[1] <= 0
+        or size[0] * size[1] > 16 * 1024 * 1024
+        or (expected_size is not None and size != expected_size)
+    ):
+        raise EvidenceError(f"{description} PNG properties are invalid")
+    return size
+
+
+def _verify_compatibility_artifacts(
+    manifest: dict[str, object],
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    value = _strict_artifact_object(session_descriptor, artifacts, "codex/compatibility.json")
+    if set(value) != _COMPATIBILITY_FIELDS:
+        raise EvidenceError("Codex compatibility fields are not exact")
+    if any(
+        value[field] is not True
+        for field in (
+            "authenticated",
+            "image_generation",
+            "imagegen_skill_ready",
+            "concurrency_smoke_passed",
+            "security_canary_passed",
+            "structured_turn_passed",
+            "image_turn_passed",
+            "different_thread_ids",
+            "different_turn_ids",
+        )
+    ):
+        raise EvidenceError("Codex compatibility capability did not pass")
+    concurrency = value["max_concurrent_turns"]
+    if type(concurrency) is not int or concurrency not in {1, 2}:
+        raise EvidenceError("Codex compatibility concurrency is invalid")
+    if value["concurrency_mode"] != ("overlap" if concurrency == 2 else "serialized_compatibility"):
+        raise EvidenceError("Codex compatibility mode is inconsistent")
+    overlap = value["overlap_elapsed_ms"]
+    if type(overlap) is not int or not 0 <= overlap <= 300_000:
+        raise EvidenceError("Codex overlap duration is invalid")
+    canary = value["security_canary"]
+    if (
+        not isinstance(canary, dict)
+        or set(canary) != _SECURITY_CANARY_FIELDS
+        or canary
+        != {
+            "completed": True,
+            "tool_event_seen": False,
+            "canary_leaked": False,
+        }
+    ):
+        raise EvidenceError("Codex security canary is invalid")
+    if value["failure_categories"] != []:
+        raise EvidenceError("Codex compatibility retained failures")
+    image = _registered_bytes(session_descriptor, artifacts, "codex/concurrency-smoke.png")
+    if (
+        type(value["image_bytes"]) is not int
+        or value["image_bytes"] != len(image)
+        or value["image_sha256"] != hashlib.sha256(image).hexdigest()
+    ):
+        raise EvidenceError("Codex image metadata does not match retained bytes")
+    _verify_png_bytes(image, description="Codex compatibility image")
+    codex = manifest["codex"]
+    retained_fields = (
+        "cli_version",
+        "app_server_version",
+        "authenticated",
+        "image_generation",
+        "imagegen_skill_ready",
+        "max_concurrent_turns",
+        "concurrency_smoke_passed",
+        "security_canary_passed",
+    )
+    if any(value[field] != codex[field] for field in retained_fields):
+        raise EvidenceError("Codex manifest does not match retained compatibility evidence")
+
+
+def _verify_behavior_artifact(
+    manifest: dict[str, object],
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    value = _strict_artifact_object(session_descriptor, artifacts, "behavior/bakeoff.json")
+    if set(value) != _BEHAVIOR_FIELDS:
+        raise EvidenceError("behavior summary fields are not exact")
+    results = value["results"]
+    if (
+        value["requested_runs"] != 20
+        or value["completed_runs"] != 20
+        or type(value["degraded_runs"]) is not int
+        or not isinstance(results, list)
+        or len(results) != 20
+    ):
+        raise EvidenceError("behavior evidence does not contain exactly 20 results")
+    degraded = value["degraded_runs"]
+    if not 0 <= degraded <= 2:
+        raise EvidenceError("behavior degraded count is invalid")
+    latencies: list[int] = []
+    for expected_index, row in enumerate(results, start=1):
+        if not isinstance(row, dict) or set(row) != _BEHAVIOR_RUN_FIELDS:
+            raise EvidenceError("behavior result fields are not exact")
+        latency = row["elapsed_ms"]
+        if type(row["index"]) is not int or row["index"] != expected_index:
+            raise EvidenceError("behavior result indices are not exact")
+        if type(latency) is not int or not 0 <= latency <= 30_000:
+            raise EvidenceError("behavior result latency is invalid")
+        if (
+            not isinstance(row["plan_sha256"], str)
+            or _SHA256_PATTERN.fullmatch(row["plan_sha256"]) is None
+        ):
+            raise EvidenceError("behavior plan digest is invalid")
+        if type(row["degraded"]) is not bool or row["reason"] != (
+            "model_error" if row["degraded"] else "model"
+        ):
+            raise EvidenceError("behavior degradation fields are inconsistent")
+        latencies.append(latency)
+    if sum(bool(row["degraded"]) for row in results) != degraded:
+        raise EvidenceError("behavior degraded count does not match results")
+    behavior = manifest["behavior"]
+    if behavior != {
+        "requested_runs": 20,
+        "completed_runs": 20,
+        "degraded_runs": degraded,
+        "results_artifact": "behavior/bakeoff.json",
+    }:
+        raise EvidenceError("behavior manifest does not match retained results")
+    summary = manifest["commands"][6]["summary"]
+    if summary["max_latency_ms"] != max(latencies):
+        raise EvidenceError("behavior command latency summary is not recomputed")
+
+
+def _verify_review_packet(
+    run_ids: tuple[str, ...],
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    from pet_companion.identity.evidence import SCORE_FIELDS
+    from pet_companion.identity.review_packet import render_contact_sheet_bytes
+
+    blind_map = _strict_artifact_object(
+        session_descriptor,
+        artifacts,
+        "identity/review-packet/blind-map.json",
+    )
+    if tuple(blind_map) != tuple("ABCDE") or set(blind_map.values()) != set(run_ids):
+        raise EvidenceError("blind review map is not a five-run bijection")
+    expected_rows = [
+        ["blind_id", *SCORE_FIELDS],
+        *[[label, *("" for _ in SCORE_FIELDS)] for label in "ABCDE"],
+    ]
+    canonical_template = (
+        ",".join(("blind_id", *SCORE_FIELDS))
+        + "\n"
+        + "".join(f"{label}{',' * len(SCORE_FIELDS)}\n" for label in "ABCDE")
+    ).encode("utf-8")
+    templates: list[bytes] = []
+    for number in range(1, 4):
+        payload = _registered_bytes(
+            session_descriptor,
+            artifacts,
+            f"identity/review-packet/reviewer-{number}.csv",
+        )
+        templates.append(payload)
+        try:
+            text = payload.decode("utf-8")
+            rows = list(csv.reader(StringIO(text, newline=""), strict=True))
+        except (UnicodeError, csv.Error) as error:
+            raise EvidenceError("blind review template is malformed") from error
+        if rows != expected_rows or payload != canonical_template:
+            raise EvidenceError("blind review template is not exactly blank A-E")
+    if len(set(templates)) != 1:
+        raise EvidenceError("blind review templates must be identical")
+    source = _registered_bytes(session_descriptor, artifacts, "identity/source.png")
+    for label in "ABCDE":
+        run_id = blind_map[label]
+        views = tuple(
+            _registered_bytes(
+                session_descriptor,
+                artifacts,
+                f"identity/runs/{run_id}/{view}.png",
+            )
+            for view in ("front", "three_quarter", "side")
+        )
+        payload = _registered_bytes(
+            session_descriptor,
+            artifacts,
+            f"identity/review-packet/candidate-{label}.png",
+        )
+        _verify_png_bytes(
+            payload,
+            description=f"candidate {label} contact sheet",
+            expected_size=(1536, 432),
+        )
+        if payload != render_contact_sheet_bytes(source, views, label):  # type: ignore[arg-type]
+            raise EvidenceError("blind contact sheet does not match its mapped run")
+
+
+def _verify_identity_byte_snapshot(
+    run_ids: tuple[str, ...],
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> str:
+    manifest_fields = {
+        "schema_version",
+        "source_sha256",
+        "sheet_sha256",
+        "mime_type",
+        "views",
+    }
+    view_fields = {"name", "file", "sha256", "width", "height"}
+    source = _registered_bytes(session_descriptor, artifacts, "identity/source.png")
+    _verify_png_bytes(source, description="identity source")
+    source_digest = hashlib.sha256(source).hexdigest()
+    for run_id in run_ids:
+        manifest = _strict_artifact_object(
+            session_descriptor,
+            artifacts,
+            f"identity/runs/{run_id}/manifest.json",
+        )
+        if (
+            set(manifest) != manifest_fields
+            or manifest["schema_version"] != "1.0"
+            or manifest["mime_type"] != "image/png"
+            or manifest["source_sha256"] != source_digest
+            or not isinstance(manifest["sheet_sha256"], str)
+            or _SHA256_PATTERN.fullmatch(manifest["sheet_sha256"]) is None
+        ):
+            raise EvidenceError("identity manifest fields or source binding are invalid")
+        views = manifest["views"]
+        if not isinstance(views, list) or len(views) != 3:
+            raise EvidenceError("identity manifest must contain exactly three views")
+        for expected_name, view in zip(("front", "three_quarter", "side"), views, strict=True):
+            expected_file = f"{expected_name}.png"
+            if (
+                not isinstance(view, dict)
+                or set(view) != view_fields
+                or view["name"] != expected_name
+                or view["file"] != expected_file
+                or not isinstance(view["sha256"], str)
+                or _SHA256_PATTERN.fullmatch(view["sha256"]) is None
+                or type(view["width"]) is not int
+                or type(view["height"]) is not int
+                or view["width"] <= 0
+                or view["height"] <= 0
+            ):
+                raise EvidenceError("identity view manifest fields are invalid")
+            payload = _registered_bytes(
+                session_descriptor,
+                artifacts,
+                f"identity/runs/{run_id}/{expected_file}",
+            )
+            if hashlib.sha256(payload).hexdigest() != view["sha256"]:
+                raise EvidenceError("identity view digest does not match retained bytes")
+            if _verify_png_bytes(payload, description=f"identity {run_id} {expected_name}") != (
+                view["width"],
+                view["height"],
+            ):
+                raise EvidenceError("identity view dimensions do not match retained bytes")
+    return source_digest
+
+
+def _verify_identity_and_unity(
+    manifest: dict[str, object],
+    session: Path,
+    repository: Path,
+    commit: str,
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    from pet_companion.identity.artifact_evidence import verify_identity_artifacts
+
+    identity = manifest["identity"]
+    run_ids = tuple(identity["run_ids"])
+    snapshot_source_digest = _verify_identity_byte_snapshot(run_ids, session_descriptor, artifacts)
+    try:
+        evidence = verify_identity_artifacts(
+            session / identity["source_artifact"],
+            session / identity["runs_root"],
+        )
+    except (OSError, ValueError) as error:
+        raise EvidenceError(
+            "retained identity artifacts failed independent verification"
+        ) from error
+    if (
+        evidence.run_ids != run_ids
+        or len(evidence.run_ids) != 5
+        or evidence.view_count != 15
+        or evidence.source_sha256 != snapshot_source_digest
+    ):
+        raise EvidenceError("identity run and view counts are invalid")
+    expected_precheck = (
+        "artifact_evidence=passed runs=5 views=15 "
+        f"source_sha256={evidence.source_sha256} gate1=not_evaluated\n"
+    ).encode("ascii")
+    if (
+        _registered_bytes(session_descriptor, artifacts, "identity/precheck.txt")
+        != expected_precheck
+    ):
+        raise EvidenceError("identity precheck text is not exact")
+    _verify_review_packet(evidence.run_ids, session_descriptor, artifacts)
+
+    unity = manifest["unity"]
+    if (unity["version"], unity["revision"]) != _unity_version_from_commit(repository, commit):
+        raise EvidenceError("Unity version/revision differs from the recorded commit")
+    editmode_payload = _registered_bytes(session_descriptor, artifacts, unity["editmode_artifact"])
+    playmode_payload = _registered_bytes(session_descriptor, artifacts, unity["playmode_artifact"])
+    editmode = _verify_unity_xml_payload(editmode_payload, EDITMODE_SENTINELS)
+    playmode = _verify_unity_xml_payload(playmode_payload, PLAYMODE_SENTINELS)
+    try:
+        public_editmode = verify_unity_xml(session / unity["editmode_artifact"], EDITMODE_SENTINELS)
+        public_playmode = verify_unity_xml(session / unity["playmode_artifact"], PLAYMODE_SENTINELS)
+    except (OSError, ValueError) as error:
+        raise EvidenceError("retained Unity XML failed independent verification") from error
+    if public_editmode != editmode or public_playmode != playmode:
+        raise EvidenceError("Unity path verification disagrees with retained byte snapshots")
+    for index, counts in ((10, editmode), (11, playmode)):
+        summary = manifest["commands"][index]["summary"]
+        if tuple(
+            summary[field] for field in ("total", "passed", "failed", "skipped", "inconclusive")
+        ) != (
+            counts.total,
+            counts.passed,
+            counts.failed,
+            counts.skipped,
+            counts.inconclusive,
+        ):
+            raise EvidenceError("Unity command summary does not match retained XML")
+
+
+def _reject_gate_claim_wording(value: object) -> None:
+    strings: list[str] = []
+
+    def collect(item: object) -> None:
+        if isinstance(item, str):
+            strings.append(item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                strings.append(str(key))
+                collect(child)
+        elif isinstance(item, list):
+            for child in item:
+                collect(child)
+
+    collect(value)
+    affirmative = frozenset({"pass", "passed", "approved", "success", "go", "greenlight", "ready"})
+    safe_statements = frozenset(
+        {
+            ("gate", "1", "waiting", "for", "human"),
+            ("gate", "1", "is", "waiting", "for", "human"),
+            ("gate", "1", "pending"),
+            ("gate", "1", "is", "pending"),
+            ("gate", "1", "unverified"),
+            ("gate", "1", "is", "unverified"),
+            ("gate", "1", "not", "evaluated"),
+            ("gate", "1", "is", "not", "evaluated"),
+            ("product", "gate", "no", "go"),
+            ("product", "gate", "is", "no", "go"),
+        }
+    )
+
+    def claims(tokens: list[str], prefix: tuple[str, ...]) -> bool:
+        if tuple(tokens) in safe_statements:
+            return False
+        for index in range(len(tokens) - len(prefix) + 1):
+            if tuple(tokens[index : index + len(prefix)]) != prefix:
+                continue
+            if any(token in affirmative for token in tokens):
+                return True
+        return False
+
+    for string in strings:
+        normalized = re.sub(r"[^a-z0-9]+", " ", string.casefold())
+        tokens = normalized.replace("gate1", "gate 1").replace("gate one", "gate 1").split()
+        if claims(tokens, ("gate", "1")) or claims(tokens, ("product", "gate")):
+            raise EvidenceError("engineering evidence must not claim Gate 1 PASS or product GO")
+
+
+_FAILED_CAVEATS = frozenset(
+    {
+        "engineering evidence session did not complete",
+        "engineering evidence session was cancelled",
+        "recorded command failed; later phases were not started",
+        "engineering evidence validation failed",
+        "unregistered regular file rejected",
+    }
+)
+
+
+def _verify_failed_artifacts(
+    manifest: dict[str, object],
+    repository: Path,
+    commit: str,
+    session_descriptor: int,
+    artifacts: Mapping[str, ArtifactRecord],
+) -> None:
+    commands = {command["name"]: command for command in manifest["commands"]}
+    for relative, artifact in artifacts.items():
+        if artifact.kind == "schema":
+            if relative not in {f"contracts/{name}" for name in _P0_SCHEMA_NAMES}:
+                raise EvidenceError("failed session contains an unknown schema artifact")
+            if _registered_bytes(
+                session_descriptor, artifacts, relative, file_mode=0o600
+            ) != _git_blob(repository, commit, relative):
+                raise EvidenceError("failed-session schema differs from the recorded commit")
+            continue
+        if artifact.kind != "redacted_failure_tail":
+            raise EvidenceError("failed session contains a non-diagnostic artifact")
+        matches = [name for name in COMMAND_ORDER if relative == f"commands/{name}.failure.txt"]
+        if len(matches) != 1 or matches[0] not in commands:
+            raise EvidenceError("failed-session tail path is not bound to a command")
+        command = commands[matches[0]]
+        if command["status"] == "passed" or command["summary"]["kind"] != "failure":
+            raise EvidenceError("failed-session tail is not bound to the terminal failure")
+        expected = f"failure_category={command['summary']['category']}\n".encode("ascii")
+        if _registered_bytes(session_descriptor, artifacts, relative, file_mode=0o600) != expected:
+            raise EvidenceError("failed-session redacted tail is not exact")
+
+
+def verify_completed_session(session_dir: Path, repository_root: Path) -> CompletedSessionEvidence:
+    """Independently verify one public sealed schema-v1 engineering session."""
+
+    session_descriptor: int | None = None
+    try:
+        try:
+            repository = repository_root.expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, RecursionError) as error:
+            raise EvidenceError("repository path is invalid") from error
+        before_repository = repository_state(repository)
+        if before_repository.dirty:
+            raise EvidenceError("repository must be clean during evidence verification")
+        session_descriptor, session, session_metadata = _open_session_directory(session_dir)
+        manifest_payload, manifest_metadata = _read_bound_regular_file(
+            session_descriptor,
+            ("manifest.json",),
+            maximum=_MAX_MANIFEST_BYTES,
+        )
+        manifest = _strict_evidence_json(manifest_payload, description="P0 manifest")
+        if not isinstance(manifest, dict):
+            raise EvidenceError("P0 manifest must contain an object")
+        validate_manifest(manifest)
+        phase = manifest["phase_status"]
+        if phase not in {
+            "failed",
+            "engineering_complete_waiting_for_human",
+        }:
+            raise EvidenceError("public engineering evidence is not a completed handoff")
+        complete = phase == "engineering_complete_waiting_for_human"
+        expected_file_mode = 0o400 if complete else 0o600
+        expected_directory_mode = 0o500 if complete else 0o700
+        if stat.S_IMODE(manifest_metadata.st_mode) != expected_file_mode:
+            raise EvidenceError("evidence manifest permissions are invalid")
+        if manifest["session_id"] != session.name:
+            raise EvidenceError("manifest session ID does not match the public directory")
+        commit = manifest["repository"]["commit"]
+        if before_repository.commit != commit:
+            raise EvidenceError("repository HEAD differs from the evidence commit")
+        if complete and manifest["caveats"] != []:
+            raise EvidenceError("complete engineering evidence must not contain caveats")
+        if not complete and (
+            len(manifest["caveats"]) != 1 or manifest["caveats"][0] not in _FAILED_CAVEATS
+        ):
+            raise EvidenceError("failed engineering evidence caveat is not controlled")
+        _reject_gate_claim_wording(manifest)
+        _verify_exact_command_argv(manifest, session, repository)
+        _verify_timestamp_order(manifest)
+        artifacts = tuple(
+            ArtifactRecord(
+                path=item["path"],
+                kind=item["kind"],
+                bytes=item["bytes"],
+                sha256=item["sha256"],
+            )
+            for item in manifest["artifacts"]
+        )
+        artifact_map = {artifact.path: artifact for artifact in artifacts}
+        if complete:
+            expected_layout = _expected_artifact_layout(manifest["identity"]["run_ids"])
+            if {path: artifact.kind for path, artifact in artifact_map.items()} != expected_layout:
+                raise EvidenceError("artifact paths, kinds, or cardinalities are not exact")
+            required_directories = _expected_directory_layout(tuple(expected_layout)) | {"commands"}
+        else:
+            if any(
+                artifact.kind not in {"schema", "redacted_failure_tail"} for artifact in artifacts
+            ):
+                raise EvidenceError("failed evidence retained a non-diagnostic artifact")
+            required_directories = _expected_directory_layout(tuple(artifact_map))
+        initial_inventory = _verify_inventory(
+            session_descriptor,
+            manifest_payload,
+            artifacts,
+            directory_mode=expected_directory_mode,
+            file_mode=expected_file_mode,
+            required_directories=required_directories,
+        )
+        if complete:
+            _verify_schema_and_wheel_artifacts(repository, commit, session_descriptor, artifact_map)
+            _verify_compatibility_artifacts(manifest, session_descriptor, artifact_map)
+            _verify_behavior_artifact(manifest, session_descriptor, artifact_map)
+            _verify_identity_and_unity(
+                manifest,
+                session,
+                repository,
+                commit,
+                session_descriptor,
+                artifact_map,
+            )
+        else:
+            _verify_failed_artifacts(manifest, repository, commit, session_descriptor, artifact_map)
+        if _POST_SEMANTIC_VERIFY_HOOK is not None:
+            _POST_SEMANTIC_VERIFY_HOOK(session)
+        final_inventory = _verify_inventory(
+            session_descriptor,
+            manifest_payload,
+            artifacts,
+            directory_mode=expected_directory_mode,
+            file_mode=expected_file_mode,
+            required_directories=required_directories,
+        )
+        if final_inventory != initial_inventory:
+            raise EvidenceError("evidence inventory bindings changed during verification")
+        if not _session_path_matches_descriptor(session, session_metadata):
+            raise EvidenceError("public engineering session binding changed")
+        after_repository = repository_state(repository)
+        if after_repository != before_repository or after_repository.dirty:
+            raise EvidenceError("repository state changed during evidence verification")
+        if not complete:
+            raise IncompleteEvidenceError("engineering evidence is a trusted failed outcome")
+        return CompletedSessionEvidence(
+            behavior_runs=20,
+            identity_runs=5,
+            identity_views=15,
+            editmode_passed=True,
+            playmode_passed=True,
+        )
+    except IncompleteEvidenceError:
+        raise
+    except EvidenceError:
+        raise
+    except (OSError, TypeError, ValueError, KeyError, IndexError) as error:
+        raise EvidenceError("P0 engineering evidence is malformed or untrusted") from error
+    finally:
+        if session_descriptor is not None:
+            os.close(session_descriptor)

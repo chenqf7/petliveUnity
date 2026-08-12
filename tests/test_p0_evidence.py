@@ -2229,3 +2229,8 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
     assert artifacts == []
     assert xml_path.read_bytes() == replacement_xml
     assert (original_dir / "editmode.xml").read_bytes() == original_xml
+
+
+def test_independent_completed_session_verifier_is_public() -> None:
+    assert callable(getattr(p0_evidence, "verify_completed_session", None))
+    assert p0_evidence.INCOMPLETE_ENGINEERING_PHASES == frozenset({"failed"})

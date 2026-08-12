@@ -654,6 +654,8 @@ Expected: fake runs prove order, stop-on-failure and fresh-session isolation wit
 
 **Files:**
 - Create: `scripts/verify_p0_evidence.py`
+- Create: `src/pet_companion/identity/review_packet.py`
+- Modify: `scripts/build_identity_review_packet.py`
 - Modify: `src/pet_companion/validation/p0_evidence.py`
 - Modify: `tests/test_p0_evidence.py`
 - Modify: `tests/test_p0_evidence_cli.py`
@@ -663,7 +665,8 @@ Expected: fake runs prove order, stop-on-failure and fresh-session isolation wit
 Build a complete fake session, then mutate one fact at a time. The verifier must reject:
 
 - schema/unknown-field violations;
-- phase other than `engineering_complete_waiting_for_human`;
+- phase other than `engineering_complete_waiting_for_human`, except a strict B5 `failed`
+  public session verified as the enumerated exit-1 outcome;
 - absolute, escaping or symlink artifact paths;
 - missing files, size drift or hash drift;
 - an unregistered regular file anywhere below the engineering session, except `manifest.json` itself;
@@ -688,10 +691,14 @@ Expected: tamper cases fail because the independent verifier is absent.
 
 - [ ] **Step 3: Implement verifier and exact exit contract**
 
-The CLI accepts only `--session PATH` and returns:
+The CLI accepts exactly `--session PATH --repository PATH`. The repository is read-only,
+must remain clean at the manifest commit across two state snapshots, and supplies canonical
+schema bytes plus `ProjectVersion.txt` bytes from that commit. It returns:
 
 - 0 for a complete engineering session waiting for humans;
-- 1 for a semantically incomplete/failed gate;
+- 1 only for a strict B5 public `failed` session: schema-valid, mode-0700/0600,
+  single-linked exact inventory, one clean commit, valid command prefix/order, and only
+  registered canonical schemas or controlled redacted failure tails plus `manifest.json`;
 - 2 for malformed, unsafe or tampered evidence.
 
 Its success output is:
@@ -700,15 +707,25 @@ Its success output is:
 p0_engineering_evidence=passed behavior_runs=20 identity_runs=5 identity_views=15 editmode=passed playmode=passed gate1=waiting_for_human product_gate=no_go
 ```
 
+The sole exit-1 output is:
+
+```text
+p0_engineering_evidence=incomplete gate1=not_evaluated product_gate=no_go
+```
+
+Verification records two complete inode/metadata/hash inventories and rejects any binding
+change, rebuilds every blind contact sheet from its mapped source/run views, rejects
+normalized affirmative Gate 1/product-GO wording, and validates the full timestamp chain.
+
 It must never output `gate1=passed` or `product_gate=go` for an engineering-only session.
 
 - [ ] **Step 4: Verify GREEN and commit**
 
 ```bash
 uv run pytest tests/test_p0_evidence.py tests/test_p0_evidence_cli.py -q
-uv run ruff check src/pet_companion/validation scripts/verify_p0_evidence.py tests/test_p0_evidence.py tests/test_p0_evidence_cli.py
+uv run ruff check src/pet_companion/validation src/pet_companion/identity/review_packet.py scripts/build_identity_review_packet.py scripts/verify_p0_evidence.py tests/test_p0_evidence.py tests/test_p0_evidence_cli.py
 git diff --check
-git add src/pet_companion/validation/p0_evidence.py scripts/verify_p0_evidence.py tests/test_p0_evidence.py tests/test_p0_evidence_cli.py
+git add docs/superpowers/plans/2026-08-01-p0-local-evidence-session.md src/pet_companion/identity/review_packet.py src/pet_companion/validation/p0_evidence.py scripts/build_identity_review_packet.py scripts/verify_p0_evidence.py tests/test_p0_evidence.py tests/test_p0_evidence_cli.py
 git commit -m "feat: independently verify P0 evidence"
 ```
 
@@ -784,7 +801,7 @@ Expected: FAIL because the sidecar schema, runner and verifier do not exist.
 --review REVIEWER_ID=CSV_PATH    exactly three occurrences
 ```
 
-It first runs the engineering verifier, snapshots the engineering manifest digest, creates the fresh output, copies raw reviews, canonicalizes scores, invokes `scripts/verify_identity_bakeoff.py` without shell, records its actual exit and writes the sidecar atomically. It seals only underlying verifier exits 0 or 1. `run_gate1_review.py` returns 0 after successfully sealing either phase; usage, unsafe input, integrity failure, verifier crash or any underlying exit outside 0/1 returns 2 and publishes no completed sidecar. It never writes below the engineering session. `verify_gate1_review.py --session PATH --engineering-session PATH` rechecks both manifests, all hashes, canonical score semantics and the final verifier result.
+It first runs the engineering verifier with both the engineering session and selected clean repository, snapshots the engineering manifest digest, creates the fresh output, copies raw reviews, canonicalizes scores, invokes `scripts/verify_identity_bakeoff.py` without shell, records its actual exit and writes the sidecar atomically. It seals only underlying verifier exits 0 or 1. `run_gate1_review.py` returns 0 after successfully sealing either phase; usage, unsafe input, integrity failure, verifier crash or any underlying exit outside 0/1 returns 2 and publishes no completed sidecar. It never writes below the engineering session. `verify_gate1_review.py --session PATH --engineering-session PATH --repository PATH` rechecks the clean repository commit, both manifests, all hashes, canonical score semantics and the final verifier result.
 
 Sidecar verifier success output is one of:
 
@@ -1010,7 +1027,7 @@ If the only failure is unreliable simultaneous behavior/image turns, set `CODEX_
 ```bash
 session_path="$(sed -n 's/^session_path=//p' "$session_log" | head -1)"
 test -d "$session_path"
-uv run python scripts/verify_p0_evidence.py --session "$session_path"
+uv run python scripts/verify_p0_evidence.py --session "$session_path" --repository "$PWD"
 ```
 
 Expected output:

@@ -15,19 +15,16 @@ import stat
 import sys
 import tempfile
 from collections.abc import Sequence
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
-
-from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from pet_companion.identity.artifact_evidence import verify_identity_artifacts
 from pet_companion.identity.evidence import SCORE_FIELDS, EvidenceError
+from pet_companion.identity.review_packet import render_contact_sheet_bytes
 
 LABELS = tuple("ABCDE")
 BLIND_FIELDS = ("blind_id", *SCORE_FIELDS)
 VIEW_NAMES = ("front", "three_quarter", "side")
-PANEL_SIZE = 384
-HEADER_HEIGHT = 48
 _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 _RENAME_EXCL = 0x00000004
@@ -136,38 +133,6 @@ def _publish_directory_no_replace(source: Path, target: Path) -> None:
     )
 
 
-def _read_png(path: Path) -> Image.Image:
-    try:
-        image_bytes = path.read_bytes()
-        with Image.open(BytesIO(image_bytes)) as opened:
-            if opened.format != "PNG":
-                raise EvidenceError("review packet inputs must be PNG images")
-            opened.load()
-            return opened.convert("RGB")
-    except EvidenceError:
-        raise
-    except (OSError, UnidentifiedImageError, ValueError) as error:
-        raise EvidenceError("review packet input is not a readable PNG image") from error
-
-
-def _render_contact_sheet(source_path: Path, run_dir: Path, blind_label: str) -> Image.Image:
-    paths = (source_path, *(run_dir / f"{name}.png" for name in VIEW_NAMES))
-    sheet = Image.new(
-        "RGB",
-        (PANEL_SIZE * len(paths), HEADER_HEIGHT + PANEL_SIZE),
-        color="white",
-    )
-    draw = ImageDraw.Draw(sheet)
-    draw.text((16, 16), f"Candidate {blind_label}", fill="black")
-    for index, path in enumerate(paths):
-        with _read_png(path) as image:
-            image.thumbnail((PANEL_SIZE, PANEL_SIZE), Image.Resampling.LANCZOS)
-            left = index * PANEL_SIZE + (PANEL_SIZE - image.width) // 2
-            top = HEADER_HEIGHT + (PANEL_SIZE - image.height) // 2
-            sheet.paste(image, (left, top))
-    return sheet
-
-
 def _write_private_bytes(path: Path, payload: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -187,12 +152,6 @@ def _blank_template_bytes() -> bytes:
     for label in LABELS:
         writer.writerow((label, *("" for _ in SCORE_FIELDS)))
     return output.getvalue().encode("utf-8")
-
-
-def _write_sheet(path: Path, sheet: Image.Image) -> None:
-    output = BytesIO()
-    sheet.save(output, format="PNG", optimize=True)
-    _write_private_bytes(path, output.getvalue())
 
 
 def build_review_packet(
@@ -220,8 +179,15 @@ def build_review_packet(
         )
         os.chmod(staging_dir, 0o700)
         for label, run_id in blind_map.items():
-            with _render_contact_sheet(source_path, artifacts_path / run_id, label) as sheet:
-                _write_sheet(staging_dir / f"candidate-{label}.png", sheet)
+            try:
+                source = source_path.read_bytes()
+                views = tuple(
+                    (artifacts_path / run_id / f"{name}.png").read_bytes() for name in VIEW_NAMES
+                )
+            except OSError as error:
+                raise EvidenceError("cannot read review packet image input") from error
+            payload = render_contact_sheet_bytes(source, views, label)  # type: ignore[arg-type]
+            _write_private_bytes(staging_dir / f"candidate-{label}.png", payload)
 
         map_bytes = (json.dumps(blind_map, separators=(",", ":")) + "\n").encode("utf-8")
         _write_private_bytes(staging_dir / "blind-map.json", map_bytes)
