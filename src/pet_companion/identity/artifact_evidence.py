@@ -347,7 +347,7 @@ def verify_identity_bundle(source_path: Path, bundle_dir: Path) -> ArtifactEvide
 
 
 def verify_identity_artifact_bytes(
-    source_bytes: bytes,
+    source_bytes: bytes | None,
     run_files: dict[str, bytes],
     *,
     expected_runs: int = 5,
@@ -402,10 +402,14 @@ def verify_identity_artifact_bytes(
                 raise EvidenceError(f"run {run_id}: {file_name} dimensions do not match manifest")
     if len(source_hashes) != 1:
         raise EvidenceError("all artifact runs must use the same source_sha256")
-    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
-    _read_png_size(source_bytes, "source fixture")
-    if source_sha256 != next(iter(source_hashes)):
-        raise EvidenceError("source fixture sha256 does not match manifest source_sha256")
+    manifest_source_sha256 = next(iter(source_hashes))
+    if source_bytes is not None:
+        source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+        _read_png_size(source_bytes, "source fixture")
+        if source_sha256 != manifest_source_sha256:
+            raise EvidenceError("source fixture sha256 does not match manifest source_sha256")
+    else:
+        source_sha256 = manifest_source_sha256
     return ArtifactEvidence(run_ids, source_sha256, len(run_ids) * len(VIEW_NAMES))
 
 

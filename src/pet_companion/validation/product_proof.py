@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,14 +26,18 @@ from pet_companion.contracts import (
 from pet_companion.identity.artifact_evidence import (
     VIEW_NAMES,
     verify_identity_artifact_bytes,
-    verify_identity_bundle,
 )
 from pet_companion.identity.evidence import EvidenceError
 from pet_companion.validation.gate1_review import (
     _publish_directory_no_replace,
     verify_gate1_session,
 )
-from pet_companion.validation.p0_evidence import EVIDENCE_FORMAT_CHECKER, verify_completed_session
+from pet_companion.validation.p0_evidence import (
+    EVIDENCE_FORMAT_CHECKER,
+    _validate_nunit_counts,
+    verify_completed_session,
+)
+from pet_companion.validation.p0_evidence import EvidenceError as P0EvidenceError
 
 SCHEMA_VERSION = "1.0"
 MANIFEST_NAME = "manifest.json"
@@ -71,6 +76,7 @@ _MAX_JSON_BYTES = 4 * 1024 * 1024
 _MAX_XML_BYTES = 16 * 1024 * 1024
 _MAX_IMAGE_BYTES = 64 * 1024 * 1024
 _MAX_RECORDING_BYTES = 1024 * 1024 * 1024
+_MAX_FUTURE_CLOCK_SKEW_NS = 5 * 60 * 1_000_000_000
 _TOP_FIELDS = {
     "schema_version",
     "proof_session_id",
@@ -95,6 +101,7 @@ class _Snapshot:
     mode: int
     links: int
     size: int
+    mtime_ns: int
     ctime_ns: int
     sha256: str
 
@@ -123,7 +130,7 @@ def _safe_existing_directory(path: Path, description: str) -> Path:
     return absolute
 
 
-def _state(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+def _state(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int, int]:
     return (
         metadata.st_dev,
         metadata.st_ino,
@@ -131,6 +138,7 @@ def _state(metadata: os.stat_result) -> tuple[int, int, int, int, int, int, int]
         stat.S_IMODE(metadata.st_mode),
         metadata.st_nlink,
         metadata.st_size,
+        metadata.st_mtime_ns,
         metadata.st_ctime_ns,
     )
 
@@ -178,6 +186,7 @@ def _read_snapshot(path: Path, description: str, maximum: int) -> tuple[bytes, _
             stat.S_IMODE(after.st_mode),
             after.st_nlink,
             after.st_size,
+            after.st_mtime_ns,
             after.st_ctime_ns,
             digest.hexdigest(),
         )
@@ -257,7 +266,10 @@ def _artifact(path: str, kind: str, payload: bytes) -> dict[str, object]:
     }
 
 
-def _parse_playmode(payload: bytes) -> dict[str, object]:
+def _parse_playmode(
+    payload: bytes,
+    artifact_path: str = ARTIFACT_PATHS["unity_playmode_xml"],
+) -> dict[str, object]:
     if not payload:
         raise EvidenceError("Unity PlayMode XML must not be empty")
     if b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper():
@@ -267,38 +279,35 @@ def _parse_playmode(payload: bytes) -> dict[str, object]:
     except (ET.ParseError, ValueError) as error:
         raise EvidenceError("Unity PlayMode XML is malformed") from error
 
-    def count(*names: str, default: int | None = None) -> int:
-        for name in names:
-            raw = root.attrib.get(name)
-            if raw is not None:
-                try:
-                    value = int(raw)
-                except ValueError as error:
-                    raise EvidenceError("Unity PlayMode XML counts are invalid") from error
-                if value < 0:
-                    raise EvidenceError("Unity PlayMode XML counts are invalid")
-                return value
-        if default is not None:
-            return default
-        raise EvidenceError("Unity PlayMode XML is missing test counts")
-
-    tests = count("testcasecount", "total")
-    if tests <= 0:
-        raise EvidenceError("Unity PlayMode XML must contain tests")
-    failures = count("failed", "failures", default=0)
-    skipped = count("skipped", default=0)
-    inconclusive = count("inconclusive", default=0)
+    if root.tag != "test-run":
+        raise EvidenceError("Unity PlayMode XML root must be test-run")
+    try:
+        counts, cases = _validate_nunit_counts(root, label="root")
+    except P0EvidenceError as error:
+        raise EvidenceError(str(error)) from error
+    testcase_count = root.get("testcasecount")
+    if testcase_count is not None and (
+        not testcase_count.isascii()
+        or not testcase_count.isdecimal()
+        or int(testcase_count) != counts.total
+    ):
+        raise EvidenceError("Unity PlayMode XML testcasecount does not match descendant tests")
+    for suite in root.iter("test-suite"):
+        try:
+            _validate_nunit_counts(suite, label="child test-suite")
+        except P0EvidenceError as error:
+            raise EvidenceError(str(error)) from error
     passed_sentinels: list[str] = []
-    for case in root.iter("test-case"):
-        name = case.attrib.get("name", "")
-        result = case.attrib.get("result", "").lower()
-        for sentinel in SENTINELS:
-            if (
-                result == "passed"
-                and (name == sentinel or name.endswith(f".{sentinel}"))
-                and sentinel not in passed_sentinels
-            ):
-                passed_sentinels.append(sentinel)
+    for sentinel in SENTINELS:
+        matches = [
+            case
+            for case in cases
+            if (case.get("fullname") or case.get("name", "")).rsplit(".", 1)[-1] == sentinel
+        ]
+        if len(matches) > 1:
+            raise EvidenceError("each Unity sentinel may appear at most once")
+        if matches and matches[0].get("result") == "Passed":
+            passed_sentinels.append(sentinel)
     environment = next(iter(root.iter("environment")), None)
     unity_version = root.attrib.get("unity-version") or (
         environment.attrib.get("unity-version") if environment is not None else None
@@ -306,12 +315,12 @@ def _parse_playmode(payload: bytes) -> dict[str, object]:
     if not unity_version:
         raise EvidenceError("Unity PlayMode XML is missing the Unity version")
     return {
-        "playmode_xml_artifact": ARTIFACT_PATHS["unity_playmode_xml"],
+        "playmode_xml_artifact": artifact_path,
         "unity_version": unity_version,
-        "tests": tests,
-        "failures": failures,
-        "skipped": skipped,
-        "inconclusive": inconclusive,
+        "tests": counts.total,
+        "failures": counts.failed,
+        "skipped": counts.skipped,
+        "inconclusive": counts.inconclusive,
         "sentinels": [name for name in SENTINELS if name in passed_sentinels],
     }
 
@@ -346,9 +355,15 @@ def _validate_manifest(manifest: dict[str, object]) -> None:
         ).validate(manifest)
     except ValidationError as error:
         raise EvidenceError("product-proof manifest violates its strict contract") from error
+    artifacts = manifest.get("artifacts")
+    if isinstance(artifacts, list):
+        paths = [item.get("path") for item in artifacts if isinstance(item, dict)]
+        kinds = [item.get("kind") for item in artifacts if isinstance(item, dict)]
+        if len(paths) != len(set(paths)) or len(kinds) != len(set(kinds)):
+            raise EvidenceError("product-proof artifact paths and kinds must be unique")
 
 
-def _write_file(root: Path, relative: str, payload: bytes) -> None:
+def _write_file(root: Path, relative: str, payload: bytes, *, mtime_ns: int | None = None) -> None:
     pure = PurePosixPath(relative)
     if pure.is_absolute() or any(part in {"", ".", ".."} for part in pure.parts):
         raise EvidenceError("private artifact path is unsafe")
@@ -367,6 +382,8 @@ def _write_file(root: Path, relative: str, payload: bytes) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+    if mtime_ns is not None:
+        os.utime(target, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
 
 
 def _seal_tree(root: Path) -> None:
@@ -396,6 +413,11 @@ def _same_snapshot(path: Path, description: str, maximum: int, expected: _Snapsh
     _payload, actual = _read_snapshot(path, description, maximum)
     if actual != expected:
         raise EvidenceError(f"{description} changed during product-proof construction")
+
+
+def _timestamp_ns(manifest: dict[str, object], description: str) -> int:
+    value = _utc(manifest.get("created_at_utc"), f"{description} created_at_utc")
+    return int(datetime.fromisoformat(value.removesuffix("Z") + "+00:00").timestamp() * 1e9)
 
 
 def build_product_proof(
@@ -443,6 +465,7 @@ def build_product_proof(
         raise EvidenceError("engineering manifest references are malformed") from error
     if not isinstance(engineering_id, str) or not isinstance(commit, str):
         raise EvidenceError("engineering manifest references are malformed")
+    unity_not_before_ns = _timestamp_ns(engineering_manifest, "engineering manifest")
 
     gate_reference: dict[str, object] | None = None
     gate_snapshot: _Snapshot | None = None
@@ -458,6 +481,10 @@ def build_product_proof(
             "manifest_sha256": hashlib.sha256(gate_payload).hexdigest(),
             "machine_outcome": "passed",
         }
+        unity_not_before_ns = max(
+            unity_not_before_ns,
+            _timestamp_ns(gate_manifest, "Gate 1 manifest"),
+        )
 
     supplied_payloads: dict[str, tuple[bytes, _Snapshot, Path, int]] = {}
 
@@ -469,8 +496,11 @@ def build_product_proof(
     ) -> bytes | None:
         if candidate is None:
             return None
+        absolute = _absolute(candidate)
+        if any(_is_within(absolute, root) for root in excluded):
+            raise EvidenceError(f"{description} must be external and separate")
         payload, snapshot = _read_snapshot(candidate, description, maximum)
-        supplied_payloads[kind] = (payload, snapshot, _absolute(candidate), maximum)
+        supplied_payloads[kind] = (payload, snapshot, absolute, maximum)
         return payload
 
     authorization_payload = supplied(
@@ -505,12 +535,17 @@ def build_product_proof(
     private_identity: dict[str, object] | None = None
     bundle_payloads: dict[str, bytes] = {}
     bundle_snapshots: dict[str, _Snapshot] = {}
-    if bundle_dir is not None and source is None:
-        raise EvidenceError("identity bundle requires its real-cat source")
-    if source is not None and bundle_dir is not None:
+    if bundle_dir is not None:
         bundle = _safe_existing_directory(bundle_dir, "identity bundle")
-        evidence = verify_identity_bundle(source, bundle)
-        for name in ("manifest.json", "front.png", "three_quarter.png", "side.png"):
+        if any(_is_within(bundle, root) for root in excluded):
+            raise EvidenceError("identity bundle must be external and separate")
+        expected_bundle_names = {"manifest.json", "front.png", "three_quarter.png", "side.png"}
+        try:
+            if set(os.listdir(bundle)) != expected_bundle_names:
+                raise EvidenceError("identity bundle inventory is not exact")
+        except OSError as error:
+            raise EvidenceError("cannot inventory identity bundle") from error
+        for name in sorted(expected_bundle_names):
             payload, snapshot = _read_snapshot(
                 bundle / name,
                 f"identity bundle {name}",
@@ -518,6 +553,11 @@ def build_product_proof(
             )
             bundle_payloads[name] = payload
             bundle_snapshots[name] = snapshot
+        evidence = verify_identity_artifact_bytes(
+            source_payload,
+            {f"bundle/{name}": payload for name, payload in bundle_payloads.items()},
+            expected_runs=1,
+        )
         bundle_manifest = _strict_json(bundle_payloads["manifest.json"], "identity bundle manifest")
         views_value = bundle_manifest.get("views")
         if not isinstance(views_value, list):
@@ -536,16 +576,23 @@ def build_product_proof(
                     "sha256": item["sha256"],
                 }
             )
-        private_identity = {
-            "source_artifact": ARTIFACT_PATHS["real_cat_source"],
-            "bundle_manifest_artifact": ARTIFACT_PATHS["identity_manifest"],
-            "source_sha256": evidence.source_sha256,
-            "views": views,
-        }
+        if source_payload is not None:
+            private_identity = {
+                "source_artifact": ARTIFACT_PATHS["real_cat_source"],
+                "bundle_manifest_artifact": ARTIFACT_PATHS["identity_manifest"],
+                "source_sha256": evidence.source_sha256,
+                "views": views,
+            }
 
     playmode_payload = supplied(
         playmode_xml, "unity_playmode_xml", "Unity PlayMode XML", _MAX_XML_BYTES
     )
+    if playmode_payload is not None:
+        playmode_snapshot = supplied_payloads["unity_playmode_xml"][1]
+        if playmode_snapshot.mtime_ns < unity_not_before_ns:
+            raise EvidenceError("Unity PlayMode XML is stale")
+        if playmode_snapshot.mtime_ns > time.time_ns() + _MAX_FUTURE_CLOCK_SKEW_NS:
+            raise EvidenceError("Unity PlayMode XML timestamp is too far in the future")
     unity = _parse_playmode(playmode_payload) if playmode_payload is not None else None
     recording_payload = supplied(recording, "recording", "recording", _MAX_RECORDING_BYTES)
     if recording_payload is not None:
@@ -596,9 +643,14 @@ def build_product_proof(
     try:
         artifacts: list[dict[str, object]] = []
         for kind, (payload, _snapshot, _path, _maximum) in supplied_payloads.items():
-            _write_file(staging, ARTIFACT_PATHS[kind], payload)
+            _write_file(
+                staging,
+                ARTIFACT_PATHS[kind],
+                payload,
+                mtime_ns=_snapshot.mtime_ns if kind == "unity_playmode_xml" else None,
+            )
             artifacts.append(_artifact(ARTIFACT_PATHS[kind], kind, payload))
-        if private_identity is not None:
+        if bundle_payloads:
             for name, kind in (
                 ("manifest.json", "identity_manifest"),
                 ("front.png", "identity_front"),
@@ -661,6 +713,8 @@ def build_product_proof(
         for _payload, snapshot, path, maximum in supplied_payloads.values():
             _same_snapshot(path, "supplied private input", maximum, snapshot)
         if bundle_dir is not None:
+            if set(os.listdir(_absolute(bundle_dir))) != expected_bundle_names:
+                raise EvidenceError("identity bundle inventory changed during construction")
             for name, snapshot in bundle_snapshots.items():
                 _same_snapshot(
                     _absolute(bundle_dir) / name,
@@ -676,7 +730,7 @@ def build_product_proof(
         parent_descriptor = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             _publish_directory_no_replace(parent_descriptor, staging.name, output.name)
-            os.fchmod(root_descriptor, 0o500)
+            os.fchmod(root_descriptor, 0o700)
             os.fsync(root_descriptor)
             os.fsync(parent_descriptor)
         finally:
@@ -747,11 +801,9 @@ def _verify_component_cross_references(
     payloads: dict[str, bytes] = {}
     snapshots: dict[str, _Snapshot] = {}
     for relative, record in artifact_map.items():
-        expected_kind = next(
-            (kind for kind, path in ARTIFACT_PATHS.items() if path == relative), None
-        )
-        if expected_kind is None or record.get("kind") != expected_kind:
-            raise EvidenceError("product-proof artifact path/kind binding is invalid")
+        expected_kind = record.get("kind")
+        if expected_kind not in ARTIFACT_KINDS:
+            raise EvidenceError("product-proof artifact kind is invalid")
         maximum = (
             _MAX_RECORDING_BYTES
             if expected_kind == "recording"
@@ -773,9 +825,9 @@ def _verify_component_cross_references(
     def bound(component: object, field: str, kind: str) -> None:
         if component is None:
             return
-        if not isinstance(component, dict) or component.get(field) != ARTIFACT_PATHS[kind]:
+        if not isinstance(component, dict) or not isinstance(component.get(field), str):
             raise EvidenceError("product-proof component artifact reference is invalid")
-        record = artifact_map.get(ARTIFACT_PATHS[kind])
+        record = artifact_map.get(component[field])
         if record is None or record.get("kind") != kind:
             raise EvidenceError("product-proof component artifact is missing")
 
@@ -793,7 +845,8 @@ def _verify_component_cross_references(
             ("identity_front", "identity_three_quarter", "identity_side"),
             strict=True,
         ):
-            if view["artifact"] != ARTIFACT_PATHS[kind]:
+            record = artifact_map.get(view["artifact"])
+            if record is None or record.get("kind") != kind:
                 raise EvidenceError("private identity view artifact reference is invalid")
     return payloads, snapshots
 
@@ -811,7 +864,7 @@ def verify_product_proof_session(
     engineering = _safe_existing_directory(engineering_session, "engineering session")
     root = _safe_existing_directory(session_dir, "product-proof sidecar")
     root_before = root.lstat()
-    if stat.S_IMODE(root_before.st_mode) != 0o500:
+    if stat.S_IMODE(root_before.st_mode) != 0o700:
         raise EvidenceError("product-proof sidecar permissions are invalid")
     manifest_payload, manifest_snapshot = _read_snapshot(
         root / MANIFEST_NAME, "product-proof manifest", _MAX_JSON_BYTES
@@ -835,6 +888,7 @@ def verify_product_proof_session(
         "manifest_sha256": hashlib.sha256(engineering_payload).hexdigest(),
     }:
         raise EvidenceError("engineering evidence reference does not match source")
+    unity_not_before_ns = _timestamp_ns(engineering_manifest, "engineering manifest")
     gate_reference = manifest["gate1_evidence"]
     gate_snapshot: _Snapshot | None = None
     if gate_reference is not None:
@@ -850,36 +904,40 @@ def verify_product_proof_session(
             "machine_outcome": "passed",
         }:
             raise EvidenceError("Gate 1 evidence reference does not match source")
+        unity_not_before_ns = max(
+            unity_not_before_ns,
+            _timestamp_ns(gate_manifest, "Gate 1 manifest"),
+        )
     elif gate1_session is not None:
         raise EvidenceError("unreferenced Gate 1 sidecar was supplied")
     artifact_map = _artifact_map(manifest)
     payloads, snapshots = _verify_component_cross_references(root, manifest, artifact_map)
+    kind_map = {str(record["kind"]): record for record in artifact_map.values()}
 
-    if manifest["authorization"] is not None:
-        value = _exact_record(
-            payloads[ARTIFACT_PATHS["authorization_record"]],
-            "authorization record",
-            ("recorded_at_utc", "source_use_authorized"),
-            "recorded_at_utc",
-        )
-        expected = {key: manifest["authorization"][key] for key in value}  # type: ignore[index]
-        if value != expected:
-            raise EvidenceError("authorization summary does not match record")
-    if manifest["owner_review"] is not None:
-        value = _exact_record(
-            payloads[ARTIFACT_PATHS["owner_review_record"]],
-            "owner likeness review",
-            ("reviewed_at_utc", "likeness_accepted"),
-            "reviewed_at_utc",
-        )
-        expected = {key: manifest["owner_review"][key] for key in value}  # type: ignore[index]
-        if value != expected:
-            raise EvidenceError("owner-review summary does not match record")
-    if manifest["private_identity"] is not None:
-        verified = verify_identity_artifact_bytes(
-            payloads[ARTIFACT_PATHS["real_cat_source"]],
+    def artifact_path(kind: str) -> str:
+        try:
+            return str(kind_map[kind]["path"])
+        except KeyError as error:
+            raise EvidenceError(f"product-proof {kind} artifact is missing") from error
+
+    def artifact_payload(kind: str) -> bytes:
+        return payloads[artifact_path(kind)]
+
+    bundle_kinds = {
+        "identity_manifest",
+        "identity_front",
+        "identity_three_quarter",
+        "identity_side",
+    }
+    supplied_bundle_kinds = bundle_kinds & set(kind_map)
+    if supplied_bundle_kinds and supplied_bundle_kinds != bundle_kinds:
+        raise EvidenceError("private identity bundle artifact group is incomplete")
+    verified_bundle = None
+    if supplied_bundle_kinds:
+        verified_bundle = verify_identity_artifact_bytes(
+            artifact_payload("real_cat_source") if "real_cat_source" in kind_map else None,
             {
-                f"bundle/{name}": payloads[ARTIFACT_PATHS[kind]]
+                f"bundle/{name}": artifact_payload(kind)
                 for name, kind in (
                     ("manifest.json", "identity_manifest"),
                     ("front.png", "identity_front"),
@@ -889,10 +947,36 @@ def verify_product_proof_session(
             },
             expected_runs=1,
         )
-        if verified.source_sha256 != manifest["private_identity"]["source_sha256"]:  # type: ignore[index]
+
+    if manifest["authorization"] is not None:
+        value = _exact_record(
+            artifact_payload("authorization_record"),
+            "authorization record",
+            ("recorded_at_utc", "source_use_authorized"),
+            "recorded_at_utc",
+        )
+        expected = {key: manifest["authorization"][key] for key in value}  # type: ignore[index]
+        if value != expected:
+            raise EvidenceError("authorization summary does not match record")
+    if manifest["owner_review"] is not None:
+        value = _exact_record(
+            artifact_payload("owner_review_record"),
+            "owner likeness review",
+            ("reviewed_at_utc", "likeness_accepted"),
+            "reviewed_at_utc",
+        )
+        expected = {key: manifest["owner_review"][key] for key in value}  # type: ignore[index]
+        if value != expected:
+            raise EvidenceError("owner-review summary does not match record")
+    if manifest["private_identity"] is not None:
+        if verified_bundle is None:
+            raise EvidenceError("private identity summary requires a complete bundle")
+        if verified_bundle.source_sha256 != manifest["private_identity"]["source_sha256"]:  # type: ignore[index]
             raise EvidenceError("private identity source summary is invalid")
+        if kind_map["real_cat_source"].get("sha256") != verified_bundle.source_sha256:
+            raise EvidenceError("private identity source artifact digest is inconsistent")
         bundle_manifest = _strict_json(
-            payloads[ARTIFACT_PATHS["identity_manifest"]],
+            artifact_payload("identity_manifest"),
             "private identity bundle manifest",
         )
         bundle_views = bundle_manifest.get("views")
@@ -910,7 +994,7 @@ def verify_product_proof_session(
             expected_views.append(
                 {
                     "view": name,
-                    "artifact": ARTIFACT_PATHS[kind],
+                    "artifact": artifact_path(kind),
                     "width": item.get("width"),
                     "height": item.get("height"),
                     "sha256": item.get("sha256"),
@@ -918,15 +1002,28 @@ def verify_product_proof_session(
             )
         if expected_views != manifest["private_identity"]["views"]:  # type: ignore[index]
             raise EvidenceError("private identity view summary does not match bundle manifest")
+        for view, kind in zip(
+            expected_views,
+            ("identity_front", "identity_three_quarter", "identity_side"),
+            strict=True,
+        ):
+            if kind_map[kind].get("sha256") != view["sha256"]:
+                raise EvidenceError("private identity view artifact digest is inconsistent")
     if manifest["unity"] is not None:
-        actual = _parse_playmode(payloads[ARTIFACT_PATHS["unity_playmode_xml"]])
+        unity_path = artifact_path("unity_playmode_xml")
+        unity_snapshot = snapshots[unity_path]
+        if unity_snapshot.mtime_ns < unity_not_before_ns:
+            raise EvidenceError("Unity PlayMode XML is stale")
+        if unity_snapshot.mtime_ns > time.time_ns() + _MAX_FUTURE_CLOCK_SKEW_NS:
+            raise EvidenceError("Unity PlayMode XML timestamp is too far in the future")
+        actual = _parse_playmode(payloads[unity_path], unity_path)
         if actual != manifest["unity"]:
             raise EvidenceError("Unity summary does not match PlayMode XML")
     if manifest["recording"] is not None:
-        video = payloads[ARTIFACT_PATHS["recording"]]
+        video = artifact_payload("recording")
         _check_recording(video)
         checklist_value = _exact_record(
-            payloads[ARTIFACT_PATHS["recording_checklist"]],
+            artifact_payload("recording_checklist"),
             "recording checklist",
             CHECKLIST_FIELDS,
             None,
@@ -936,6 +1033,8 @@ def verify_product_proof_session(
             checklist_value != recording_value["checklist"]  # type: ignore[index]
             or len(video) != recording_value["bytes"]  # type: ignore[index]
             or hashlib.sha256(video).hexdigest() != recording_value["sha256"]  # type: ignore[index]
+            or kind_map["recording"].get("bytes") != recording_value["bytes"]  # type: ignore[index]
+            or kind_map["recording"].get("sha256") != recording_value["sha256"]  # type: ignore[index]
         ):
             raise EvidenceError("recording summary does not match private artifacts")
 
@@ -953,13 +1052,15 @@ def verify_product_proof_session(
             gate_snapshot,
         )
     for relative, snapshot in snapshots.items():
+        kind = artifact_map[relative]["kind"]
         maximum = (
             _MAX_RECORDING_BYTES
-            if relative == ARTIFACT_PATHS["recording"]
+            if kind == "recording"
             else _MAX_XML_BYTES
-            if relative == ARTIFACT_PATHS["unity_playmode_xml"]
+            if kind == "unity_playmode_xml"
             else _MAX_IMAGE_BYTES
-            if relative.startswith("identity/")
+            if kind
+            in {"real_cat_source", "identity_front", "identity_three_quarter", "identity_side"}
             else _MAX_JSON_BYTES
         )
         _same_snapshot(root / relative, f"artifact {relative}", maximum, snapshot)

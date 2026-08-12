@@ -7,6 +7,8 @@ import os
 import stat
 import subprocess
 import sys
+from copy import deepcopy
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType
@@ -92,10 +94,13 @@ def _write_identity_bundle(root: Path) -> tuple[Path, Path]:
 
 
 def _write_playmode_xml(path: Path) -> None:
-    cases = "".join(f'<test-case name="{name}" result="Passed" />' for name in SENTINELS)
+    cases = "".join(
+        f'<test-case name="{name}" fullname="ProductProof.{name}" result="Passed" />'
+        for name in SENTINELS
+    )
     path.write_text(
         '<test-run testcasecount="4" total="4" passed="4" failed="0" skipped="0" '
-        f'inconclusive="0" unity-version="6000.3.20f1">{cases}</test-run>',
+        f'inconclusive="0" result="Passed" unity-version="6000.3.20f1">{cases}</test-run>',
         encoding="utf-8",
     )
 
@@ -108,6 +113,7 @@ def private_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         json.dumps(
             {
                 "session_id": engineering.name,
+                "created_at_utc": "2026-08-12T00:00:00Z",
                 "repository": {"commit": "a" * 40},
             },
             separators=(",", ":"),
@@ -118,7 +124,14 @@ def private_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     gate1 = tmp_path / "gate1-session"
     gate1.mkdir()
     (gate1 / "manifest.json").write_text(
-        json.dumps({"review_session_id": gate1.name}) + "\n", encoding="utf-8"
+        json.dumps(
+            {
+                "review_session_id": gate1.name,
+                "created_at_utc": "2026-08-12T00:30:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
     )
     authorization = tmp_path / "authorization.json"
     authorization.write_text(
@@ -200,7 +213,7 @@ def test_builder_seals_complete_private_sidecar_without_product_go(
     assert len(manifest["artifacts"]) == 10
     assert {item["kind"] for item in manifest["artifacts"]} == set(product_proof.ARTIFACT_KINDS)
     assert private_inputs["source"].read_bytes() == source_before
-    assert stat.S_IMODE(output.stat().st_mode) == 0o500
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
     assert all(
         stat.S_IMODE(path.stat().st_mode) == 0o400 for path in output.rglob("*") if path.is_file()
     )
@@ -254,8 +267,12 @@ def test_missing_sentinel_is_valid_waiting_not_complete(
 ) -> None:
     playmode = private_inputs["playmode_xml"]
     payload = playmode.read_text(encoding="utf-8").replace(
-        '<test-case name="AutonomousSourceIsVisible" result="Passed" />', ""
+        '<test-case name="AutonomousSourceIsVisible" '
+        'fullname="ProductProof.AutonomousSourceIsVisible" result="Passed" />',
+        "",
     )
+    payload = payload.replace('testcasecount="4"', 'testcasecount="3"')
+    payload = payload.replace('total="4"', 'total="3"').replace('passed="4"', 'passed="3"')
     playmode.write_text(payload, encoding="utf-8")
 
     output = _build_complete(tmp_path, private_inputs)
@@ -283,6 +300,113 @@ def test_source_without_bundle_is_copied_as_valid_waiting_media(
     assert [(item["path"], item["kind"]) for item in manifest["artifacts"]] == [
         ("identity/source.png", "real_cat_source")
     ]
+
+
+def test_bundle_without_source_is_valid_verified_waiting_media(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    output = tmp_path / "bundle-only-proof"
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        bundle_dir=private_inputs["bundle_dir"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest["private_identity"] is None
+    assert {item["kind"] for item in manifest["artifacts"]} == {
+        "identity_manifest",
+        "identity_front",
+        "identity_three_quarter",
+        "identity_side",
+    }
+    assert (
+        product_proof.verify_product_proof_session(
+            output, private_inputs["engineering_session"], REPOSITORY
+        )
+        == "waiting"
+    )
+
+
+def test_bundle_without_source_still_requires_exact_inventory(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    (private_inputs["bundle_dir"] / "extra.png").write_bytes(_png_bytes((9, 9, 9)))
+
+    with pytest.raises(EvidenceError, match="inventory|exact"):
+        product_proof.build_product_proof(
+            engineering_session=private_inputs["engineering_session"],
+            bundle_dir=private_inputs["bundle_dir"],
+            output_dir=tmp_path / "bundle-only-proof",
+            repository_root=REPOSITORY,
+        )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "authorization_record",
+        "owner_review_record",
+        "source",
+        "bundle_dir",
+        "playmode_xml",
+        "recording",
+        "checklist",
+    ],
+)
+def test_private_inputs_must_be_outside_repository_and_evidence_roots(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    field: str,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    candidate = private_inputs[field]
+    inside = repository / candidate.name
+    if candidate.is_dir():
+        import shutil
+
+        shutil.copytree(candidate, inside)
+    else:
+        inside.write_bytes(candidate.read_bytes())
+    private_inputs[field] = inside
+    output = tmp_path / "rejected-proof"
+
+    with pytest.raises(EvidenceError, match="external|separate"):
+        product_proof.build_product_proof(
+            output_dir=output,
+            repository_root=repository,
+            **private_inputs,
+        )
+
+    assert not (output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "root_field"),
+    [("source", "engineering_session"), ("authorization_record", "gate1_session")],
+)
+def test_private_inputs_must_be_outside_referenced_evidence_roots(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    field: str,
+    root_field: str,
+) -> None:
+    root = private_inputs[root_field]
+    os.chmod(root, 0o700)
+    inside = root / private_inputs[field].name
+    inside.write_bytes(private_inputs[field].read_bytes())
+    private_inputs[field] = inside
+
+    with pytest.raises(EvidenceError, match="external|separate"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "rejected-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
 
 
 def test_partial_optional_components_are_retained_as_waiting(
@@ -373,7 +497,7 @@ def test_independent_verifier_rejects_tampering_or_cross_reference_mismatch(
             manifest["private_identity"]["views"][0]["width"] += 1
         manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
         os.chmod(manifest_path, 0o400)
-    os.chmod(output, 0o500)
+    os.chmod(output, 0o700)
 
     with pytest.raises(EvidenceError):
         product_proof.verify_product_proof_session(
@@ -460,6 +584,50 @@ def test_supplied_malformed_or_unsafe_playmode_xml_is_integrity_error(
         )
 
 
+def test_playmode_xml_must_be_recent(tmp_path: Path, private_inputs: dict[str, Path]) -> None:
+    old = datetime(2000, 1, 1, tzinfo=UTC).timestamp()
+    os.utime(private_inputs["playmode_xml"], (old, old))
+
+    with pytest.raises(EvidenceError, match="fresh|old|stale"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
+@pytest.mark.parametrize("problem", ["child-failed", "count-mismatch", "duplicate-sentinel"])
+def test_playmode_xml_requires_consistent_case_semantics(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    problem: str,
+) -> None:
+    path = private_inputs["playmode_xml"]
+    payload = path.read_text(encoding="utf-8")
+    if problem == "child-failed":
+        payload = payload.replace('result="Passed" />', 'result="Failed" />', 1)
+    elif problem == "count-mismatch":
+        payload = payload.replace('testcasecount="4"', 'testcasecount="5"')
+    else:
+        payload = (
+            payload.replace(
+                "</test-run>",
+                '<test-case name="LoadsExternalIdentityBundle" result="Passed" /></test-run>',
+            )
+            .replace('testcasecount="4"', 'testcasecount="5"')
+            .replace('total="4"', 'total="5"')
+        )
+        payload = payload.replace('passed="4"', 'passed="5"')
+    path.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(EvidenceError, match="Unity|sentinel|count|non-passing"):
+        product_proof.build_product_proof(
+            output_dir=tmp_path / "private-proof",
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+
 def test_output_must_be_fresh_and_outside_repository_and_evidence_roots(
     tmp_path: Path, private_inputs: dict[str, Path]
 ) -> None:
@@ -489,9 +657,15 @@ def test_build_preserves_reference_sessions_and_writes_manifest_last(
     order: list[str] = []
     original_write = product_proof._write_file
 
-    def record_write(root: Path, relative: str, payload: bytes) -> None:
+    def record_write(
+        root: Path,
+        relative: str,
+        payload: bytes,
+        *,
+        mtime_ns: int | None = None,
+    ) -> None:
         order.append(relative)
-        original_write(root, relative, payload)
+        original_write(root, relative, payload, mtime_ns=mtime_ns)
 
     monkeypatch.setattr(product_proof, "_write_file", record_write)
 
@@ -603,7 +777,7 @@ def test_verifier_rejects_extra_empty_directory(
     extra = output / "extra"
     extra.mkdir()
     os.chmod(extra, 0o500)
-    os.chmod(output, 0o500)
+    os.chmod(output, 0o700)
 
     with pytest.raises(EvidenceError, match="inventory"):
         product_proof.verify_product_proof_session(
@@ -626,7 +800,7 @@ def test_verifier_rejects_extra_file_and_hardlinked_artifact(
     target = output / "authorization.json"
     duplicate = tmp_path / "authorization-link.json"
     os.link(target, duplicate)
-    os.chmod(output, 0o500)
+    os.chmod(output, 0o700)
 
     with pytest.raises(EvidenceError, match="inventory|single-link"):
         product_proof.verify_product_proof_session(
@@ -635,6 +809,186 @@ def test_verifier_rejects_extra_file_and_hardlinked_artifact(
             REPOSITORY,
             gate1_session=private_inputs["gate1_session"],
         )
+
+
+def test_verifier_accepts_safe_alternate_artifact_path(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    os.chmod(output, 0o700)
+    records = output / "records"
+    records.mkdir(mode=0o700)
+    original = output / "authorization.json"
+    alternate = records / "source-consent.json"
+    original.rename(alternate)
+    os.chmod(records, 0o500)
+    manifest_path = output / "manifest.json"
+    os.chmod(manifest_path, 0o600)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["authorization"]["record_artifact"] = "records/source-consent.json"
+    for artifact in manifest["artifacts"]:
+        if artifact["kind"] == "authorization_record":
+            artifact["path"] = "records/source-consent.json"
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o400)
+
+    assert (
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+        == "complete"
+    )
+
+
+def test_verifier_rejects_escaping_artifact_path(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    manifest_path = output / "manifest.json"
+    os.chmod(manifest_path, 0o600)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["authorization"]["record_artifact"] = "../authorization.json"
+    manifest["artifacts"][0]["path"] = "../authorization.json"
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o400)
+
+    with pytest.raises(EvidenceError):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "removed_kinds"),
+    [
+        ("gate1_evidence", set()),
+        ("authorization", {"authorization_record"}),
+        ("owner_review", {"owner_review_record"}),
+        (
+            "private_identity",
+            {
+                "real_cat_source",
+                "identity_manifest",
+                "identity_front",
+                "identity_three_quarter",
+                "identity_side",
+            },
+        ),
+        ("unity", {"unity_playmode_xml"}),
+        ("recording", {"recording", "recording_checklist"}),
+    ],
+)
+def test_each_nullable_component_accepts_null_in_waiting_phase(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    field: str,
+    removed_kinds: set[str],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    manifest["phase_status"] = "waiting_for_owner_media"
+    manifest[field] = None
+    manifest["artifacts"] = [
+        item for item in manifest["artifacts"] if item["kind"] not in removed_kinds
+    ]
+
+    product_proof._validate_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    ("field", "input_fields"),
+    [
+        ("gate1_evidence", ("gate1_session",)),
+        ("authorization", ("authorization_record",)),
+        ("owner_review", ("owner_review_record",)),
+        ("private_identity", ("source", "bundle_dir")),
+        ("unity", ("playmode_xml",)),
+        ("recording", ("recording", "checklist")),
+    ],
+)
+def test_each_nullable_component_accepts_non_null_in_waiting_phase(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    field: str,
+    input_fields: tuple[str, ...],
+) -> None:
+    output = tmp_path / f"{field}-waiting-proof"
+    selected = {name: private_inputs[name] for name in input_fields}
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+        **selected,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["phase_status"] == "waiting_for_owner_media"
+    assert manifest[field] is not None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("engineering_evidence",),
+        ("gate1_evidence",),
+        ("authorization",),
+        ("owner_review",),
+        ("private_identity",),
+        ("private_identity", "views", 0),
+        ("unity",),
+        ("recording",),
+        ("recording", "checklist"),
+        ("artifacts", 0),
+    ],
+)
+@pytest.mark.parametrize("mutation", ["extra", "missing"])
+def test_all_nested_objects_reject_extra_and_missing_fields(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    path: tuple[object, ...],
+    mutation: str,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    target: object = manifest
+    for component in path:
+        target = target[component]  # type: ignore[index]
+    assert isinstance(target, dict)
+    if mutation == "extra":
+        target["unexpected"] = True
+    else:
+        target.pop(next(iter(target)))
+
+    with pytest.raises(EvidenceError):
+        product_proof._validate_manifest(manifest)
+
+
+@pytest.mark.parametrize("mutation", ["missing-kind", "duplicate-kind"])
+def test_complete_artifact_kind_cardinality_is_exact(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    mutation: str,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    if mutation == "missing-kind":
+        manifest["artifacts"].pop()
+    else:
+        duplicate = deepcopy(manifest["artifacts"][0])
+        duplicate["path"] = "alternate/private-record.json"
+        manifest["artifacts"][1] = duplicate
+
+    with pytest.raises(EvidenceError):
+        product_proof._validate_manifest(manifest)
 
 
 def test_public_cli_usage_works_with_isolated_python_environment() -> None:

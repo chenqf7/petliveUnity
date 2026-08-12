@@ -162,8 +162,12 @@ def test_product_contract_rejects_duplicate_artifact_paths_across_kinds() -> Non
         "owner_final_confirmation": False,
     }
 
-    with pytest.raises(ValidationError):
-        contracts.Draft202012Validator(schema).validate(manifest)
+    contracts.Draft202012Validator(schema).validate(manifest)
+    from pet_companion.identity.evidence import EvidenceError
+    from pet_companion.validation.product_proof import _validate_manifest
+
+    with pytest.raises(EvidenceError, match="unique"):
+        _validate_manifest(manifest)
 
 
 @pytest.mark.parametrize(
