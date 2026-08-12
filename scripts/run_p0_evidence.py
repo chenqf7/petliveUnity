@@ -321,7 +321,7 @@ def _verify_unity_pid_requirement(
                 "-v",
                 "--strict",
                 f"-R={PINNED_UNITY_REQUIREMENT}",
-                f"+{pid}",
+                str(pid),
             ],
             check=False,
             capture_output=True,

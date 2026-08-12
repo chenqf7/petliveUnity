@@ -2543,7 +2543,7 @@ def test_unity_pid_requirement_uses_system_evaluation_for_exact_pid() -> None:
             "-v",
             "--strict",
             f"-R={script.PINNED_UNITY_REQUIREMENT}",
-            "+321",
+            "321",
         ]
     ]
     assert 'identifier "com.unity3d.UnityEditor5.x"' in script.PINNED_UNITY_REQUIREMENT
