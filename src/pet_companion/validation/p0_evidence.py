@@ -3206,6 +3206,8 @@ def verify_completed_session_snapshot(
         manifest_payload, manifest_mode = files["manifest.json"]
     except KeyError as error:
         raise EvidenceError("snapshot manifest is missing") from error
+    if len(manifest_payload) > _MAX_MANIFEST_BYTES:
+        raise EvidenceError("snapshot manifest is too large")
     manifest = _strict_evidence_json(manifest_payload, description="P0 manifest")
     if not isinstance(manifest, dict):
         raise EvidenceError("P0 manifest must contain an object")

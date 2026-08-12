@@ -2504,6 +2504,24 @@ def test_snapshot_verifier_rejects_retained_artifact_tamper(
         )
 
 
+def test_snapshot_verifier_enforces_path_verifier_manifest_size_limit(
+    complete_fake_sealed_session: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _trust_snapshot_repository(monkeypatch, complete_fake_sealed_session)
+    repository = Path(__file__).parents[1].resolve()
+    files, directories = _sealed_snapshot(complete_fake_sealed_session)
+    payload, mode = files["manifest.json"]
+    files["manifest.json"] = (
+        payload.rstrip() + b" " * (p0_evidence._MAX_MANIFEST_BYTES + 1),
+        mode,
+    )
+    with pytest.raises(p0_evidence.EvidenceError, match="manifest|large|size"):
+        p0_evidence.verify_completed_session_snapshot(
+            complete_fake_sealed_session, repository, files, directories
+        )
+
+
 def test_snapshot_verifier_resets_context_after_semantic_exception(
     complete_fake_sealed_session: Path,
     monkeypatch: pytest.MonkeyPatch,

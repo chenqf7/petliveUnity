@@ -53,6 +53,7 @@ _POST_MANIFEST_WRITE_HOOK: object | None = None
 _POST_LEDGER_CAPTURE_HOOK: object | None = None
 _POST_MANIFEST_PUBLISH_HOOK: object | None = None
 _PRE_UNSEALED_LEDGER_HOOK: object | None = None
+_PRE_INPUT_LEDGER_HOOK: object | None = None
 
 
 @dataclass(frozen=True)
@@ -833,12 +834,14 @@ def _publish_manifest_and_seal_root(
     root: _DirectoryAnchor,
     parent: _DirectoryAnchor,
     payload: bytes,
+    artifact_ledger: _TreeLedger,
 ) -> None:
     temporary = f".manifest-{uuid4().hex}.tmp"
     descriptor: int | None = None
     published_snapshot: _FileSnapshot | None = None
     durable = False
     try:
+        artifact_ledger.revalidate("Gate 1 artifacts at publication")
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
@@ -865,6 +868,14 @@ def _publish_manifest_and_seal_root(
         )
         if current != published_snapshot or published_payload != payload:
             raise EvidenceError("published Gate 1 manifest binding changed")
+        root_binding = artifact_ledger.directories[""]
+        artifact_ledger.directories[""] = (
+            root_binding[0],
+            root_binding[1],
+            root_binding[2],
+            root_binding[3],
+            tuple(sorted((*root_binding[4], MANIFEST_NAME))),
+        )
         try:
             os.stat(temporary, dir_fd=root.descriptor, follow_symlinks=False)
         except FileNotFoundError:
@@ -880,16 +891,27 @@ def _publish_manifest_and_seal_root(
         if set(os.listdir(root.descriptor)) != expected_names:
             raise EvidenceError("published Gate 1 root inventory is not exact")
         _invoke_hook(_POST_MANIFEST_PUBLISH_HOOK, root.path)
+        artifact_ledger.revalidate("Gate 1 artifacts after manifest publication")
         os.fchmod(root.descriptor, 0o500)
+        root_binding = artifact_ledger.directories[""]
+        artifact_ledger.directories[""] = (
+            root_binding[0],
+            root_binding[1],
+            root_binding[2],
+            0o500,
+            root_binding[4],
+        )
         published_payload, current = _read_anchor_file(
             root, MANIFEST_NAME, "published Gate 1 manifest", _MAX_JSON_BYTES
         )
         if current != published_snapshot or published_payload != payload:
             raise EvidenceError("published Gate 1 manifest changed before durability barrier")
         os.fsync(root.descriptor)
+        artifact_ledger.revalidate("Gate 1 artifacts after root durability barrier")
         if set(os.listdir(root.descriptor)) != expected_names:
             raise EvidenceError("published Gate 1 root changed before parent durability barrier")
         os.fsync(parent.descriptor)
+        artifact_ledger.revalidate("Gate 1 artifacts after parent durability barrier")
         root.verify()
         parent.verify()
         durable = True
@@ -898,13 +920,15 @@ def _publish_manifest_and_seal_root(
             os.fchmod(root.descriptor, 0o700)
             if published_snapshot is not None:
                 try:
-                    current_payload, current = _read_anchor_file(
+                    _current_payload, current = _read_anchor_file(
                         root, MANIFEST_NAME, "Gate 1 manifest rollback", _MAX_JSON_BYTES
                     )
                 except EvidenceError:
-                    current_payload = b""
                     current = None
-                if current == published_snapshot and current_payload == payload:
+                if current is not None and (current.device, current.inode) == (
+                    published_snapshot.device,
+                    published_snapshot.inode,
+                ):
                     os.unlink(MANIFEST_NAME, dir_fd=root.descriptor)
                 try:
                     temporary_payload, temporary_snapshot = _read_anchor_file(
@@ -1557,6 +1581,7 @@ def run_gate1_review(
     parent_anchor: _DirectoryAnchor | None = None
     staging_anchor: _DirectoryAnchor | None = None
     staging_reviews_anchor: _DirectoryAnchor | None = None
+    raw_ledger: _TreeLedger | None = None
     input_ledger: _TreeLedger | None = None
     staging_ledger: _TreeLedger | None = None
     unsealed_ledger: _TreeLedger | None = None
@@ -1624,27 +1649,30 @@ def run_gate1_review(
                 raise EvidenceError("completed review changed while being copied")
             review_digests.append(digest)
         raw_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 retained raw reviews")
-        try:
-            raw_inputs = [
-                {
-                    "reviewer_id_digest": digest,
-                    **{
-                        key: value
-                        for key, value in _record_ledger(raw_ledger, relative, "raw_review").items()
-                        if key != "kind"
-                    },
-                }
-                for digest, relative in zip(review_digests, RAW_PATHS, strict=True)
-            ]
-            canonical_payload = _canonical_from_ledgers(engineering_ledger, raw_ledger, raw_inputs)
-        finally:
-            raw_ledger.close()
+        raw_inputs = [
+            {
+                "reviewer_id_digest": digest,
+                **{
+                    key: value
+                    for key, value in _record_ledger(raw_ledger, relative, "raw_review").items()
+                    if key != "kind"
+                },
+            }
+            for digest, relative in zip(review_digests, RAW_PATHS, strict=True)
+        ]
+        canonical_payload = _canonical_from_ledgers(engineering_ledger, raw_ledger, raw_inputs)
         _write_anchor_file(
             staging_anchor,
             CANONICAL_PATH,
             canonical_payload,
         )
+        _invoke_hook(_PRE_INPUT_LEDGER_HOOK, staging_anchor.path)
         input_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 retained verifier inputs")
+        for relative in RAW_PATHS:
+            if input_ledger.files[relative] != raw_ledger.files[relative]:
+                raise EvidenceError("completed review provenance changed before verification")
+        raw_ledger.close()
+        raw_ledger = None
         review_inputs = [
             {
                 "reviewer_id_digest": digest,
@@ -1762,7 +1790,9 @@ def run_gate1_review(
         os.fsync(parent_anchor.descriptor)
         parent_anchor.verify()
         staging_ledger.revalidate("Gate 1 staging sidecar")
-        _publish_manifest_and_seal_root(staging_anchor, parent_anchor, retained_manifest)
+        _publish_manifest_and_seal_root(
+            staging_anchor, parent_anchor, retained_manifest, staging_ledger
+        )
         published = True
         return output
     finally:
@@ -1777,6 +1807,12 @@ def run_gate1_review(
         if input_ledger is not None:
             try:
                 input_ledger.close()
+            except OSError:
+                if not published:
+                    raise
+        if raw_ledger is not None:
+            try:
+                raw_ledger.close()
             except OSError:
                 if not published:
                     raise

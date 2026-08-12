@@ -1118,6 +1118,49 @@ def test_manifest_publish_failure_rolls_back_owned_manifest(
     assert not (output / "manifest.json").exists()
 
 
+def test_manifest_publish_failure_removes_mutated_owned_inode(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def mutate_owned_manifest(root: Path) -> None:
+        manifest = root / "manifest.json"
+        inode = manifest.stat().st_ino
+        os.chmod(manifest, 0o600)
+        manifest.write_bytes(b"mutated-owned-manifest")
+        assert manifest.stat().st_ino == inode
+        raise OSError("injected after owned manifest mutation")
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", mutate_owned_manifest)
+    with pytest.raises(OSError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
+def test_artifact_mutation_after_manifest_publication_is_detected_and_rolled_back(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def mutate_artifact(root: Path) -> None:
+        canonical = root / gate1_review.CANONICAL_PATH
+        os.chmod(canonical, 0o600)
+        canonical.write_bytes(canonical.read_bytes() + b"post-manifest-tamper")
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_PUBLISH_HOOK", mutate_artifact)
+    with pytest.raises(EvidenceError, match="artifact.*changed|file changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
 @pytest.mark.parametrize("target", ["raw", "canonical", "verifier"])
 def test_artifact_change_before_unsealed_capture_cannot_publish(
     tmp_path: Path,
@@ -1139,6 +1182,46 @@ def test_artifact_change_before_unsealed_capture_cannot_publish(
 
     monkeypatch.setattr(gate1_review, "_PRE_UNSEALED_LEDGER_HOOK", replace_artifact)
     with pytest.raises(EvidenceError, match="changed|match|binding"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
+def test_artifact_change_at_manifest_publisher_boundary_cannot_publish(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    original_publish = gate1_review._publish_manifest_and_seal_root
+
+    def mutate_then_publish(root: object, *args: object, **kwargs: object) -> None:
+        canonical = root.path / gate1_review.CANONICAL_PATH
+        os.chmod(root.path, 0o700)
+        os.chmod(canonical, 0o600)
+        canonical.write_bytes(canonical.read_bytes() + b"publisher-boundary-tamper")
+        original_publish(root, *args, **kwargs)
+
+    monkeypatch.setattr(gate1_review, "_publish_manifest_and_seal_root", mutate_then_publish)
+    with pytest.raises(EvidenceError, match="changed|binding"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert not (output / "manifest.json").exists()
+
+
+def test_raw_review_change_between_retained_ledgers_loses_provenance_and_is_rejected(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def append_semantic_whitespace(root: Path) -> None:
+        raw = root / gate1_review.RAW_PATHS[0]
+        raw.write_bytes(raw.read_bytes() + b"\n")
+
+    monkeypatch.setattr(gate1_review, "_PRE_INPUT_LEDGER_HOOK", append_semantic_whitespace)
+    with pytest.raises(EvidenceError, match="review.*changed|provenance|retained"):
         gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
     assert not (output / "manifest.json").exists()
 
