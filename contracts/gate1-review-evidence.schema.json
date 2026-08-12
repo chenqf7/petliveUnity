@@ -36,7 +36,7 @@
         {"$ref": "#/$defs/artifact"},
         {
           "properties": {
-            "path": {"pattern": "(^|/)identity-scores\\.csv$"},
+            "path": {"const": "identity-scores.csv"},
             "kind": {"const": "canonical_scores"}
           }
         }

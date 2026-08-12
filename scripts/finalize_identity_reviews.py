@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import shutil
@@ -11,16 +10,10 @@ import stat
 import sys
 import tempfile
 from collections.abc import Sequence
-from io import StringIO
 from pathlib import Path
 
-from pet_companion.identity.evidence import (
-    FIELDS,
-    SCORE_FIELDS,
-    EvidenceError,
-    read_score_evidence,
-    score_row,
-)
+from pet_companion.identity.evidence import SCORE_FIELDS, EvidenceError, read_score_evidence
+from pet_companion.identity.review_packet import canonical_score_csv_bytes
 
 LABELS = tuple("ABCDE")
 BLIND_FIELDS = ("blind_id", *SCORE_FIELDS)
@@ -71,8 +64,8 @@ def _load_blind_map(packet_dir: Path) -> dict[str, str]:
     _require_safe_packet(packet_dir)
     map_path = packet_dir / "blind-map.json"
     map_bytes = _require_safe_regular_file(map_path, "blind map")
-    if map_path.stat().st_mode & 0o777 != 0o600:
-        raise EvidenceError("blind map must have mode 0600")
+    if map_path.stat().st_mode & 0o777 not in {0o400, 0o600}:
+        raise EvidenceError("blind map must have mode 0400 or 0600")
     try:
         value = json.loads(map_bytes.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
@@ -123,70 +116,17 @@ def _require_distinct_review_files(reviews: Sequence[tuple[str, Path]]) -> None:
         raise EvidenceError("exactly three distinct completed review files are required")
 
 
-def _read_completed_review(path: Path, reviewer_id: str) -> dict[str, list[int]]:
-    review_bytes = _require_safe_regular_file(path, f"review for {reviewer_id}")
-    try:
-        review_text = review_bytes.decode("utf-8")
-    except UnicodeError as error:
-        raise EvidenceError(f"review for {reviewer_id} must be valid UTF-8") from error
-    try:
-        with StringIO(review_text, newline="") as input_file:
-            reader = csv.DictReader(input_file, strict=True)
-            if tuple(reader.fieldnames or ()) != BLIND_FIELDS:
-                raise EvidenceError("review CSV fields must be exactly: " + ",".join(BLIND_FIELDS))
-            rows = list(reader)
-    except csv.Error as error:
-        raise EvidenceError(f"review for {reviewer_id} is invalid CSV") from error
-
-    by_label: dict[str, list[int]] = {}
-    for row_number, row in enumerate(rows, start=2):
-        if None in row:
-            raise EvidenceError(
-                f"review for {reviewer_id} row {row_number}: unexpected extra value"
-            )
-        blind_id = row.get("blind_id") or ""
-        if blind_id in by_label:
-            raise EvidenceError(f"review for {reviewer_id}: duplicate blind_id {blind_id}")
-        raw_scores = [row.get(field) for field in SCORE_FIELDS]
-        if any(value not in {"0", "1", "2"} for value in raw_scores):
-            raise EvidenceError(
-                f"review for {reviewer_id} row {row_number}: "
-                "six integer scores in the range 0..2 are required"
-            )
-        scores = [int(value) for value in raw_scores if value is not None]
-        try:
-            score_row(scores)
-        except ValueError as error:
-            raise EvidenceError(f"review for {reviewer_id} row {row_number}: {error}") from error
-        by_label[blind_id] = scores
-
-    if set(by_label) != set(LABELS) or len(rows) != len(LABELS):
-        raise EvidenceError(f"review for {reviewer_id} must score A through E exactly once")
-    return by_label
-
-
 def _canonical_csv_bytes(
     blind_map: dict[str, str],
     reviews: Sequence[tuple[str, Path]],
 ) -> bytes:
-    output = StringIO(newline="")
-    writer = csv.DictWriter(output, fieldnames=FIELDS, lineterminator="\n")
-    writer.writeheader()
-    for reviewer_id, review_path in reviews:
-        scores_by_label = _read_completed_review(review_path, reviewer_id)
-        for label in LABELS:
-            scores = scores_by_label[label]
-            computed = score_row(scores)
-            writer.writerow(
-                {
-                    "run_id": blind_map[label],
-                    "reviewer": reviewer_id,
-                    **dict(zip(SCORE_FIELDS, scores, strict=True)),
-                    "total": computed["total"],
-                    "pass": str(computed["pass"]).lower(),
-                }
-            )
-    return output.getvalue().encode("utf-8")
+    return canonical_score_csv_bytes(
+        blind_map,
+        [
+            (reviewer_id, _require_safe_regular_file(review_path, f"review for {reviewer_id}"))
+            for reviewer_id, review_path in reviews
+        ],
+    )
 
 
 def _prepare_output_parent(output_path: Path) -> None:

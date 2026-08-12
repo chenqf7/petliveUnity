@@ -59,6 +59,74 @@ def test_load_contract_schema_returns_canonical_schema() -> None:
     assert schema["type"] == "object"
 
 
+def test_gate1_contract_rejects_pass_phase_with_below_threshold_result() -> None:
+    schema = contracts.load_contract_schema("gate1-review-evidence.schema.json")
+    manifest = {
+        "schema_version": "1.0",
+        "review_session_id": "review-1",
+        "phase_status": "gate1_passed_provenance_unverified",
+        "created_at_utc": "2026-08-12T01:00:00Z",
+        "engineering_evidence": {
+            "session_id": "engineering-1",
+            "commit": "a" * 40,
+            "manifest_sha256": "b" * 64,
+        },
+        "review_inputs": [
+            {
+                "reviewer_id_digest": str(index) * 64,
+                "path": f"reviews/review-{index}.csv",
+                "bytes": 10,
+                "sha256": "c" * 64,
+            }
+            for index in range(1, 4)
+        ],
+        "canonical_scores": {
+            "path": "identity-scores.csv",
+            "kind": "canonical_scores",
+            "bytes": 100,
+            "sha256": "d" * 64,
+        },
+        "final_verifier": {
+            "argv": ["python", "scripts/verify_identity_bakeoff.py"],
+            "started_at_utc": "2026-08-12T01:00:00Z",
+            "ended_at_utc": "2026-08-12T01:00:01Z",
+            "exit_code": 1,
+            "runs": 5,
+            "reviewers": 3,
+            "rows": 15,
+            "passes": 11,
+            "source_sha256": "e" * 64,
+        },
+        "artifacts": [
+            *[
+                {
+                    "path": f"reviews/review-{index}.csv",
+                    "kind": "raw_review",
+                    "bytes": 10,
+                    "sha256": "c" * 64,
+                }
+                for index in range(1, 4)
+            ],
+            {
+                "path": "identity-scores.csv",
+                "kind": "canonical_scores",
+                "bytes": 100,
+                "sha256": "d" * 64,
+            },
+            {
+                "path": "final-verifier.txt",
+                "kind": "final_verifier_output",
+                "bytes": 10,
+                "sha256": "f" * 64,
+            },
+        ],
+        "human_review_provenance": "unverified",
+    }
+
+    with pytest.raises(ValidationError):
+        contracts.Draft202012Validator(schema).validate(manifest)
+
+
 @pytest.mark.parametrize(
     "value",
     [float("nan"), float("inf"), float("-inf")],

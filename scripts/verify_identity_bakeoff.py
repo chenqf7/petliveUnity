@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from pet_companion.identity.artifact_evidence import verify_identity_artifacts
+# Under ``python -I`` the editable environment must not decide which package
+# implementation is verified.  Prefer the source tree adjacent to this
+# committed script (including inside the Gate 1 isolated runtime export).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from pet_companion.identity.artifact_evidence import (
+    verify_identity_artifact_bytes,
+    verify_identity_artifacts,
+)
 from pet_companion.identity.evidence import (
     EvidenceError,
     read_score_evidence,
@@ -65,6 +75,34 @@ def verify(
     )
 
 
+def verify_bundle(bundle_path: Path, scores_path: Path) -> tuple[int, int, int, int, str]:
+    try:
+        value = json.loads(bundle_path.read_bytes())
+        source = base64.b64decode(value["source"], validate=True)
+        files = {
+            name: base64.b64decode(payload, validate=True)
+            for name, payload in value["files"].items()
+        }
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise EvidenceError("anchored artifact bundle is invalid") from error
+    artifact_evidence = verify_identity_artifact_bytes(source, files)
+    score_evidence = read_score_evidence(scores_path)
+    if score_evidence.run_ids != set(artifact_evidence.run_ids):
+        raise EvidenceError("run IDs differ between bundle and scores")
+    if score_evidence.passes < 12:
+        raise GateFailure(
+            "machine-checkable identity evidence requires at least 12 passing reviews; "
+            f"found {score_evidence.passes} of {score_evidence.row_count}"
+        )
+    return (
+        len(artifact_evidence.run_ids),
+        len(score_evidence.reviewers),
+        score_evidence.row_count,
+        score_evidence.passes,
+        artifact_evidence.source_sha256,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -79,14 +117,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_ARTIFACTS_PATH,
     )
     parser.add_argument("--scores", type=Path, default=DEFAULT_SCORES_PATH)
+    parser.add_argument("--anchored-bundle", type=Path)
     args = parser.parse_args(argv)
 
     try:
-        run_count, reviewer_count, row_count, passes, source_sha256 = verify(
-            args.source,
-            args.artifacts,
-            args.scores,
-        )
+        if args.anchored_bundle is None:
+            run_count, reviewer_count, row_count, passes, source_sha256 = verify(
+                args.source, args.artifacts, args.scores
+            )
+        else:
+            run_count, reviewer_count, row_count, passes, source_sha256 = verify_bundle(
+                args.anchored_bundle, args.scores
+            )
     except GateFailure as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

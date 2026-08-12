@@ -314,4 +314,67 @@ def verify_identity_artifacts(
     )
 
 
-__all__ = ["ArtifactEvidence", "verify_identity_artifacts"]
+def verify_identity_artifact_bytes(
+    source_bytes: bytes,
+    run_files: dict[str, bytes],
+    *,
+    expected_runs: int = 5,
+) -> ArtifactEvidence:
+    """Verify an fd-anchored artifact snapshot without reopening paths."""
+
+    run_ids = tuple(sorted({path.split("/", 1)[0] for path in run_files}))
+    if len(run_ids) != expected_runs or any("/" not in path for path in run_files):
+        raise EvidenceError(f"identity bake-off requires exactly {expected_runs} artifact runs")
+    source_hashes: set[str] = set()
+    for run_id in run_ids:
+        expected_names = {"manifest.json", *(f"{name}.png" for name in VIEW_NAMES)}
+        selected = {
+            path.removeprefix(f"{run_id}/"): payload
+            for path, payload in run_files.items()
+            if path.startswith(f"{run_id}/")
+        }
+        if set(selected) != expected_names:
+            raise EvidenceError(f"run {run_id}: artifact inventory is not exact")
+        try:
+            manifest = json.loads(
+                selected["manifest.json"],
+                object_pairs_hook=_strict_object,
+                parse_constant=_reject_constant,
+            )
+        except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
+            raise EvidenceError(f"run {run_id}: manifest.json is invalid") from error
+        if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS:
+            raise EvidenceError(f"run {run_id}: manifest fields are invalid")
+        if manifest.get("schema_version") != "1.0" or manifest.get("mime_type") != "image/png":
+            raise EvidenceError(f"run {run_id}: manifest version or MIME type is invalid")
+        source_hashes.add(_require_sha256(manifest.get("source_sha256"), run_id, "source_sha256"))
+        _require_sha256(manifest.get("sheet_sha256"), run_id, "sheet_sha256")
+        views = manifest.get("views")
+        if not isinstance(views, list) or len(views) != len(VIEW_NAMES):
+            raise EvidenceError(f"run {run_id}: views are invalid")
+        for name, view in zip(VIEW_NAMES, views, strict=True):
+            if not isinstance(view, dict) or set(view) != VIEW_FIELDS:
+                raise EvidenceError(f"run {run_id}: {name} view is invalid")
+            file_name = f"{name}.png"
+            payload = selected[file_name]
+            if view.get("name") != name or view.get("file") != file_name:
+                raise EvidenceError(f"run {run_id}: {name} view reference is invalid")
+            if hashlib.sha256(payload).hexdigest() != _require_sha256(
+                view.get("sha256"), run_id, f"{file_name} sha256"
+            ):
+                raise EvidenceError(f"run {run_id}: {file_name} sha256 does not match manifest")
+            if _read_png_size(payload, f"run {run_id}: {file_name}") != (
+                view.get("width"),
+                view.get("height"),
+            ):
+                raise EvidenceError(f"run {run_id}: {file_name} dimensions do not match manifest")
+    if len(source_hashes) != 1:
+        raise EvidenceError("all artifact runs must use the same source_sha256")
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    _read_png_size(source_bytes, "source fixture")
+    if source_sha256 != next(iter(source_hashes)):
+        raise EvidenceError("source fixture sha256 does not match manifest source_sha256")
+    return ArtifactEvidence(run_ids, source_sha256, len(run_ids) * len(VIEW_NAMES))
+
+
+__all__ = ["ArtifactEvidence", "verify_identity_artifact_bytes", "verify_identity_artifacts"]

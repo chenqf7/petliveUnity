@@ -1,0 +1,898 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import importlib.util
+import json
+import os
+import py_compile
+import shutil
+import stat
+import subprocess
+import sys
+from io import BytesIO
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from PIL import Image
+
+from pet_companion.identity.evidence import SCORE_FIELDS, EvidenceError
+from pet_companion.validation import gate1_review
+from pet_companion.validation.p0_evidence import RepositoryState
+
+REPOSITORY = Path(__file__).parents[1].resolve()
+BLIND_FIELDS = ("blind_id", *SCORE_FIELDS)
+
+
+def _script(name: str) -> ModuleType:
+    path = REPOSITORY / "scripts" / f"{name}.py"
+    if not path.is_file():
+        pytest.fail(f"scripts/{name}.py does not exist", pytrace=False)
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _png_bytes() -> bytes:
+    with Image.new("RGB", (3, 2), color=(20, 30, 40)) as image:
+        output = BytesIO()
+        image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _write_engineering_session(root: Path, commit: str) -> Path:
+    session = root / "engineering-session"
+    packet = session / "identity/review-packet"
+    runs = session / "identity/runs"
+    packet.mkdir(parents=True)
+    source = _png_bytes()
+    (session / "identity/source.png").write_bytes(source)
+    source_digest = hashlib.sha256(source).hexdigest()
+    run_ids = tuple(f"run-{number}" for number in range(1, 6))
+    for run_id in run_ids:
+        run = runs / run_id
+        run.mkdir(parents=True)
+        views: list[dict[str, object]] = []
+        for view in ("front", "three_quarter", "side"):
+            payload = _png_bytes()
+            (run / f"{view}.png").write_bytes(payload)
+            views.append(
+                {
+                    "name": view,
+                    "file": f"{view}.png",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "width": 3,
+                    "height": 2,
+                }
+            )
+        (run / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "source_sha256": source_digest,
+                    "sheet_sha256": hashlib.sha256(run_id.encode()).hexdigest(),
+                    "mime_type": "image/png",
+                    "views": views,
+                }
+            ),
+            encoding="utf-8",
+        )
+    (packet / "blind-map.json").write_text(
+        json.dumps(dict(zip("ABCDE", run_ids, strict=True))), encoding="utf-8"
+    )
+    template = (
+        ",".join(BLIND_FIELDS)
+        + "\n"
+        + "".join(f"{label}{',' * len(SCORE_FIELDS)}\n" for label in "ABCDE")
+    )
+    for number in range(1, 4):
+        (packet / f"reviewer-{number}.csv").write_text(template, encoding="utf-8")
+    (session / "manifest.json").write_text(
+        json.dumps(
+            {
+                "session_id": session.name,
+                "repository": {"commit": commit},
+                "identity": {
+                    "source_artifact": "identity/source.png",
+                    "runs_root": "identity/runs",
+                },
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for directory, _children, files in os.walk(session, topdown=False):
+        for name in files:
+            os.chmod(Path(directory) / name, 0o400)
+        os.chmod(directory, 0o500)
+    return session
+
+
+def _write_reviews(root: Path, scores: tuple[int, ...]) -> list[tuple[str, Path]]:
+    reviews: list[tuple[str, Path]] = []
+    for number in range(1, 4):
+        path = root / f"completed-{number}.csv"
+        with path.open("w", encoding="utf-8", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=BLIND_FIELDS)
+            writer.writeheader()
+            for label in "ABCDE":
+                writer.writerow(
+                    {
+                        "blind_id": label,
+                        **dict(zip(SCORE_FIELDS, map(str, scores), strict=True)),
+                    }
+                )
+        reviews.append((f"stable-human-{number}", path))
+    return reviews
+
+
+def _snapshot(root: Path) -> tuple[tuple[str, int, str], ...]:
+    values: list[tuple[str, int, str]] = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_file():
+            values.append(
+                (
+                    relative,
+                    stat.S_IMODE(path.stat().st_mode),
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+        else:
+            values.append((relative + "/", stat.S_IMODE(path.stat().st_mode), ""))
+    return tuple(values)
+
+
+@pytest.fixture
+def fake_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, list[tuple[str, Path]], str]:
+    commit = "a" * 40
+    engineering = _write_engineering_session(tmp_path, commit)
+    reviews = _write_reviews(tmp_path, (2, 2, 1, 2, 1, 1))
+    monkeypatch.setattr(
+        gate1_review, "verify_completed_session", lambda _session, _repository: object()
+    )
+    monkeypatch.setattr(
+        gate1_review,
+        "repository_state",
+        lambda _repository: RepositoryState(commit=commit, dirty=False),
+    )
+    monkeypatch.setattr(gate1_review, "_verify_runtime_sources", lambda _repository, _commit: None)
+    return engineering, reviews, commit
+
+
+def test_runner_seals_pass_without_mutating_engineering_or_leaking_raw_ids(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+) -> None:
+    engineering, reviews, commit = fake_context
+    private = tmp_path / "private"
+    private.mkdir()
+    output = private / "gate1-review"
+    before = _snapshot(engineering)
+
+    assert gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY) == output
+
+    assert _snapshot(engineering) == before
+    assert stat.S_IMODE(output.stat().st_mode) == 0o500
+    manifest = json.loads((output / "manifest.json").read_bytes())
+    assert manifest["phase_status"] == "gate1_passed_provenance_unverified"
+    assert manifest["engineering_evidence"] == {
+        "session_id": engineering.name,
+        "commit": commit,
+        "manifest_sha256": hashlib.sha256((engineering / "manifest.json").read_bytes()).hexdigest(),
+    }
+    assert len(manifest["review_inputs"]) == 3
+    assert len(manifest["artifacts"]) == 5
+    serialized = json.dumps(manifest)
+    assert all(reviewer not in serialized for reviewer, _path in reviews)
+    canonical = (output / "identity-scores.csv").read_text(encoding="utf-8")
+    assert all(reviewer not in canonical for reviewer, _path in reviews)
+    assert all(
+        hashlib.sha256(reviewer.encode()).hexdigest() in canonical for reviewer, _ in reviews
+    )
+    assert gate1_review.verify_gate1_session(output, engineering, REPOSITORY) == "passed"
+
+
+def test_runner_seals_below_threshold_and_independent_cli_returns_one(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    _write_reviews(tmp_path, (0, 0, 0, 0, 0, 0))
+    output = tmp_path / "gate1-failed"
+
+    assert gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY) == output
+    assert json.loads((output / "manifest.json").read_bytes())["final_verifier"]["exit_code"] == 1
+    verifier = _script("verify_gate1_review")
+    assert (
+        verifier.main(
+            [
+                "--session",
+                str(output),
+                "--engineering-session",
+                str(engineering),
+                "--repository",
+                str(REPOSITORY),
+            ]
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert (
+        captured.out
+        == "gate1_machine_evidence=failed human_review_provenance=unverified product_gate=no_go\n"
+    )
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("target", ["raw", "canonical", "verifier", "engineering"])
+def test_independent_verifier_rejects_every_hashed_tamper(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    target: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    paths = {
+        "raw": output / "reviews/review-1.csv",
+        "canonical": output / "identity-scores.csv",
+        "verifier": output / "final-verifier.txt",
+        "engineering": engineering / "manifest.json",
+    }
+    path = paths[target]
+    os.chmod(path, 0o600)
+    path.write_bytes(path.read_bytes() + b"tamper")
+
+    with pytest.raises(EvidenceError):
+        gate1_review.verify_gate1_session(output, engineering, REPOSITORY)
+
+
+def test_runner_rejects_wrong_count_existing_and_nested_outputs_without_publish(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    nested_engineering = engineering / "forbidden"
+    nested_repository = REPOSITORY / ".forbidden-gate1-test"
+    try:
+        for output, supplied in (
+            (tmp_path / "too-few", reviews[:2]),
+            (existing, reviews),
+            (nested_engineering, reviews),
+            (nested_repository, reviews),
+        ):
+            with pytest.raises((EvidenceError, FileExistsError)):
+                gate1_review.run_gate1_review(engineering, output, supplied, REPOSITORY)
+            assert output == existing or not output.exists()
+    finally:
+        shutil.rmtree(nested_repository, ignore_errors=True)
+
+
+def test_runner_failure_does_not_publish_completed_sidecar(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def reject(_session: Path, _repository: Path) -> object:
+        raise EvidenceError("untrusted engineering")
+
+    monkeypatch.setattr(gate1_review, "verify_completed_session", reject)
+    with pytest.raises(EvidenceError, match="untrusted engineering"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+
+    assert not output.exists()
+    assert not list(tmp_path.glob(".gate1-staging-*"))
+
+
+def test_run_cli_requires_exact_reviews_and_maps_integrity_failure_to_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runner = _script("run_gate1_review")
+    monkeypatch.setattr(
+        runner,
+        "run_gate1_review",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(EvidenceError("no")),
+    )
+    assert (
+        runner.main(
+            [
+                "--engineering-session",
+                str(tmp_path / "engineering"),
+                "--output-dir",
+                str(tmp_path / "output"),
+                "--review",
+                f"one={tmp_path / 'one.csv'}",
+                "--review",
+                f"two={tmp_path / 'two.csv'}",
+                "--review",
+                f"three={tmp_path / 'three.csv'}",
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+
+
+def test_sidecar_verifier_treats_structural_failure_as_exit_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    verifier = _script("verify_gate1_review")
+    monkeypatch.setattr(
+        verifier, "verify_gate1_session", lambda *_args: (_ for _ in ()).throw(EvidenceError("bad"))
+    )
+    assert (
+        verifier.main(
+            [
+                "--session",
+                str(tmp_path / "session"),
+                "--engineering-session",
+                str(tmp_path / "engineering"),
+                "--repository",
+                str(REPOSITORY),
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert (
+        captured.err
+        == "gate1_machine_evidence=untrusted human_review_provenance=unverified product_gate=no_go\n"
+    )
+
+
+def test_repository_subdirectory_cannot_hide_output_inside_actual_worktree(
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    repository_subdirectory = REPOSITORY / "src"
+    forbidden = REPOSITORY / ".gate1-must-not-be-created"
+
+    with pytest.raises(EvidenceError, match="external"):
+        gate1_review.run_gate1_review(
+            engineering,
+            forbidden,
+            reviews,
+            repository_subdirectory,
+        )
+
+    assert not forbidden.exists()
+
+
+def test_output_parent_must_already_exist_and_symlink_parent_never_writes_target(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    missing_parent_output = tmp_path / "missing" / "gate1"
+    link = tmp_path / "linked-parent"
+    link.symlink_to(engineering, target_is_directory=True)
+    before = _snapshot(engineering)
+
+    with pytest.raises(EvidenceError):
+        gate1_review.run_gate1_review(engineering, missing_parent_output, reviews, REPOSITORY)
+    with pytest.raises(EvidenceError):
+        gate1_review.run_gate1_review(engineering, link / "gate1", reviews, REPOSITORY)
+
+    assert not missing_parent_output.parent.exists()
+    assert _snapshot(engineering) == before
+
+
+def test_independent_verifier_rejects_reviews_directory_mode_change(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    os.chmod(output / "reviews", 0o700)
+
+    with pytest.raises(EvidenceError, match="directory permissions"):
+        gate1_review.verify_gate1_session(output, engineering, REPOSITORY)
+
+
+def test_tampered_engineering_review_template_is_rejected_before_output_creation(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    template = engineering / "identity/review-packet/reviewer-1.csv"
+    os.chmod(template, 0o600)
+    template.write_bytes(template.read_bytes() + b"tamper")
+    output = tmp_path / "gate1"
+
+    def reject_tampered(session: Path, _repository: Path) -> object:
+        if (session / "identity/review-packet/reviewer-1.csv").read_bytes().endswith(b"tamper"):
+            raise EvidenceError("review template changed")
+        return object()
+
+    monkeypatch.setattr(gate1_review, "verify_completed_session", reject_tampered)
+    with pytest.raises(EvidenceError, match="review template changed"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_code", "expected_stream"),
+    [
+        (
+            "passed",
+            0,
+            "gate1_machine_evidence=passed human_review_provenance=unverified product_gate=no_go\n",
+        ),
+        (
+            "failed",
+            1,
+            "gate1_machine_evidence=failed human_review_provenance=unverified product_gate=no_go\n",
+        ),
+    ],
+)
+def test_verify_cli_real_matrix_for_valid_outcomes(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    expected_code: int,
+    expected_stream: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    if outcome == "failed":
+        _write_reviews(tmp_path, (0, 0, 0, 0, 0, 0))
+    review_session = tmp_path / f"gate1-{outcome}"
+    gate1_review.run_gate1_review(engineering, review_session, reviews, REPOSITORY)
+    verifier = _script("verify_gate1_review")
+
+    assert (
+        verifier.main(
+            [
+                "--session",
+                str(review_session),
+                "--engineering-session",
+                str(engineering),
+                "--repository",
+                str(REPOSITORY / "src"),
+            ]
+        )
+        == expected_code
+    )
+    captured = capsys.readouterr()
+    assert captured.out == expected_stream
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("outcome", ["passed", "failed"])
+def test_runner_cli_returns_zero_for_both_sealed_outcomes(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+) -> None:
+    engineering, _reviews, _commit = fake_context
+    if outcome == "failed":
+        _write_reviews(tmp_path, (0, 0, 0, 0, 0, 0))
+    runner = _script("run_gate1_review")
+    output = tmp_path / f"review-{outcome}"
+    argv = [
+        "--engineering-session",
+        str(engineering),
+        "--output-dir",
+        str(output),
+        *[
+            argument
+            for number in range(1, 4)
+            for argument in (
+                "--review",
+                f"stable-human-{number}={tmp_path / f'completed-{number}.csv'}",
+            )
+        ],
+    ]
+
+    assert runner.main(argv) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (
+        f"gate1_sidecar=sealed session={output.name} "
+        "human_review_provenance=unverified product_gate=no_go\n"
+    )
+    assert captured.err == ""
+
+
+def test_verify_cli_returns_two_for_actual_tamper(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    engineering, reviews, _commit = fake_context
+    review_session = tmp_path / "gate1-tampered"
+    gate1_review.run_gate1_review(engineering, review_session, reviews, REPOSITORY)
+    canonical = review_session / "identity-scores.csv"
+    os.chmod(canonical, 0o600)
+    canonical.write_bytes(canonical.read_bytes() + b"tamper")
+    verifier = _script("verify_gate1_review")
+
+    assert (
+        verifier.main(
+            [
+                "--session",
+                str(review_session),
+                "--engineering-session",
+                str(engineering),
+                "--repository",
+                str(REPOSITORY / "src"),
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "gate1_machine_evidence=untrusted human_review_provenance=unverified product_gate=no_go\n"
+    )
+
+
+@pytest.mark.parametrize("root_name", ["engineering", "review"])
+def test_verifier_rejects_root_rebind_even_when_original_bytes_are_restored(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    root_name: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    review_session = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, review_session, reviews, REPOSITORY)
+    fired = False
+
+    def replace_root(kind: str, anchor: gate1_review._DirectoryAnchor) -> None:
+        nonlocal fired
+        if kind != root_name or fired:
+            return
+        fired = True
+        anchor.inode += 1
+
+    monkeypatch.setattr(gate1_review, "_POST_ROOT_ANCHOR_HOOK", replace_root, raising=False)
+    with pytest.raises(EvidenceError, match="binding|changed"):
+        gate1_review.verify_gate1_session(review_session, engineering, REPOSITORY)
+    assert fired
+
+
+def test_gate1_runs_actual_final_verifier_with_isolated_python_and_ignores_pyc(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    verifier_calls: list[list[str]] = []
+    original_run = gate1_review.subprocess.run
+
+    def record_python(argv: list[str], **kwargs: object) -> object:
+        if argv and Path(argv[0]).name.startswith("python"):
+            verifier_calls.append(argv)
+        return original_run(argv, **kwargs)
+
+    monkeypatch.setattr(gate1_review.subprocess, "run", record_python)
+    cache = REPOSITORY / "scripts/__pycache__"
+    cache.mkdir(exist_ok=True)
+    malicious = cache / "finalize_identity_reviews.cpython-312.pyc"
+    previous = malicious.read_bytes() if malicious.exists() else None
+    malicious.write_bytes(b"malicious ignored bytecode")
+    before = malicious.read_bytes()
+    try:
+        gate1_review.run_gate1_review(engineering, tmp_path / "gate1", reviews, REPOSITORY)
+        assert len(verifier_calls) >= 1
+        assert all(
+            call[1:4] == ["-I", "-B", str(REPOSITORY / "scripts/verify_identity_bakeoff.py")]
+            and "--anchored-bundle" in call
+            for call in verifier_calls
+        )
+        assert malicious.read_bytes() == before
+    finally:
+        if previous is None:
+            malicious.unlink(missing_ok=True)
+        else:
+            malicious.write_bytes(previous)
+
+
+def test_failure_retains_neutral_staging_when_unknown_entry_appears(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def inject_unknown(staging: Path) -> None:
+        (staging / "unknown-owner-file").write_text("must survive", encoding="utf-8")
+        raise EvidenceError("injected after staging creation")
+
+    monkeypatch.setattr(gate1_review, "_POST_STAGING_CREATE_HOOK", inject_unknown, raising=False)
+
+    with pytest.raises(EvidenceError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+
+    assert output.is_dir()
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert (output / "unknown-owner-file").read_text(encoding="utf-8") == "must survive"
+    assert not (output / "manifest.json").exists()
+
+
+def test_failure_after_manifest_write_retains_entire_neutral_staging_without_cleanup(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+
+    def reject(_staging: Path) -> None:
+        raise EvidenceError("injected after manifest")
+
+    monkeypatch.setattr(gate1_review, "_POST_MANIFEST_WRITE_HOOK", reject, raising=False)
+    with pytest.raises(EvidenceError, match="injected after manifest"):
+        gate1_review.run_gate1_review(engineering, tmp_path / "gate1", reviews, REPOSITORY)
+
+    retained = tmp_path / "gate1"
+    assert retained.is_dir()
+    assert stat.S_IMODE(retained.stat().st_mode) == 0o700
+    assert not (retained / "manifest.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "relative"),
+    [("engineering", Path(".")), ("engineering", Path("identity")), ("review", Path("reviews"))],
+)
+def test_verifier_rejects_real_directory_rebind_with_identical_bytes(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    relative: Path,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    review_session = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, review_session, reviews, REPOSITORY)
+    selected_root = engineering if kind == "engineering" else review_session
+    selected = selected_root if relative == Path(".") else selected_root / relative
+    backup = selected.with_name(f"{selected.name}.anchored-backup")
+    original_parent_mode = stat.S_IMODE(selected.parent.stat().st_mode)
+    fired = False
+    rebound = False
+    hook_error = ""
+
+    def replace(captured_kind: str, _ledger: gate1_review._TreeLedger) -> None:
+        nonlocal fired, rebound, hook_error
+        if captured_kind != kind or fired:
+            return
+        fired = True
+        step = "chmod-parent"
+        try:
+            os.chmod(selected.parent, 0o700)
+            os.chmod(selected, 0o700)
+            step = "rename"
+            selected.rename(backup)
+            step = "mkdir-root"
+            selected.mkdir(mode=0o700)
+            step = "walk-copy"
+            for current, directories, files in os.walk(backup):
+                relative_root = Path(current).relative_to(backup)
+                target_root = selected / relative_root
+                target_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                for name in directories:
+                    (target_root / name).mkdir(mode=0o700, exist_ok=True)
+                for name in files:
+                    (target_root / name).write_bytes((Path(current) / name).read_bytes())
+            os.chmod(selected.parent, original_parent_mode)
+            rebound = True
+        except OSError as error:
+            hook_error = f"{step}: {error!r}"
+            raise
+
+    monkeypatch.setattr(gate1_review, "_POST_LEDGER_CAPTURE_HOOK", replace, raising=False)
+    verifier = _script("verify_gate1_review")
+    try:
+        assert (
+            verifier.main(
+                [
+                    "--session",
+                    str(review_session),
+                    "--engineering-session",
+                    str(engineering),
+                    "--repository",
+                    str(REPOSITORY),
+                ]
+            )
+            == 2
+        )
+        assert fired
+        assert rebound, hook_error
+    finally:
+        if rebound:
+            os.chmod(selected.parent, 0o700)
+            for current, directories, files in os.walk(selected, topdown=False):
+                for name in files:
+                    os.chmod(Path(current) / name, 0o600)
+                for name in directories:
+                    os.chmod(Path(current) / name, 0o700)
+                os.chmod(current, 0o700)
+            shutil.rmtree(selected)
+            backup.rename(selected)
+            os.chmod(selected.parent, original_parent_mode)
+
+
+def test_public_cli_ignores_valid_unchecked_hash_pyc_at_startup(tmp_path: Path) -> None:
+    repository = tmp_path / "runtime-repository"
+    worker = repository / "scripts/verify_gate1_review.py"
+    package = repository / "src/pet_companion/validation"
+    contracts = repository / "contracts"
+    worker.parent.mkdir(parents=True)
+    package.mkdir(parents=True)
+    contracts.mkdir()
+    (repository / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    worker.write_text(
+        """from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from pet_companion.validation.gate1_review import VALUE
+raise SystemExit(0 if '--isolated-worker' in sys.argv and VALUE == 'clean' else 2)
+""",
+        encoding="utf-8",
+    )
+    (repository / "src/pet_companion/__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    source = package / "gate1_review.py"
+    source.write_text("VALUE = 'clean'\n", encoding="utf-8")
+    (contracts / "placeholder.json").write_text("{}\n", encoding="utf-8")
+    environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    subprocess.run(["git", "init", "-q", str(repository)], check=True, env=environment)
+    subprocess.run(["git", "-C", str(repository), "add", "."], check=True, env=environment)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "-c",
+            "user.name=Gate Test",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "-qm",
+            "runtime",
+        ],
+        check=True,
+        env=environment,
+    )
+    marker = tmp_path / "malicious-marker"
+    malicious_source = tmp_path / "malicious.py"
+    malicious_source.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\nVALUE='evil'\n",
+        encoding="utf-8",
+    )
+    cache = package / "__pycache__"
+    cache.mkdir()
+    py_compile.compile(
+        str(malicious_source),
+        cfile=str(cache / f"gate1_review.{sys.implementation.cache_tag}.pyc"),
+        dfile=str(source),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    before = _snapshot(repository)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPOSITORY / "scripts/verify_gate1_review.py"),
+            "--session",
+            str(tmp_path / "session"),
+            "--engineering-session",
+            str(tmp_path / "engineering"),
+            "--repository",
+            str(repository),
+        ],
+        cwd=repository,
+        env=environment,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert not marker.exists()
+    assert _snapshot(repository) == before
+
+
+def test_public_cli_rejects_direct_isolated_worker_bypass(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    verifier = _script("verify_gate1_review")
+    assert (
+        verifier._public_main(
+            [
+                "--isolated-worker",
+                "--session",
+                "/untrusted/session",
+                "--engineering-session",
+                "/untrusted/engineering",
+                "--repository",
+                str(REPOSITORY),
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == verifier.UNTRUSTED + "\n"
+
+
+def test_direct_worker_rejects_before_valid_malicious_pyc_can_execute(tmp_path: Path) -> None:
+    marker = tmp_path / "direct-worker-marker"
+    malicious_source = tmp_path / "direct-malicious.py"
+    malicious_source.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+    cache = REPOSITORY / "src/pet_companion/validation/__pycache__"
+    cache.mkdir(exist_ok=True)
+    malicious = cache / f"gate1_review.{sys.implementation.cache_tag}.pyc"
+    previous = malicious.read_bytes() if malicious.exists() else None
+    py_compile.compile(
+        str(malicious_source),
+        cfile=str(malicious),
+        dfile=str(REPOSITORY / "src/pet_companion/validation/gate1_review.py"),
+        doraise=True,
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+    )
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(REPOSITORY / "scripts/verify_gate1_review.py"),
+                "--isolated-worker",
+                "--session",
+                "/untrusted/session",
+                "--engineering-session",
+                "/untrusted/engineering",
+                "--repository",
+                str(REPOSITORY),
+            ],
+            cwd=REPOSITORY,
+            check=False,
+        )
+        assert result.returncode == 2
+        assert not marker.exists()
+    finally:
+        if previous is None:
+            malicious.unlink(missing_ok=True)
+        else:
+            malicious.write_bytes(previous)
+
+
+def test_post_publish_close_failure_does_not_turn_success_into_failure(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    original_close = gate1_review._DirectoryAnchor.close
+
+    def fail_staging_close(anchor: gate1_review._DirectoryAnchor) -> None:
+        original_close(anchor)
+        if "-staging-" in anchor.path.name:
+            raise OSError("injected post-publish close failure")
+
+    monkeypatch.setattr(gate1_review._DirectoryAnchor, "close", fail_staging_close)
+    output = tmp_path / "gate1"
+    assert gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY) == output
+    assert (output / "manifest.json").is_file()

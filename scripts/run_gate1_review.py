@@ -1,0 +1,273 @@
+"""Seal three completed blind reviews in a private Gate 1 sidecar.
+
+The executable entry point deliberately imports only the standard library until
+it has exported a clean, committed copy of the runtime.  Project imports happen
+only in the isolated worker process.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
+
+# Test seams remain inert during public startup; the isolated worker replaces
+# them with imports from its verified runtime snapshot.
+run_gate1_review = None
+parse_review_assignment = None
+EvidenceError = RuntimeError
+
+
+def _parser(*, worker: bool) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Seal private Gate 1 review evidence")
+    parser.add_argument("--engineering-session", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--review", action="append", required=True)
+    if worker:
+        parser.add_argument("--repository", type=Path, required=True)
+        parser.add_argument("--runtime-commit")
+    return parser
+
+
+def _git_environment() -> dict[str, str]:
+    allowed = ("PATH", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+    environment = {key: os.environ[key] for key in allowed if key in os.environ}
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return environment
+
+
+def _git(repository: Path, *arguments: str, text: bool = True) -> str | bytes:
+    result = subprocess.run(
+        ["git", "-C", os.fspath(repository), *arguments],
+        check=True,
+        capture_output=True,
+        text=text,
+        timeout=30,
+        env=_git_environment(),
+    )
+    return result.stdout
+
+
+def _clean_repository(candidate: Path) -> tuple[Path, str]:
+    root = Path(str(_git(candidate, "rev-parse", "--show-toplevel")).strip()).resolve(strict=True)
+    before = str(_git(root, "rev-parse", "HEAD")).strip()
+    if _git(root, "status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError("repository is dirty")
+    after = str(_git(root, "rev-parse", "HEAD")).strip()
+    if before != after or len(after) != 40:
+        raise RuntimeError("repository changed")
+    return root, after
+
+
+def _export_runtime(repository: Path, commit: str, destination: Path) -> None:
+    archive = _git(
+        repository,
+        "archive",
+        "--format=tar",
+        commit,
+        "--",
+        "scripts",
+        "src/pet_companion",
+        "contracts",
+        text=False,
+    )
+    assert isinstance(archive, bytes)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
+        members = source.getmembers()
+        for member in members:
+            path = PurePosixPath(member.name)
+            if (
+                path.is_absolute()
+                or any(part in {"", ".", ".."} for part in path.parts)
+                or not path.parts
+                or path.parts[0] not in {"scripts", "src", "contracts"}
+                or not (member.isdir() or member.isreg())
+            ):
+                raise RuntimeError("unsafe committed runtime archive")
+            target = destination.joinpath(*path.parts)
+            if member.isdir():
+                target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            extracted = source.extractfile(member)
+            if extracted is None:
+                raise RuntimeError("missing committed runtime member")
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(descriptor, "wb", closefd=False) as output:
+                    shutil.copyfileobj(extracted, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+            finally:
+                os.close(descriptor)
+    for current, directories, files in os.walk(destination, topdown=False):
+        if any(name == "__pycache__" or name.endswith(".pyc") for name in (*directories, *files)):
+            raise RuntimeError("committed runtime contains bytecode")
+        os.chmod(current, 0o700)
+
+
+def _validate_isolated_runtime(runtime: Path, repository: Path, commit: str) -> None:
+    root, current = _clean_repository(repository)
+    if current != commit or Path.cwd().resolve(strict=True) != runtime:
+        raise RuntimeError("isolated runtime binding is invalid")
+    archive = _git(
+        root,
+        "archive",
+        "--format=tar",
+        commit,
+        "--",
+        "scripts",
+        "src/pet_companion",
+        "contracts",
+        text=False,
+    )
+    assert isinstance(archive, bytes)
+    expected: dict[str, bytes | None] = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as source:
+        for member in source.getmembers():
+            if not (member.isdir() or member.isreg()):
+                raise RuntimeError("isolated runtime archive is unsafe")
+            if member.isdir():
+                expected[member.name.rstrip("/")] = None
+            else:
+                extracted = source.extractfile(member)
+                if extracted is None:
+                    raise RuntimeError("isolated runtime member is missing")
+                expected[member.name] = extracted.read()
+    actual: set[str] = set()
+    for current_path, directories, files in os.walk(runtime):
+        current_directory = Path(current_path)
+        if os.stat(current_directory).st_mode & 0o777 != 0o700:
+            raise RuntimeError("isolated runtime directory permissions are invalid")
+        for name in directories:
+            actual.add((current_directory / name).relative_to(runtime).as_posix())
+        for name in files:
+            target = current_directory / name
+            relative = target.relative_to(runtime).as_posix()
+            if target.stat().st_mode & 0o777 != 0o600 or target.read_bytes() != expected.get(
+                relative
+            ):
+                raise RuntimeError("isolated runtime file differs from clean commit")
+            actual.add(relative)
+    if actual != set(expected):
+        raise RuntimeError("isolated runtime inventory differs from clean commit")
+
+
+def _isolated_argv(args: argparse.Namespace, repository: Path) -> list[str]:
+    values = [
+        sys.executable,
+        "-I",
+        "-B",
+        "scripts/run_gate1_review.py",
+        "--isolated-worker",
+        "--repository",
+        os.fspath(repository),
+        "--runtime-commit",
+        args.runtime_commit,
+        "--engineering-session",
+        os.path.abspath(args.engineering_session),
+        "--output-dir",
+        os.path.abspath(args.output_dir),
+    ]
+    for review in args.review:
+        reviewer, separator, raw_path = review.partition("=")
+        if not separator or not reviewer or not raw_path:
+            raise ValueError("reviews must use REVIEWER_ID=CSV_PATH")
+        values.extend(("--review", f"{reviewer}={os.path.abspath(raw_path)}"))
+    return values
+
+
+def _public_main(argv: Sequence[str] | None = None) -> int:
+    outer = argparse.ArgumentParser(add_help=False)
+    outer.add_argument("--isolated-worker", action="store_true")
+    known, remaining = outer.parse_known_args(argv)
+    if known.isolated_worker:
+        return _worker_main(remaining, enforce_runtime=True)
+    args = _parser(worker=False).parse_args(remaining)
+    try:
+        repository, commit = _clean_repository(Path.cwd())
+        with tempfile.TemporaryDirectory(prefix="gate1-runtime-") as temporary:
+            runtime = Path(temporary)
+            os.chmod(runtime, 0o700)
+            _export_runtime(repository, commit, runtime)
+            args.runtime_commit = commit
+            result = subprocess.run(
+                _isolated_argv(args, repository),
+                cwd=runtime,
+                env=_git_environment(),
+                check=False,
+            )
+            return result.returncode
+    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
+        print(
+            "gate1_sidecar=untrusted human_review_provenance=unverified product_gate=no_go",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def _worker_main(argv: Sequence[str] | None = None, *, enforce_runtime: bool = False) -> int:
+    runtime = Path(__file__).resolve().parents[1]
+    args = _parser(worker="--repository" in (argv or ())).parse_args(argv)
+    repository = args.repository if hasattr(args, "repository") else Path.cwd()
+    if enforce_runtime:
+        try:
+            if args.runtime_commit is None:
+                raise RuntimeError("isolated runtime commit is missing")
+            _validate_isolated_runtime(runtime, repository, args.runtime_commit)
+        except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError):
+            print(
+                "gate1_sidecar=untrusted human_review_provenance=unverified product_gate=no_go",
+                file=sys.stderr,
+            )
+            return 2
+    sys.path.insert(0, os.fspath(runtime / "src"))
+    global EvidenceError, parse_review_assignment, run_gate1_review
+    if run_gate1_review is None or parse_review_assignment is None:
+        from pet_companion.identity.evidence import EvidenceError as ImportedEvidenceError
+        from pet_companion.validation.gate1_review import (
+            parse_review_assignment as imported_parse,
+        )
+        from pet_companion.validation.gate1_review import run_gate1_review as imported_run
+
+        EvidenceError = ImportedEvidenceError
+        parse_review_assignment = imported_parse
+        run_gate1_review = imported_run
+    try:
+        reviews = [parse_review_assignment(value) for value in args.review]
+        output = run_gate1_review(
+            args.engineering_session,
+            args.output_dir,
+            reviews,
+            repository,
+        )
+    except (EvidenceError, FileExistsError, OSError, ValueError):
+        print(
+            "gate1_sidecar=untrusted human_review_provenance=unverified product_gate=no_go",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        f"gate1_sidecar=sealed session={output.name} "
+        "human_review_provenance=unverified product_gate=no_go"
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """In-process worker entry retained for unit-level callers."""
+
+    return _worker_main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_public_main())

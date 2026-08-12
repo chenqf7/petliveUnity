@@ -130,14 +130,8 @@ def _validate_rows(
     )
 
 
-def read_score_evidence(path: Path) -> ScoreEvidence:
-    """Read and validate a score CSV from exactly one byte snapshot."""
-
-    try:
-        score_bytes = path.read_bytes()
-    except OSError as error:
-        raise EvidenceError(f"cannot read scores file {path}: {error}") from error
-
+def read_score_evidence_bytes(score_bytes: bytes) -> ScoreEvidence:
+    """Validate one immutable score CSV byte snapshot."""
     try:
         score_text = score_bytes.decode("utf-8")
     except UnicodeError as error:
@@ -153,3 +147,13 @@ def read_score_evidence(path: Path) -> ScoreEvidence:
         raise EvidenceError(f"invalid scores CSV: {error}") from error
 
     return _validate_rows(rows)
+
+
+def read_score_evidence(path: Path) -> ScoreEvidence:
+    """Read and validate a score CSV from exactly one byte snapshot."""
+
+    try:
+        score_bytes = path.read_bytes()
+    except OSError as error:
+        raise EvidenceError(f"cannot read scores file {path}: {error}") from error
+    return read_score_evidence_bytes(score_bytes)
