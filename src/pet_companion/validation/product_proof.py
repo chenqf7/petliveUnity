@@ -977,6 +977,10 @@ def verify_product_proof_session(
     def artifact_payload(kind: str) -> bytes:
         return payloads[artifact_path(kind)]
 
+    source_payload = artifact_payload("real_cat_source") if "real_cat_source" in kind_map else None
+    if source_payload is not None:
+        _check_png(source_payload, "real-cat source")
+
     bundle_kinds = {
         "identity_manifest",
         "identity_front",
@@ -989,7 +993,7 @@ def verify_product_proof_session(
     verified_bundle = None
     if supplied_bundle_kinds:
         verified_bundle = verify_identity_artifact_bytes(
-            artifact_payload("real_cat_source") if "real_cat_source" in kind_map else None,
+            source_payload,
             {
                 f"bundle/{name}": artifact_payload(kind)
                 for name, kind in (

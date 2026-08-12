@@ -391,6 +391,26 @@ def test_source_without_bundle_is_copied_as_valid_waiting_media(
     ]
 
 
+def test_verifier_semantically_validates_orphan_real_cat_source(
+    tmp_path: Path, private_inputs: dict[str, Path]
+) -> None:
+    output = tmp_path / "source-only-proof"
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        source=private_inputs["source"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+    _replace_sealed_artifact(output, "real_cat_source", b"not-a-png")
+
+    with pytest.raises(EvidenceError, match="PNG|image|source"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+        )
+
+
 def test_bundle_without_source_is_valid_verified_waiting_media(
     tmp_path: Path, private_inputs: dict[str, Path]
 ) -> None:
