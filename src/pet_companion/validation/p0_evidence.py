@@ -1137,6 +1137,35 @@ def verify_unity_xml(
     return _verify_unity_xml_payload(payload, required)
 
 
+def _nunit_case_method_identity(case: ET.Element) -> tuple[str, str, bool]:
+    fullname = case.get("fullname")
+    if not isinstance(fullname, str) or not fullname:
+        raise EvidenceError("Unity XML test case fullname is invalid")
+    method = case.get("methodname")
+    classname = case.get("classname")
+    if method is None and classname is None:
+        final_component = fullname.rsplit(".", 1)[-1]
+        if not final_component or "(" in final_component or ")" in final_component:
+            raise EvidenceError("Unity XML legacy test case identity is invalid")
+        return final_component, fullname, False
+    if (
+        not isinstance(method, str)
+        or not method
+        or any(character in method for character in ".()")
+        or not isinstance(classname, str)
+        or not classname
+    ):
+        raise EvidenceError("Unity XML test case method metadata is invalid")
+    prefix = f"{classname}.{method}"
+    parameterized = fullname.startswith(f"{prefix}(") and fullname.endswith(")")
+    if fullname != prefix and not parameterized:
+        raise EvidenceError("Unity XML test case method metadata is inconsistent")
+    name = case.get("name")
+    if name is not None and name != fullname.removeprefix(f"{classname}."):
+        raise EvidenceError("Unity XML test case name metadata is inconsistent")
+    return method, fullname, parameterized
+
+
 def _verify_unity_xml_payload(
     payload: bytes,
     required: tuple[str, ...],
@@ -1154,14 +1183,16 @@ def _verify_unity_xml_payload(
         raise EvidenceError("Unity XML must contain a nonempty test run")
     for suite in root.iter("test-suite"):
         _validate_nunit_counts(suite, label="child test-suite")
-    final_components = [
-        full_name.rsplit(".", 1)[-1]
-        for case in cases
-        if isinstance(full_name := case.get("fullname"), str) and full_name
-    ]
+    identities = [_nunit_case_method_identity(case) for case in cases]
     for sentinel in required:
-        if final_components.count(sentinel) != 1:
-            raise EvidenceError("each required Unity sentinel must appear exactly once")
+        matches = [identity for identity in identities if identity[0] == sentinel]
+        if not matches or len({identity[1] for identity in matches}) != len(matches):
+            raise EvidenceError("each required Unity sentinel must have unique passing cases")
+        parameterized = {identity[2] for identity in matches}
+        if parameterized == {False} and len(matches) != 1:
+            raise EvidenceError("each non-parameterized Unity sentinel must appear exactly once")
+        if len(parameterized) != 1:
+            raise EvidenceError("Unity sentinel cases cannot mix parameterized and bare forms")
     if counts.total != len(cases):
         raise EvidenceError("Unity XML root count does not match descendant tests")
     return counts

@@ -1895,6 +1895,66 @@ def test_verify_unity_xml_accepts_consistent_nested_suite_counts(tmp_path: Path)
     assert counts.total == len(EDITMODE_SENTINELS)
 
 
+def test_verify_unity_xml_accepts_parameterized_nunit_sentinel_method(tmp_path: Path) -> None:
+    result = tmp_path / "editmode.xml"
+    parameterized = EDITMODE_SENTINELS[3]
+    cases = [
+        *(
+            f'<test-case fullname="PetCompanion.Tests.{name}" result="Passed" />'
+            for name in EDITMODE_SENTINELS
+            if name != parameterized
+        ),
+        *(
+            f'<test-case name="{parameterized}(&quot;{argument}&quot;)" '
+            'fullname="PetCompanion.Tests.ActionPlanValidatorTests.'
+            f'{parameterized}(&quot;{argument}&quot;)" methodname="{parameterized}" '
+            'classname="PetCompanion.Tests.ActionPlanValidatorTests" result="Passed" />'
+            for argument in ("NaN", "Infinity", "-Infinity")
+        ),
+    ]
+    total = len(cases)
+    result.write_text(
+        f'<test-run result="Passed" total="{total}" passed="{total}" failed="0" '
+        f'skipped="0" inconclusive="0">{"".join(cases)}</test-run>'
+    )
+
+    counts = verify_unity_xml(result, EDITMODE_SENTINELS)
+
+    assert counts.total == total
+
+
+@pytest.mark.parametrize("mutation", ["mismatched-class", "duplicate-parameter"])
+def test_verify_unity_xml_rejects_ambiguous_parameterized_sentinel_metadata(
+    tmp_path: Path, mutation: str
+) -> None:
+    result = tmp_path / "editmode.xml"
+    sentinel = EDITMODE_SENTINELS[0]
+    classname = "PetCompanion.Tests.ActionPlanValidatorTests"
+    fullname = f"{classname}.{sentinel}(&quot;one&quot;)"
+    if mutation == "mismatched-class":
+        fullname = f"Other.Tests.{sentinel}(&quot;one&quot;)"
+    cases = [
+        (
+            f'<test-case name="{sentinel}(&quot;one&quot;)" fullname="{fullname}" '
+            f'methodname="{sentinel}" classname="{classname}" result="Passed" />'
+        )
+    ]
+    if mutation == "duplicate-parameter":
+        cases.append(cases[0])
+    cases.extend(
+        f'<test-case fullname="PetCompanion.Tests.{name}" result="Passed" />'
+        for name in EDITMODE_SENTINELS[1:]
+    )
+    total = len(cases)
+    result.write_text(
+        f'<test-run result="Passed" total="{total}" passed="{total}" failed="0" '
+        f'skipped="0" inconclusive="0">{"".join(cases)}</test-run>'
+    )
+
+    with pytest.raises(EvidenceError, match="metadata|sentinel"):
+        verify_unity_xml(result, EDITMODE_SENTINELS)
+
+
 @pytest.mark.parametrize(
     ("mutation", "match"),
     [
