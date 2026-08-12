@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -821,6 +822,24 @@ def _expected_p0_argv(repository: Path, session: Path) -> list[list[str]]:
             "--output",
             str(session / "identity/review-packet"),
         ],
+    ]
+
+
+def test_pytest_command_has_exactly_one_quiet_flag(tmp_path: Path) -> None:
+    repository = Path(__file__).parents[1]
+    configuration = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))
+    addopts = (
+        configuration.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("addopts", "")
+    )
+    assert isinstance(addopts, str)
+    assert "-q" not in addopts.split()
+
+    runner = _load_p0_runner()
+    assert runner._command_argv(repository, tmp_path / "session")[1] == [
+        "uv",
+        "run",
+        "pytest",
+        "-q",
     ]
 
 
