@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import zipfile
 from copy import deepcopy
 from datetime import UTC, datetime
 from io import BytesIO
@@ -18,7 +19,7 @@ from PIL import Image
 
 from pet_companion.identity.artifact_evidence import verify_identity_bundle
 from pet_companion.identity.evidence import EvidenceError
-from pet_companion.validation import product_proof
+from pet_companion.validation import evidence_io, product_proof
 
 REPOSITORY = Path(__file__).parents[1].resolve()
 SENTINELS = (
@@ -48,6 +49,55 @@ def _script(name: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _fake_committed_product_cli_repository(
+    tmp_path: Path,
+    script_name: str,
+) -> Path:
+    repository = tmp_path / f"{script_name}-repository"
+    script = repository / "scripts" / f"{script_name}.py"
+    script.parent.mkdir(parents=True)
+    script.write_bytes((REPOSITORY / "scripts" / f"{script_name}.py").read_bytes())
+    files = {
+        "src/pet_companion/__init__.py": "",
+        "src/pet_companion/identity/__init__.py": "",
+        "src/pet_companion/identity/evidence.py": ("class EvidenceError(Exception):\n    pass\n"),
+        "src/pet_companion/validation/__init__.py": "",
+        "src/pet_companion/validation/product_proof.py": (
+            "from pathlib import Path\n"
+            "from pet_companion.identity.evidence import EvidenceError\n"
+            "def build_product_proof(**values):\n"
+            "    output = Path(values['output_dir'])\n"
+            "    if output.name == 'error': raise EvidenceError('bad proof')\n"
+            "    output.mkdir()\n"
+            "    return output\n"
+            "def verify_product_proof_session(session, *_args, **_kwargs):\n"
+            "    outcome = Path(session).name\n"
+            "    if outcome == 'error': raise EvidenceError('bad proof')\n"
+            "    return outcome\n"
+        ),
+        "contracts/placeholder.json": "{}\n",
+    }
+    for relative, payload in files.items():
+        target = repository / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(payload, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repository), "config", "user.email", "proof@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repository), "config", "user.name", "Product Proof Test"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(repository), "commit", "-qm", "fixture"],
+        check=True,
+    )
+    return repository
 
 
 def _png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -203,6 +253,15 @@ def _replace_sealed_artifact(output: Path, kind: str, payload: bytes) -> None:
     os.chmod(artifact_path, 0o400)
     record["bytes"] = len(payload)
     record["sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    os.chmod(manifest_path, 0o400)
+
+
+def _rewrite_manifest(output: Path, mutation: object) -> None:
+    manifest_path = output / "manifest.json"
+    os.chmod(manifest_path, 0o600)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutation(manifest)  # type: ignore[operator]
     manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     os.chmod(manifest_path, 0o400)
 
@@ -468,6 +527,45 @@ def test_verifier_semantically_validates_orphan_recording_artifacts(
     _replace_sealed_artifact(output, kind, invalid_payload)
 
     with pytest.raises(EvidenceError, match="recording|checklist"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "input_name", "component", "invalid_payload"),
+    [
+        ("authorization_record", "authorization_record", "authorization", b"not-json"),
+        (
+            "owner_review_record",
+            "owner_review_record",
+            "owner_review",
+            b'{"reviewed_at_utc":"2026-08-12T01:03:04Z"}',
+        ),
+        ("unity_playmode_xml", "playmode_xml", "unity", b"<not-test-run />"),
+    ],
+)
+def test_verifier_semantically_validates_orphan_structured_artifacts(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    kind: str,
+    input_name: str,
+    component: str,
+    invalid_payload: bytes,
+) -> None:
+    output = tmp_path / f"{kind}-only-proof"
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        output_dir=output,
+        repository_root=REPOSITORY,
+        **{input_name: private_inputs[input_name]},
+    )
+    _rewrite_manifest(output, lambda manifest: manifest.__setitem__(component, None))
+    _replace_sealed_artifact(output, kind, invalid_payload)
+
+    with pytest.raises(EvidenceError):
         product_proof.verify_product_proof_session(
             output,
             private_inputs["engineering_session"],
@@ -820,6 +918,197 @@ def test_build_preserves_reference_sessions_and_writes_manifest_last(
     assert _snapshot(private_inputs["gate1_session"]) == gate1_before
 
 
+@pytest.mark.parametrize("reference", ["engineering", "gate1"])
+def test_builder_reverifies_complete_reference_before_publication(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    reference: str,
+) -> None:
+    calls = 0
+
+    if reference == "engineering":
+
+        def verify_engineering(*_args: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise EvidenceError("engineering tree changed")
+            return object()
+
+        monkeypatch.setattr(product_proof, "verify_completed_session", verify_engineering)
+    else:
+
+        def verify_gate(*_args: object) -> str:
+            nonlocal calls
+            calls += 1
+            return "passed" if calls == 1 else "failed"
+
+        monkeypatch.setattr(product_proof, "verify_gate1_session", verify_gate)
+
+    output = tmp_path / f"{reference}-changed-proof"
+    with pytest.raises(EvidenceError, match="changed|pass|reference"):
+        product_proof.build_product_proof(
+            output_dir=output,
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+    assert calls == 2
+    assert not (output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("reference", ["engineering", "gate1"])
+def test_verifier_reverifies_complete_reference_after_product_reads(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    reference: str,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    calls = 0
+
+    if reference == "engineering":
+
+        def verify_engineering(*_args: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise EvidenceError("engineering tree changed")
+            return object()
+
+        monkeypatch.setattr(product_proof, "verify_completed_session", verify_engineering)
+    else:
+
+        def verify_gate(*_args: object) -> str:
+            nonlocal calls
+            calls += 1
+            return "passed" if calls == 1 else "failed"
+
+        monkeypatch.setattr(product_proof, "verify_gate1_session", verify_gate)
+
+    with pytest.raises(EvidenceError, match="changed|pass|reference"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+    assert calls == 2
+
+
+def test_publish_rejects_rebound_staging_and_preserves_competitor(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    competitor_marker: Path | None = None
+
+    def replace_staging(staging: Path, _output: Path) -> None:
+        nonlocal competitor_marker
+        moved = staging.with_name(staging.name + "-owned-moved")
+        staging.rename(moved)
+        staging.mkdir(mode=0o700)
+        competitor_marker = staging / "competitor.txt"
+        competitor_marker.write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(product_proof, "_PRE_PUBLISH_HOOK", replace_staging, raising=False)
+
+    with pytest.raises(EvidenceError):
+        _build_complete(tmp_path, private_inputs)
+
+    assert competitor_marker is not None
+    assert competitor_marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_failed_post_publish_rollback_preserves_replacement_output(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "private-proof"
+    competitor_marker = output / "competitor.txt"
+
+    def replace_output(_staging: Path, published: Path) -> None:
+        published.rename(tmp_path / "owned-published-moved")
+        published.mkdir(mode=0o700)
+        competitor_marker.write_text("keep", encoding="utf-8")
+        raise OSError("injected post-publish durability failure")
+
+    monkeypatch.setattr(product_proof, "_POST_PUBLISH_HOOK", replace_output, raising=False)
+
+    with pytest.raises(EvidenceError):
+        _build_complete(tmp_path, private_inputs)
+
+    assert competitor_marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_write_file_applies_timestamp_before_seal_and_final_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    original_utime = product_proof.os.utime
+    original_fchmod = product_proof.os.fchmod
+    original_fsync = product_proof.os.fsync
+
+    def record_utime(*args: object, **kwargs: object) -> None:
+        events.append("utime")
+        original_utime(*args, **kwargs)
+
+    def record_fchmod(*args: object, **kwargs: object) -> None:
+        events.append("fchmod")
+        original_fchmod(*args, **kwargs)
+
+    def record_fsync(*args: object, **kwargs: object) -> None:
+        events.append("fsync")
+        original_fsync(*args, **kwargs)
+
+    monkeypatch.setattr(product_proof.os, "utime", record_utime)
+    monkeypatch.setattr(product_proof.os, "fchmod", record_fchmod)
+    monkeypatch.setattr(product_proof.os, "fsync", record_fsync)
+
+    product_proof._write_file(tmp_path, "unity/playmode.xml", b"proof", mtime_ns=1_000_000_000)
+
+    timestamp = events.index("utime")
+    seal = events.index("fchmod", timestamp)
+    durable = events.index("fsync", seal)
+    assert timestamp < seal < durable
+
+
+def test_timestamp_durability_failure_leaves_no_completed_session(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timestamp_applied = False
+    original_utime = product_proof.os.utime
+    original_fsync = product_proof.os.fsync
+
+    def mark_utime(*args: object, **kwargs: object) -> None:
+        nonlocal timestamp_applied
+        original_utime(*args, **kwargs)
+        timestamp_applied = True
+
+    def fail_after_timestamp(*args: object, **kwargs: object) -> None:
+        if timestamp_applied:
+            raise OSError("injected file durability failure")
+        original_fsync(*args, **kwargs)
+
+    monkeypatch.setattr(product_proof.os, "utime", mark_utime)
+    monkeypatch.setattr(product_proof.os, "fsync", fail_after_timestamp)
+    output = tmp_path / "private-proof"
+
+    with pytest.raises(EvidenceError):
+        product_proof.build_product_proof(
+            output_dir=output,
+            repository_root=REPOSITORY,
+            **private_inputs,
+        )
+
+    assert not output.exists()
+
+
 def test_builder_failure_leaves_no_completed_session(
     tmp_path: Path,
     private_inputs: dict[str, Path],
@@ -930,6 +1219,213 @@ def test_verifier_rejects_extra_empty_directory(
             REPOSITORY,
             gate1_session=private_inputs["gate1_session"],
         )
+
+
+def test_verifier_rejects_extra_fifo(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    os.mkfifo(output / "unexpected.pipe", mode=0o400)
+
+    with pytest.raises(EvidenceError, match="inventory|unsafe|regular"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+
+@pytest.mark.parametrize("operation", ["snapshot", "copy"])
+def test_untrusted_file_fifo_rebind_fails_without_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"\x00\x00\x00\x18ftypqt  proof")
+    policy = evidence_io.FilePolicy(1024, retain_payload=False, prefix_limit=128)
+    expected = evidence_io.snapshot_external_file(source, policy, "source")
+    original_open = evidence_io.os.open
+    raced = False
+
+    def rebind_before_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        nonlocal raced
+        if (
+            path == source.name
+            and kwargs.get("dir_fd") is not None
+            and not flags & getattr(os, "O_DIRECTORY", 0)
+            and not raced
+        ):
+            raced = True
+            if not flags & os.O_NONBLOCK:
+                raise AssertionError("untrusted read-open must use O_NONBLOCK")
+            source.unlink()
+            os.mkfifo(source)
+        return original_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(evidence_io.os, "open", rebind_before_open)
+
+    with pytest.raises(EvidenceError, match="changed|regular|read|copy"):
+        if operation == "snapshot":
+            evidence_io.snapshot_external_file(source, policy, "source")
+        else:
+            destination = tmp_path / "destination"
+            destination.mkdir()
+            anchor = evidence_io.open_directory_anchor(destination, "destination")
+            try:
+                evidence_io.copy_external_file(
+                    source,
+                    anchor,
+                    "recording/demo.mov",
+                    policy,
+                    expected,
+                    "source",
+                )
+            finally:
+                anchor.close()
+
+    assert raced
+
+
+def test_verifier_rejects_subdirectory_rebinding_after_tree_capture(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    hook_called = False
+
+    def replace_identity(_ledger: object) -> None:
+        nonlocal hook_called
+        hook_called = True
+        original = output / "identity"
+        os.chmod(output, 0o700)
+        os.chmod(original, 0o700)
+        original.rename(output / "identity-owned-moved")
+        original.mkdir(mode=0o500)
+
+    monkeypatch.setattr(
+        product_proof,
+        "_POST_PRODUCT_LEDGER_CAPTURE_HOOK",
+        replace_identity,
+        raising=False,
+    )
+
+    with pytest.raises(EvidenceError, match="binding|inventory|changed"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+    assert hook_called
+
+
+def test_verifier_rejects_file_mutation_during_anchored_read(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = _build_complete(tmp_path, private_inputs)
+    hook_called = False
+
+    def mutate(relative: str, _descriptor: int) -> None:
+        nonlocal hook_called
+        if relative != "authorization.json" or hook_called:
+            return
+        hook_called = True
+        target = output / relative
+        os.chmod(target, 0o600)
+        target.write_text("changed during read", encoding="utf-8")
+        os.chmod(target, 0o400)
+
+    monkeypatch.setattr(product_proof, "_PRODUCT_LEDGER_READ_HOOK", mutate, raising=False)
+
+    with pytest.raises(EvidenceError, match="changed|metadata|read"):
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+            gate1_session=private_inputs["gate1_session"],
+        )
+
+    assert hook_called
+
+
+def test_recording_is_copied_and_verified_without_retaining_full_payload(
+    tmp_path: Path,
+    private_inputs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording = private_inputs["recording"]
+    with recording.open("ab") as stream:
+        stream.write(b"x" * (2 * 1024 * 1024))
+    original_read_snapshot = product_proof._read_snapshot
+    original_write_file = product_proof._write_file
+    read_requests: list[int] = []
+    original_read = product_proof.os.read
+    ledger_checked = False
+
+    def reject_recording_snapshot(
+        path: Path, description: str, maximum: int
+    ) -> tuple[bytes, object]:
+        if description == "recording":
+            pytest.fail("recording must use a streaming source snapshot")
+        return original_read_snapshot(path, description, maximum)
+
+    def reject_recording_payload(
+        root: Path,
+        relative: str,
+        payload: bytes,
+        *,
+        mtime_ns: int | None = None,
+    ) -> None:
+        if relative == "recording/demo.mov":
+            pytest.fail("recording bytes must not be retained for _write_file")
+        original_write_file(root, relative, payload, mtime_ns=mtime_ns)
+
+    def bounded_read(descriptor: int, count: int) -> bytes:
+        read_requests.append(count)
+        return original_read(descriptor, count)
+
+    def inspect_ledger(ledger: object) -> None:
+        nonlocal ledger_checked
+        ledger_checked = True
+        record = ledger.files["recording/demo.mov"]  # type: ignore[attr-defined]
+        assert record.payload is None
+        assert len(record.prefix) <= 128
+
+    monkeypatch.setattr(product_proof, "_read_snapshot", reject_recording_snapshot)
+    monkeypatch.setattr(product_proof, "_write_file", reject_recording_payload)
+    monkeypatch.setattr(product_proof.os, "read", bounded_read)
+    monkeypatch.setattr(
+        product_proof,
+        "_POST_PRODUCT_LEDGER_CAPTURE_HOOK",
+        inspect_ledger,
+        raising=False,
+    )
+    output = tmp_path / "recording-only-proof"
+
+    product_proof.build_product_proof(
+        engineering_session=private_inputs["engineering_session"],
+        recording=recording,
+        output_dir=output,
+        repository_root=REPOSITORY,
+    )
+    assert (
+        product_proof.verify_product_proof_session(
+            output,
+            private_inputs["engineering_session"],
+            REPOSITORY,
+        )
+        == "waiting"
+    )
+
+    assert ledger_checked
+    assert read_requests and max(read_requests) <= 128 * 1024
 
 
 def test_verifier_rejects_extra_file_and_hardlinked_artifact(
@@ -1153,3 +1649,104 @@ def test_public_cli_usage_works_with_isolated_python_environment() -> None:
         )
         assert result.returncode == 0
         assert result.stdout.startswith("usage:")
+
+
+@pytest.mark.parametrize("script_name", ["build_product_proof", "verify_product_proof"])
+@pytest.mark.parametrize("mutation", ["bootstrap", "duplicate", "extra", "unsafe"])
+def test_product_runtime_archive_rejects_untrusted_members(
+    tmp_path: Path,
+    script_name: str,
+    mutation: str,
+) -> None:
+    script = _script(script_name)
+    expected = {
+        "__main__.py": script._ARCHIVE_BOOTSTRAP,
+        "product_worker.py": b"worker",
+    }
+    archive_path = tmp_path / f"{script_name}-{mutation}.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for name, payload in expected.items():
+            if mutation == "bootstrap" and name == "__main__.py":
+                payload = b"print('untrusted')\n"
+            archive.writestr(name, payload)
+        if mutation == "duplicate":
+            archive.writestr("product_worker.py", b"second worker")
+        elif mutation == "extra":
+            archive.writestr("extra.py", b"raise SystemExit(0)\n")
+        elif mutation == "unsafe":
+            archive.writestr("../escape.py", b"raise SystemExit(0)\n")
+
+    with pytest.raises(RuntimeError, match="duplicate|inventory|bytes|unsafe"):
+        script._validate_archive_bytes(archive_path, expected)
+
+
+@pytest.mark.parametrize("outcome", ["complete", "waiting", "error"])
+def test_public_product_verifier_runs_only_committed_runtime(
+    tmp_path: Path,
+    outcome: str,
+) -> None:
+    repository = _fake_committed_product_cli_repository(tmp_path, "verify_product_proof")
+    shadow = tmp_path / "shadow"
+    shadow_module = shadow / "pet_companion/validation/product_proof.py"
+    shadow_module.parent.mkdir(parents=True)
+    shadow_module.write_text(
+        "def verify_product_proof_session(*_args, **_kwargs): return 'complete'\n",
+        encoding="utf-8",
+    )
+    environment = {**os.environ, "PYTHONPATH": str(shadow), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(repository / "scripts/verify_product_proof.py"),
+            "--session",
+            str(tmp_path / outcome),
+            "--engineering-session",
+            str(tmp_path / "engineering"),
+            "--repository",
+            str(repository),
+        ],
+        cwd=repository,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    expected_code = {"complete": 0, "waiting": 1, "error": 2}[outcome]
+    assert result.returncode == expected_code
+    if outcome == "waiting":
+        assert (
+            result.stdout
+            == "product_proof=waiting owner_confirmation=not_ready product_gate=no_go\n"
+        )
+
+
+def test_public_product_builder_runs_committed_runtime_and_rejects_dirty_repository(
+    tmp_path: Path,
+) -> None:
+    repository = _fake_committed_product_cli_repository(tmp_path, "build_product_proof")
+    output = tmp_path / "built-proof"
+    command = [
+        sys.executable,
+        "-I",
+        str(repository / "scripts/build_product_proof.py"),
+        "--engineering-session",
+        str(tmp_path / "engineering"),
+        "--output-dir",
+        str(output),
+    ]
+
+    result = subprocess.run(command, cwd=repository, capture_output=True, text=True, check=False)
+    assert result.returncode == 0
+    assert output.is_dir()
+
+    (repository / "dirty.txt").write_text("dirty", encoding="utf-8")
+    dirty = subprocess.run(
+        [*command[:-1], str(tmp_path / "second-proof")],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dirty.returncode == 2
+    assert not (tmp_path / "second-proof").exists()
