@@ -680,6 +680,96 @@ def _fake_outputs(script: ModuleType, invocation: Any, session: Path) -> bytes:
     return b""
 
 
+def _write_behavior_output_with_latency(
+    session: Path,
+    *,
+    elapsed_ms: int,
+    degraded: bool,
+) -> bytes:
+    results = [
+        {
+            "index": index,
+            "elapsed_ms": elapsed_ms if index == 11 else index,
+            "degraded": degraded if index == 11 else False,
+            "reason": "model_error" if degraded and index == 11 else "model",
+            "plan_sha256": hashlib.sha256(str(index).encode()).hexdigest(),
+        }
+        for index in range(1, 21)
+    ]
+    report = {
+        "requested_runs": 20,
+        "completed_runs": 20,
+        "degraded_runs": int(degraded),
+        "results": results,
+    }
+    path = session / "behavior/bakeoff.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(report), encoding="utf-8")
+    return (
+        json.dumps(
+            {
+                "completed_runs": 20,
+                "degraded_runs": int(degraded),
+                "requested_runs": 20,
+                "status": "passed",
+            },
+            separators=(",", ":"),
+        ).encode()
+        + b"\n"
+    )
+
+
+def test_behavior_evidence_elapsed_ceiling_is_bounded() -> None:
+    assert p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS == 31_000
+    assert (
+        _load_p0_runner().BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS
+        == p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS
+    )
+
+
+@pytest.mark.parametrize(
+    ("elapsed_ms", "degraded"),
+    [
+        (30_000, False),
+        (30_001, True),
+        (p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS, False),
+    ],
+    ids=["model-deadline", "observed-degraded-row", "evidence-ceiling"],
+)
+def test_behavior_parser_accepts_elapsed_accounting_boundary(
+    tmp_path: Path,
+    elapsed_ms: int,
+    degraded: bool,
+) -> None:
+    script = _load_p0_runner()
+    session = tmp_path / "session"
+    session.mkdir()
+    stdout = _write_behavior_output_with_latency(
+        session,
+        elapsed_ms=elapsed_ms,
+        degraded=degraded,
+    )
+
+    summary = script._parse_behavior_output(session, stdout)
+
+    assert summary.max_latency_ms == elapsed_ms
+    assert summary.degraded_runs == int(degraded)
+
+
+def test_behavior_parser_rejects_elapsed_above_evidence_ceiling(tmp_path: Path) -> None:
+    script = _load_p0_runner()
+    session = tmp_path / "session"
+    session.mkdir()
+    stdout = _write_behavior_output_with_latency(
+        session,
+        elapsed_ms=p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS + 1,
+        degraded=True,
+    )
+
+    with pytest.raises(script.EvidenceError, match="behavior output is invalid"):
+        script._parse_behavior_output(session, stdout)
+
+
 def _restore_tree_permissions(path: Path) -> None:
     if not path.exists():
         return
@@ -714,6 +804,34 @@ def _rewrite_artifact(session: Path, relative: str, payload: bytes) -> None:
     record = _artifact_record(manifest, relative)
     record["bytes"] = len(payload)
     record["sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def _rewrite_behavior_elapsed(
+    session: Path,
+    *,
+    elapsed_ms: int,
+    degraded: bool,
+) -> None:
+    relative = "behavior/bakeoff.json"
+    value = json.loads((session / relative).read_bytes())
+    row = value["results"][10]
+    row["elapsed_ms"] = elapsed_ms
+    row["degraded"] = degraded
+    row["reason"] = "model_error" if degraded else "model"
+    value["degraded_runs"] = int(degraded)
+    _rewrite_artifact(session, relative, json.dumps(value).encode())
+
+    manifest_path = session / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["behavior"]["degraded_runs"] = int(degraded)
+    summary = next(
+        command["summary"]
+        for command in manifest["commands"]
+        if command["name"] == "behavior_bakeoff"
+    )
+    summary["degraded_runs"] = int(degraded)
+    summary["max_latency_ms"] = elapsed_ms
     manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
@@ -1141,6 +1259,38 @@ def complete_fake_sealed_session(tmp_path_factory: pytest.TempPathFactory) -> Pa
     finally:
         _restore_tree_permissions(root)
         patcher.undo()
+
+
+@pytest.mark.parametrize(
+    ("elapsed_ms", "degraded"),
+    [
+        (30_000, False),
+        (30_001, True),
+        (p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS, False),
+    ],
+    ids=["model-deadline", "observed-degraded-row", "evidence-ceiling"],
+)
+def test_p0_verifier_accepts_behavior_elapsed_accounting_boundary(
+    tmp_path: Path,
+    complete_fake_sealed_session: Path,
+    elapsed_ms: int,
+    degraded: bool,
+) -> None:
+    session = _copy_mutable_session(
+        complete_fake_sealed_session,
+        tmp_path / f"elapsed-{elapsed_ms}-{degraded}",
+    )
+    try:
+        _rewrite_behavior_elapsed(
+            session,
+            elapsed_ms=elapsed_ms,
+            degraded=degraded,
+        )
+        _seal_tree_permissions(session)
+
+        assert _load_p0_verifier().main(_verify_p0_args(session)) == 0
+    finally:
+        _restore_tree_permissions(session)
 
 
 def test_p0_runner_uses_fixed_commands_internal_outputs_and_seals_success(
@@ -2757,7 +2907,7 @@ def test_p0_verifier_recomputes_retained_artifact_semantics(
         elif mutation == "behavior_nonfinite_latency":
             value["results"][0]["elapsed_ms"] = float("nan")
         elif mutation == "behavior_over_latency":
-            value["results"][0]["elapsed_ms"] = 30_001
+            value["results"][0]["elapsed_ms"] = p0_evidence.BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS + 1
         elif mutation == "behavior_too_degraded":
             value["degraded_runs"] = 3
             for row in value["results"][:3]:

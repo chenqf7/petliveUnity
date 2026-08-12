@@ -31,6 +31,9 @@ EVIDENCE_FORMAT_CHECKER = FormatChecker()
 
 MAX_COMMAND_OUTPUT_BYTES = 64 * 1024
 MAX_UNITY_XML_BYTES = 8 * 1024 * 1024
+# Evidence measures the whole director call, so it permits bounded accounting overhead
+# beyond the unchanged 30-second model deadline.
+BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS = 30_000 + 1_000
 EDITMODE_SENTINELS = (
     "AcceptsSharedValidFixture",
     "RejectsSharedInvalidFixture",
@@ -2737,7 +2740,7 @@ def _verify_behavior_artifact(
         latency = row["elapsed_ms"]
         if type(row["index"]) is not int or row["index"] != expected_index:
             raise EvidenceError("behavior result indices are not exact")
-        if type(latency) is not int or not 0 <= latency <= 30_000:
+        if type(latency) is not int or not 0 <= latency <= BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS:
             raise EvidenceError("behavior result latency is invalid")
         if (
             not isinstance(row["plan_sha256"], str)

@@ -31,6 +31,7 @@ from pet_companion.identity.artifact_evidence import verify_identity_artifacts
 from pet_companion.identity.evidence import SCORE_FIELDS
 from pet_companion.validation import p0_evidence
 from pet_companion.validation.p0_evidence import (
+    BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS,
     EDITMODE_SENTINELS,
     PLAYMODE_SENTINELS,
     ArtifactKind,
@@ -625,7 +626,11 @@ def _parse_behavior_output(session: Path, stdout: bytes) -> BehaviorBakeoffSumma
             digest = row["plan_sha256"]
             degraded_run = row["degraded"]
             reason = row["reason"]
-            if type(latency) is not int or latency < 0 or latency > 30_000:
+            if (
+                type(latency) is not int
+                or latency < 0
+                or latency > BEHAVIOR_EVIDENCE_ELAPSED_CEILING_MS
+            ):
                 raise EvidenceError("behavior latency is invalid")
             if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
                 raise EvidenceError("behavior plan digest is invalid")

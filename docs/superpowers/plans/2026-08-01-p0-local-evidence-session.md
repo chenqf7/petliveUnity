@@ -673,7 +673,7 @@ Build a complete fake session, then mutate one fact at a time. The verifier must
 - a dirty repository claim or multiple commit values;
 - any required command with nonzero exit;
 - missing compatibility, failed login/capability/imagegen/canary checks;
-- behavior counts other than exactly 20 completed runs, more than 2 degraded runs, duplicate/missing indices, non-finite/negative latency or any run over 30,000 ms;
+- behavior counts other than exactly 20 completed runs, more than 2 degraded runs, duplicate/missing indices, non-finite/negative latency, or any run over the 31,000 ms evidence accounting ceiling (the unchanged 30,000 ms model deadline plus up to 1,000 ms for end-to-end exception propagation and fallback accounting);
 - identity count other than five unique runs, artifact precheck nonzero, source mismatch or fewer/more than 15 views;
 - either Unity XML failing strict counts or a required sentinel;
 - `human_review_status` other than pending at engineering handoff;
