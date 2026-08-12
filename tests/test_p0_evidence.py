@@ -2234,3 +2234,27 @@ async def test_run_unity_command_rejects_public_parent_replacement_after_validat
 def test_independent_completed_session_verifier_is_public() -> None:
     assert callable(getattr(p0_evidence, "verify_completed_session", None))
     assert p0_evidence.INCOMPLETE_ENGINEERING_PHASES == frozenset({"failed"})
+
+
+@pytest.mark.parametrize(
+    ("payload", "mode", "maximum", "expected_mode"),
+    [(b"too large", 0o400, 1, 0o400), (b"ok", 0o600, 1024, 0o400)],
+)
+def test_snapshot_registered_bytes_enforces_size_and_mode_parity(
+    payload: bytes, mode: int, maximum: int, expected_mode: int
+) -> None:
+    record = ArtifactRecord(
+        "artifact.bin", "test", len(payload), hashlib.sha256(payload).hexdigest()
+    )
+    token = p0_evidence._SNAPSHOT_BYTES.set({"artifact.bin": (payload, mode)})
+    try:
+        with pytest.raises(EvidenceError, match="required retained snapshot artifact changed"):
+            p0_evidence._registered_bytes(
+                -1,
+                {"artifact.bin": record},
+                "artifact.bin",
+                maximum=maximum,
+                file_mode=expected_mode,
+            )
+    finally:
+        p0_evidence._SNAPSHOT_BYTES.reset(token)

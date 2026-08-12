@@ -52,6 +52,7 @@ _POST_STAGING_CREATE_HOOK: object | None = None
 _POST_MANIFEST_WRITE_HOOK: object | None = None
 _POST_LEDGER_CAPTURE_HOOK: object | None = None
 _POST_MANIFEST_PUBLISH_HOOK: object | None = None
+_PRE_UNSEALED_LEDGER_HOOK: object | None = None
 
 
 @dataclass(frozen=True)
@@ -836,7 +837,7 @@ def _publish_manifest_and_seal_root(
     temporary = f".manifest-{uuid4().hex}.tmp"
     descriptor: int | None = None
     published_snapshot: _FileSnapshot | None = None
-    named = False
+    durable = False
     try:
         descriptor = os.open(
             temporary,
@@ -859,7 +860,6 @@ def _publish_manifest_and_seal_root(
             hashlib.sha256(payload).hexdigest(),
         )
         _publish_directory_no_replace(root.descriptor, temporary, MANIFEST_NAME)
-        named = True
         published_payload, current = _read_anchor_file(
             root, MANIFEST_NAME, "published Gate 1 manifest", _MAX_JSON_BYTES
         )
@@ -892,20 +892,29 @@ def _publish_manifest_and_seal_root(
         os.fsync(parent.descriptor)
         root.verify()
         parent.verify()
+        durable = True
     except BaseException:
         try:
             os.fchmod(root.descriptor, 0o700)
-            if named and published_snapshot is not None:
-                current_payload, current = _read_anchor_file(
-                    root, MANIFEST_NAME, "Gate 1 manifest rollback", _MAX_JSON_BYTES
-                )
+            if published_snapshot is not None:
+                try:
+                    current_payload, current = _read_anchor_file(
+                        root, MANIFEST_NAME, "Gate 1 manifest rollback", _MAX_JSON_BYTES
+                    )
+                except EvidenceError:
+                    current_payload = b""
+                    current = None
                 if current == published_snapshot and current_payload == payload:
                     os.unlink(MANIFEST_NAME, dir_fd=root.descriptor)
-            elif not named:
                 try:
-                    os.unlink(temporary, dir_fd=root.descriptor)
-                except FileNotFoundError:
+                    temporary_payload, temporary_snapshot = _read_anchor_file(
+                        root, temporary, "Gate 1 temporary manifest rollback", _MAX_JSON_BYTES
+                    )
+                except EvidenceError:
                     pass
+                else:
+                    if temporary_snapshot == published_snapshot and temporary_payload == payload:
+                        os.unlink(temporary, dir_fd=root.descriptor)
             os.fsync(root.descriptor)
             os.fsync(parent.descriptor)
         except OSError:
@@ -913,7 +922,11 @@ def _publish_manifest_and_seal_root(
         raise
     finally:
         if descriptor is not None:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError:
+                if not durable:
+                    raise
 
 
 @contextmanager
@@ -1020,6 +1033,19 @@ def _record_anchor(anchor: _DirectoryAnchor, relative: str, kind: str) -> dict[s
     }
 
 
+def _record_ledger(ledger: _TreeLedger, relative: str, kind: str) -> dict[str, object]:
+    try:
+        payload, snapshot = ledger.files[relative]
+    except KeyError as error:
+        raise EvidenceError(f"{kind} is missing from retained ledger") from error
+    return {
+        "path": relative,
+        "kind": kind,
+        "bytes": len(payload),
+        "sha256": snapshot.sha256,
+    }
+
+
 def _validate_reviews(
     reviews: Sequence[tuple[str, Path]],
 ) -> tuple[tuple[str, Path, bytes, _FileSnapshot], ...]:
@@ -1074,6 +1100,51 @@ def _engineering_manifest_anchor(
             raise EvidenceError("engineering identity path is invalid")
         _relative_components(relative)
     return manifest, payload
+
+
+def _engineering_manifest_ledger(
+    engineering: _TreeLedger,
+) -> tuple[dict[str, object], bytes]:
+    payload = engineering.payload(MANIFEST_NAME)
+    manifest = _strict_json_object(payload, "engineering manifest")
+    try:
+        session_id = manifest["session_id"]
+        commit = manifest["repository"]["commit"]  # type: ignore[index]
+        source = manifest["identity"]["source_artifact"]  # type: ignore[index]
+        runs = manifest["identity"]["runs_root"]  # type: ignore[index]
+    except (KeyError, TypeError) as error:
+        raise EvidenceError("engineering manifest lacks Gate 1 bindings") from error
+    if session_id != engineering.root.path.name:
+        raise EvidenceError("engineering session ID does not match its directory")
+    if (
+        not isinstance(commit, str)
+        or len(commit) != 40
+        or any(character not in "0123456789abcdef" for character in commit)
+    ):
+        raise EvidenceError("engineering commit is invalid")
+    for relative in (source, runs):
+        if not isinstance(relative, str):
+            raise EvidenceError("engineering identity path is invalid")
+        _relative_components(relative)
+    return manifest, payload
+
+
+def _canonical_from_ledgers(
+    engineering: _TreeLedger,
+    review: _TreeLedger,
+    review_inputs: Sequence[dict[str, object]],
+) -> bytes:
+    blind_map = _strict_json_object(
+        engineering.payload("identity/review-packet/blind-map.json"), "blind map"
+    )
+    retained_reviews: list[tuple[str, bytes]] = []
+    for item in review_inputs:
+        reviewer = item["reviewer_id_digest"]
+        relative = item["path"]
+        if not isinstance(reviewer, str) or not isinstance(relative, str):
+            raise EvidenceError("review input binding is invalid")
+        retained_reviews.append((reviewer, review.payload(relative)))
+    return canonical_score_csv_bytes(blind_map, retained_reviews)  # type: ignore[arg-type]
 
 
 def _canonical_from_anchors(
@@ -1177,10 +1248,13 @@ def _run_final_verifier_anchored(
     engineering_ledger: _TreeLedger,
     review: _DirectoryAnchor,
     engineering_manifest: dict[str, object],
+    *,
+    score_payload: bytes | None = None,
 ) -> tuple[dict[str, object], bytes]:
-    score_payload, _score_snapshot = _read_anchor_file(
-        review, CANONICAL_PATH, "canonical scores", _MAX_REVIEW_BYTES * 16
-    )
+    if score_payload is None:
+        score_payload, _score_snapshot = _read_anchor_file(
+            review, CANONICAL_PATH, "canonical scores", _MAX_REVIEW_BYTES * 16
+        )
     score_evidence = read_score_evidence_bytes(score_payload)
     identity = engineering_manifest["identity"]
     source_relative = identity["source_artifact"]  # type: ignore[index]
@@ -1480,10 +1554,10 @@ def run_gate1_review(
     engineering_anchor = _open_existing_directory_anchor(engineering, "engineering session")
     engineering_ledger: _TreeLedger | None = None
     materialized_context: object | None = None
-    verified_engineering_anchor: _DirectoryAnchor | None = None
     parent_anchor: _DirectoryAnchor | None = None
     staging_anchor: _DirectoryAnchor | None = None
     staging_reviews_anchor: _DirectoryAnchor | None = None
+    input_ledger: _TreeLedger | None = None
     staging_ledger: _TreeLedger | None = None
     unsealed_ledger: _TreeLedger | None = None
     published = False
@@ -1495,7 +1569,7 @@ def run_gate1_review(
         )
         (
             _verified_engineering_path,
-            verified_engineering_anchor,
+            _verified_engineering_anchor,
             verified_engineering_ledger,
         ) = materialized_context.__enter__()  # type: ignore[attr-defined]
         state = repository_state(repository)
@@ -1518,8 +1592,8 @@ def run_gate1_review(
         verified_engineering_ledger.revalidate("materialized engineering session")
         engineering_ledger.revalidate("engineering session")
         repository_anchor.verify()
-        engineering_manifest, engineering_manifest_payload = _engineering_manifest_anchor(
-            verified_engineering_anchor
+        engineering_manifest, engineering_manifest_payload = _engineering_manifest_ledger(
+            engineering_ledger
         )
         if engineering_manifest["repository"]["commit"] != state.commit:  # type: ignore[index]
             raise EvidenceError("engineering evidence commit differs from repository HEAD")
@@ -1538,7 +1612,7 @@ def run_gate1_review(
             reviews_metadata.st_dev,
             reviews_metadata.st_ino,
         )
-        review_inputs: list[dict[str, object]] = []
+        review_digests: list[str] = []
         for (digest, source_path, payload, before), relative in zip(
             normalized_reviews, RAW_PATHS, strict=True
         ):
@@ -1548,30 +1622,64 @@ def run_gate1_review(
             )
             if before != after:
                 raise EvidenceError("completed review changed while being copied")
-            record = _record_anchor(staging_anchor, relative, "raw_review")
-            review_inputs.append(
+            review_digests.append(digest)
+        raw_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 retained raw reviews")
+        try:
+            raw_inputs = [
                 {
                     "reviewer_id_digest": digest,
-                    "path": relative,
-                    "bytes": record["bytes"],
-                    "sha256": record["sha256"],
+                    **{
+                        key: value
+                        for key, value in _record_ledger(raw_ledger, relative, "raw_review").items()
+                        if key != "kind"
+                    },
                 }
-            )
+                for digest, relative in zip(review_digests, RAW_PATHS, strict=True)
+            ]
+            canonical_payload = _canonical_from_ledgers(engineering_ledger, raw_ledger, raw_inputs)
+        finally:
+            raw_ledger.close()
         _write_anchor_file(
             staging_anchor,
             CANONICAL_PATH,
-            _canonical_from_anchors(verified_engineering_anchor, staging_anchor, review_inputs),
+            canonical_payload,
         )
-        canonical_record = _record_anchor(staging_anchor, CANONICAL_PATH, "canonical_scores")
+        input_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 retained verifier inputs")
+        review_inputs = [
+            {
+                "reviewer_id_digest": digest,
+                **{
+                    key: value
+                    for key, value in _record_ledger(input_ledger, relative, "raw_review").items()
+                    if key != "kind"
+                },
+            }
+            for digest, relative in zip(review_digests, RAW_PATHS, strict=True)
+        ]
+        if (
+            input_ledger.payload(CANONICAL_PATH) != canonical_payload
+            or _canonical_from_ledgers(engineering_ledger, input_ledger, review_inputs)
+            != canonical_payload
+        ):
+            raise EvidenceError("Gate 1 retained review inputs changed before verification")
+        canonical_record = _record_ledger(input_ledger, CANONICAL_PATH, "canonical_scores")
         final_verifier, verifier_output = _run_final_verifier_anchored(
-            verified_engineering_anchor,
-            verified_engineering_ledger,
+            engineering_anchor,
+            engineering_ledger,
             staging_anchor,
             engineering_manifest,
+            score_payload=input_ledger.payload(CANONICAL_PATH),
         )
         _write_anchor_file(staging_anchor, VERIFIER_OUTPUT_PATH, verifier_output)
-        verifier_record = _record_anchor(
-            staging_anchor, VERIFIER_OUTPUT_PATH, "final_verifier_output"
+        _invoke_hook(_PRE_UNSEALED_LEDGER_HOOK, staging_anchor.path)
+        unsealed_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 unsealed staging sidecar")
+        for relative in (*RAW_PATHS, CANONICAL_PATH):
+            if unsealed_ledger.files[relative] != input_ledger.files[relative]:
+                raise EvidenceError("Gate 1 verifier inputs changed after retained snapshot")
+        if unsealed_ledger.payload(VERIFIER_OUTPUT_PATH) != verifier_output:
+            raise EvidenceError("Gate 1 verifier output changed before retained snapshot")
+        verifier_record = _record_ledger(
+            unsealed_ledger, VERIFIER_OUTPUT_PATH, "final_verifier_output"
         )
         artifacts = [
             *[
@@ -1604,8 +1712,8 @@ def run_gate1_review(
         }
         retained_manifest = _manifest_bytes(manifest)
         _invoke_hook(_POST_MANIFEST_WRITE_HOOK, staging_anchor.path)
+        unsealed_ledger.revalidate("Gate 1 unsealed staging sidecar")
         staging_reviews_anchor.verify()
-        unsealed_ledger = _TreeLedger.capture(staging_anchor, "Gate 1 unsealed staging sidecar")
         reviews_binding = unsealed_ledger.directories.get("reviews")
         if reviews_binding is None or (reviews_binding[1], reviews_binding[2]) != (
             staging_reviews_anchor.device,
@@ -1619,6 +1727,8 @@ def run_gate1_review(
         )
         unsealed_ledger.close()
         unsealed_ledger = None
+        input_ledger.close()
+        input_ledger = None
         verify_completed_session_snapshot(
             engineering,
             repository,
@@ -1661,6 +1771,12 @@ def run_gate1_review(
         if staging_ledger is not None:
             try:
                 staging_ledger.close()
+            except OSError:
+                if not published:
+                    raise
+        if input_ledger is not None:
+            try:
+                input_ledger.close()
             except OSError:
                 if not published:
                     raise
@@ -1728,15 +1844,20 @@ def _expected_tokenized_argv(
 
 def _verify_gate1_contents_anchored(
     review: _DirectoryAnchor,
+    review_ledger: _TreeLedger,
     engineering: _DirectoryAnchor,
+    engineering_ledger: _TreeLedger,
     repository: _DirectoryAnchor,
     state: RepositoryState,
     *,
     expected_session_id: str | None = None,
 ) -> Literal["passed", "failed"]:
-    payload, manifest_snapshot = _read_anchor_file(
-        review, MANIFEST_NAME, "Gate 1 manifest", _MAX_JSON_BYTES
-    )
+    review_ledger.revalidate("materialized Gate 1 sidecar")
+    engineering_ledger.revalidate("materialized engineering session")
+    try:
+        payload, manifest_snapshot = review_ledger.files[MANIFEST_NAME]
+    except KeyError as error:
+        raise EvidenceError("Gate 1 manifest is missing") from error
     if (
         manifest_snapshot.mode != 0o400
         or stat.S_IMODE(os.fstat(review.descriptor).st_mode) != 0o500
@@ -1747,7 +1868,7 @@ def _verify_gate1_contents_anchored(
     session_id = expected_session_id if expected_session_id is not None else review.path.name
     if manifest["review_session_id"] != session_id:
         raise EvidenceError("Gate 1 session ID does not match its directory")
-    engineering_manifest, engineering_payload = _engineering_manifest_anchor(engineering)
+    engineering_manifest, engineering_payload = _engineering_manifest_ledger(engineering_ledger)
     engineering_reference = manifest["engineering_evidence"]
     if engineering_reference != {
         "session_id": engineering_manifest["session_id"],
@@ -1765,13 +1886,16 @@ def _verify_gate1_contents_anchored(
     artifact_map = {item["path"]: item for item in artifacts}  # type: ignore[index]
     if set(artifact_map) != expected_paths or len(artifact_map) != 5:
         raise EvidenceError("Gate 1 artifact inventory is not exact")
-    inventory = _tree_snapshot_anchor(review, "Gate 1 sidecar")
-    if {name for name, _snapshot in inventory.files} != expected_paths | {MANIFEST_NAME}:
+    if set(review_ledger.files) != expected_paths | {MANIFEST_NAME}:
         raise EvidenceError("Gate 1 sidecar contains an unregistered file")
-    directory_modes = {name: mode for name, _device, _inode, mode in inventory.directories}
-    if directory_modes != {"reviews": 0o500}:
+    directory_modes = {
+        name: mode
+        for name, (_fd, _device, _inode, mode, _names) in review_ledger.directories.items()
+        if name
+    }
+    if directory_modes != {"reviews": 0o500} or review_ledger.directories[""][3] != 0o500:
         raise EvidenceError("Gate 1 sidecar directory permissions or layout are not exact")
-    if any(snapshot.mode != 0o400 for _name, snapshot in inventory.files):
+    if any(snapshot.mode != 0o400 for _payload, snapshot in review_ledger.files.values()):
         raise EvidenceError("Gate 1 artifacts must be immutable")
     review_inputs = manifest["review_inputs"]
     if not isinstance(review_inputs, list) or [item["path"] for item in review_inputs] != list(
@@ -1784,9 +1908,7 @@ def _verify_gate1_contents_anchored(
         relative = item["path"]
         if not isinstance(relative, str):
             raise EvidenceError("Gate 1 artifact path is invalid")
-        _data, snapshot = _read_anchor_file(
-            review, relative, "Gate 1 artifact", _MAX_JSON_BYTES * 16
-        )
+        _data, snapshot = review_ledger.files[relative]
         if (snapshot.size, snapshot.sha256) != (item["bytes"], item["sha256"]):
             raise EvidenceError("Gate 1 artifact metadata does not match retained bytes")
     for review_input in review_inputs:
@@ -1797,10 +1919,8 @@ def _verify_gate1_contents_anchored(
             raise EvidenceError("Gate 1 raw review records disagree")
     if manifest["canonical_scores"] != artifact_map[CANONICAL_PATH]:
         raise EvidenceError("Gate 1 canonical score records disagree")
-    recomputed = _canonical_from_anchors(engineering, review, review_inputs)
-    canonical, _canonical_snapshot = _read_anchor_file(
-        review, CANONICAL_PATH, "canonical scores", _MAX_JSON_BYTES * 16
-    )
+    recomputed = _canonical_from_ledgers(engineering_ledger, review_ledger, review_inputs)
+    canonical = review_ledger.payload(CANONICAL_PATH)
     if recomputed != canonical:
         raise EvidenceError("canonical scores do not match raw review snapshots")
     score_evidence = read_score_evidence_bytes(canonical)
@@ -1816,21 +1936,19 @@ def _verify_gate1_contents_anchored(
         or verifier["passes"] != score_evidence.passes
     ):
         raise EvidenceError("Gate 1 verifier summary is inconsistent")
-    engineering_ledger = _TreeLedger.capture(engineering, "verified engineering copy")
-    try:
-        rechecked, expected_output = _run_final_verifier_anchored(
-            engineering, engineering_ledger, review, engineering_manifest
-        )
-    finally:
-        engineering_ledger.close()
+    rechecked, expected_output = _run_final_verifier_anchored(
+        engineering,
+        engineering_ledger,
+        review,
+        engineering_manifest,
+        score_payload=canonical,
+    )
     if any(
         rechecked[field] != verifier[field]
         for field in ("exit_code", "runs", "reviewers", "rows", "passes", "source_sha256")
     ):
         raise EvidenceError("Gate 1 verifier result is not reproducible")
-    retained, _retained_snapshot = _read_anchor_file(
-        review, VERIFIER_OUTPUT_PATH, "Gate 1 verifier output", _MAX_JSON_BYTES
-    )
+    retained = review_ledger.payload(VERIFIER_OUTPUT_PATH)
     if retained != expected_output:
         raise EvidenceError("Gate 1 verifier output is not exact")
     expected_status = PASS_STATUS if expected_exit == 0 else FAIL_STATUS
@@ -1839,6 +1957,8 @@ def _verify_gate1_contents_anchored(
     review.verify()
     engineering.verify()
     repository.verify()
+    review_ledger.revalidate("materialized Gate 1 sidecar")
+    engineering_ledger.revalidate("materialized engineering session")
     return "passed" if expected_exit == 0 else "failed"
 
 
@@ -1912,11 +2032,15 @@ def verify_gate1_session(
         review_ledger.revalidate("Gate 1 sidecar")
         outcome = _verify_gate1_contents_anchored(
             verified_review_anchor,
+            _verified_review_ledger,
             verified_engineering_anchor,
+            verified_engineering_ledger,
             repository_anchor,
             state_before,
             expected_session_id=review.name,
         )
+        verified_engineering_ledger.revalidate("materialized engineering session")
+        _verified_review_ledger.revalidate("materialized Gate 1 sidecar")
         engineering_ledger.revalidate("engineering session")
         review_ledger.revalidate("Gate 1 sidecar")
         state_after = repository_state(repository)

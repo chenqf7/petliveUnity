@@ -2388,15 +2388,18 @@ def _registered_bytes(
     snapshot = _SNAPSHOT_BYTES.get()
     if snapshot is not None:
         record = artifacts.get(relative)
-        payload = snapshot.get(relative)
+        retained = snapshot.get(relative)
         if (
             record is None
-            or payload is None
-            or len(payload) != record.bytes
-            or hashlib.sha256(payload).hexdigest() != record.sha256
+            or retained is None
+            or len(retained) != 2
+            or len(retained[0]) > maximum
+            or retained[1] != file_mode
+            or len(retained[0]) != record.bytes
+            or hashlib.sha256(retained[0]).hexdigest() != record.sha256
         ):
             raise EvidenceError("required retained snapshot artifact changed")
-        return payload
+        return retained[0]
     record = artifacts.get(relative)
     if record is None:
         raise EvidenceError("required retained artifact is not registered")
@@ -2414,7 +2417,7 @@ def _registered_bytes(
     return payload
 
 
-_SNAPSHOT_BYTES: ContextVar[Mapping[str, bytes] | None] = ContextVar(
+_SNAPSHOT_BYTES: ContextVar[Mapping[str, tuple[bytes, int]] | None] = ContextVar(
     "p0_snapshot_bytes", default=None
 )
 
@@ -3240,7 +3243,7 @@ def verify_completed_session_snapshot(
         payload, _mode = files[artifact.path]
         if len(payload) != artifact.bytes or hashlib.sha256(payload).hexdigest() != artifact.sha256:
             raise EvidenceError("snapshot artifact bytes do not match manifest")
-    token = _SNAPSHOT_BYTES.set({path: payload for path, (payload, _mode) in files.items()})
+    token = _SNAPSHOT_BYTES.set(dict(files))
     try:
         commit = manifest["repository"]["commit"]
         snapshot_descriptor = -1

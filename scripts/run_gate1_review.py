@@ -195,24 +195,63 @@ def _isolated_argv(args: argparse.Namespace, repository: Path) -> list[str]:
     return values
 
 
-def _runtime_archive(runtime: Path) -> BinaryIO:
+def _runtime_files(committed_archive: bytes) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(committed_archive), mode="r:") as source:
+        for member in source.getmembers():
+            path = PurePosixPath(member.name)
+            if (
+                path.is_absolute()
+                or not path.parts
+                or any(part in {"", ".", ".."} for part in path.parts)
+                or path.parts[0] not in {"scripts", "src", "contracts"}
+                or not (member.isdir() or member.isreg())
+            ):
+                raise RuntimeError("unsafe committed runtime archive")
+            if not member.isreg():
+                continue
+            extracted = source.extractfile(member)
+            if extracted is None or member.name in files:
+                raise RuntimeError("invalid committed runtime member")
+            files[member.name] = extracted.read()
+    return files
+
+
+def _expected_runtime_archive(committed_archive: bytes) -> dict[str, bytes]:
+    committed = _runtime_files(committed_archive)
+    worker = committed["scripts/run_gate1_review.py"]
+    identity = committed["scripts/verify_identity_bakeoff.py"]
+    expected = {
+        path.removeprefix("src/") if path.startswith("src/") else path: payload
+        for path, payload in committed.items()
+        if (
+            (path.startswith("src/pet_companion/") and path.endswith(".py"))
+            or path.startswith("contracts/")
+            or (
+                path.startswith("scripts/")
+                and path.endswith(".py")
+                and len(PurePosixPath(path).parts) == 2
+            )
+        )
+    }
+    return {
+        "__main__.py": _ARCHIVE_BOOTSTRAP,
+        "gate_worker.py": worker,
+        "identity_verifier.py": identity,
+        **expected,
+    }
+
+
+def _runtime_archive(committed_archive: bytes) -> BinaryIO:
+    expected = _expected_runtime_archive(committed_archive)
     archive = tempfile.TemporaryFile()  # noqa: SIM115 - returned to caller
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
-        output.writestr(
-            "__main__.py",
-            _ARCHIVE_BOOTSTRAP,
-        )
-        output.write(runtime / "scripts/run_gate1_review.py", "gate_worker.py")
-        output.write(runtime / "scripts/verify_identity_bakeoff.py", "identity_verifier.py")
-        for path in sorted((runtime / "src/pet_companion").rglob("*.py")):
-            output.write(path, path.relative_to(runtime / "src").as_posix())
-        for path in sorted((runtime / "contracts").rglob("*")):
-            if path.is_file():
-                output.write(path, path.relative_to(runtime).as_posix())
-        for path in sorted((runtime / "scripts").glob("*.py")):
-            output.write(path, f"scripts/{path.name}")
+        for name, payload in expected.items():
+            output.writestr(name, payload)
     archive.flush()
+    os.fsync(archive.fileno())
     archive.seek(0)
+    _validate_archive_bytes(f"/dev/fd/{archive.fileno()}", expected)
     os.fchmod(archive.fileno(), 0o400)
     read_only = os.open(f"/dev/fd/{archive.fileno()}", os.O_RDONLY)
     archive.close()
@@ -293,9 +332,20 @@ def _public_main(argv: Sequence[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="gate1-runtime-") as temporary:
             runtime = Path(temporary)
             os.chmod(runtime, 0o700)
-            _export_runtime(repository, commit, runtime)
+            committed = _git(
+                repository,
+                "archive",
+                "--format=tar",
+                commit,
+                "--",
+                "scripts",
+                "src/pet_companion",
+                "contracts",
+                text=False,
+            )
+            assert isinstance(committed, bytes)
             args.runtime_commit = commit
-            archive = _runtime_archive(runtime)
+            archive = _runtime_archive(committed)
             worker_argv = _isolated_argv(args, repository)
             worker_argv[3:5] = [f"/dev/fd/{archive.fileno()}", "--archive-worker"]
             try:

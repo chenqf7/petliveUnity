@@ -748,6 +748,88 @@ def test_verifier_rejects_real_directory_rebind_with_identical_bytes(
             os.chmod(selected.parent, original_parent_mode)
 
 
+def test_verifier_semantics_reject_materialized_review_subdirectory_rebind(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    review_session = tmp_path / "gate1"
+    gate1_review.run_gate1_review(engineering, review_session, reviews, REPOSITORY)
+    original = gate1_review._verify_gate1_contents_anchored
+    rebound = False
+
+    def swap_then_verify(review: object, *args: object, **kwargs: object) -> object:
+        nonlocal rebound
+        selected = review.path / "reviews"
+        backup = review.path / "reviews-original"
+        original_mode = stat.S_IMODE(review.path.stat().st_mode)
+        selected_mode = stat.S_IMODE(selected.stat().st_mode)
+        os.chmod(review.path, 0o700)
+        os.chmod(selected, 0o700)
+        selected.rename(backup)
+        shutil.copytree(backup, selected)
+        os.chmod(selected, selected_mode)
+        os.chmod(review.path, original_mode)
+        try:
+            return original(review, *args, **kwargs)
+        finally:
+            os.chmod(review.path, 0o700)
+            os.chmod(selected, 0o700)
+            for path in selected.rglob("*"):
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+            shutil.rmtree(selected)
+            backup.rename(selected)
+            os.chmod(selected, selected_mode)
+            os.chmod(review.path, original_mode)
+            rebound = True
+
+    monkeypatch.setattr(gate1_review, "_verify_gate1_contents_anchored", swap_then_verify)
+    with pytest.raises(EvidenceError, match="binding|changed"):
+        gate1_review.verify_gate1_session(review_session, engineering, REPOSITORY)
+    assert rebound
+
+
+def test_runner_rejects_materialized_engineering_identity_rebind_during_semantics(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    original = gate1_review._run_final_verifier_anchored
+    rebound = False
+
+    def swap_then_read(anchor: object, *args: object, **kwargs: object) -> object:
+        nonlocal rebound
+        selected = anchor.path / "identity"
+        backup = anchor.path / "identity-original"
+        original_mode = stat.S_IMODE(anchor.path.stat().st_mode)
+        selected_mode = stat.S_IMODE(selected.stat().st_mode)
+        os.chmod(anchor.path, 0o700)
+        os.chmod(selected, 0o700)
+        selected.rename(backup)
+        shutil.copytree(backup, selected)
+        os.chmod(selected, selected_mode)
+        os.chmod(anchor.path, original_mode)
+        try:
+            return original(anchor, *args, **kwargs)
+        finally:
+            os.chmod(anchor.path, 0o700)
+            os.chmod(selected, 0o700)
+            for path in selected.rglob("*"):
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+            shutil.rmtree(selected)
+            backup.rename(selected)
+            os.chmod(selected, selected_mode)
+            os.chmod(anchor.path, original_mode)
+            rebound = True
+
+    monkeypatch.setattr(gate1_review, "_run_final_verifier_anchored", swap_then_read)
+    with pytest.raises(EvidenceError, match="binding|changed"):
+        gate1_review.run_gate1_review(engineering, tmp_path / "gate1", reviews, REPOSITORY)
+    assert rebound
+
+
 def test_public_cli_ignores_valid_unchecked_hash_pyc_at_startup(tmp_path: Path) -> None:
     repository = tmp_path / "runtime-repository"
     worker = repository / "scripts/verify_gate1_review.py"
@@ -827,6 +909,47 @@ raise SystemExit(0 if {'--isolated-worker', '--archive-worker'} & set(sys.argv) 
     assert result.returncode == 0
     assert not marker.exists()
     assert _snapshot(repository) == before
+
+
+@pytest.mark.parametrize("script_name", ["run_gate1_review", "verify_gate1_review"])
+def test_runtime_archive_is_built_only_from_retained_commit_bytes(
+    tmp_path: Path, script_name: str
+) -> None:
+    script = _script(script_name)
+    committed = script._git(
+        REPOSITORY,
+        "archive",
+        "--format=tar",
+        "HEAD",
+        "--",
+        "scripts",
+        "src/pet_companion",
+        "contracts",
+        text=False,
+    )
+    assert isinstance(committed, bytes)
+    runtime = tmp_path / "replaceable-runtime"
+    runtime.mkdir()
+    marker = tmp_path / "bootstrap-marker"
+    malicious = runtime / "scripts" / f"{script_name}.py"
+    malicious.parent.mkdir()
+    malicious.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+
+    archive = script._runtime_archive(committed)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", f"/dev/fd/{archive.fileno()}", "--help"],
+            pass_fds=(archive.fileno(),),
+            cwd=runtime,
+            check=False,
+        )
+    finally:
+        archive.close()
+    assert result.returncode in {0, 2}
+    assert not marker.exists()
 
 
 def test_repository_runtime_snapshot_ignores_bytecode_but_detects_source_change(
@@ -942,6 +1065,40 @@ def test_post_publish_close_failure_does_not_turn_success_into_failure(
     assert (output / "manifest.json").is_file()
 
 
+def test_internal_manifest_fd_close_failure_after_durability_does_not_reverse_success(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    manifest_descriptor: int | None = None
+    injected = False
+    original_open = gate1_review.os.open
+    original_close = gate1_review.os.close
+
+    def record_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        nonlocal manifest_descriptor
+        descriptor = original_open(path, flags, *args, **kwargs)
+        if isinstance(path, str) and path.startswith(".manifest-"):
+            manifest_descriptor = descriptor
+        return descriptor
+
+    def fail_manifest_close(descriptor: int) -> None:
+        nonlocal injected
+        original_close(descriptor)
+        if descriptor == manifest_descriptor and not injected:
+            injected = True
+            raise OSError("injected internal manifest close failure")
+
+    monkeypatch.setattr(gate1_review.os, "open", record_open)
+    monkeypatch.setattr(gate1_review.os, "close", fail_manifest_close)
+    assert gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY) == output
+    assert injected
+    assert stat.S_IMODE(output.stat().st_mode) == 0o500
+    assert (output / "manifest.json").is_file()
+
+
 def test_manifest_publish_failure_rolls_back_owned_manifest(
     tmp_path: Path,
     fake_context: tuple[Path, list[tuple[str, Path]], str],
@@ -958,6 +1115,31 @@ def test_manifest_publish_failure_rolls_back_owned_manifest(
         gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
     assert output.is_dir()
     assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("target", ["raw", "canonical", "verifier"])
+def test_artifact_change_before_unsealed_capture_cannot_publish(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+
+    def replace_artifact(root: Path) -> None:
+        relative = {
+            "raw": gate1_review.RAW_PATHS[0],
+            "canonical": gate1_review.CANONICAL_PATH,
+            "verifier": gate1_review.VERIFIER_OUTPUT_PATH,
+        }[target]
+        artifact = root / relative
+        artifact.write_bytes(artifact.read_bytes() + b"tamper")
+
+    monkeypatch.setattr(gate1_review, "_PRE_UNSEALED_LEDGER_HOOK", replace_artifact)
+    with pytest.raises(EvidenceError, match="changed|match|binding"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
     assert not (output / "manifest.json").exists()
 
 
@@ -1088,6 +1270,58 @@ def test_manifest_source_name_substitution_preserves_competitor_and_fails_closed
     assert (output / "manifest.json").read_bytes() == competitor
     with pytest.raises(EvidenceError):
         gate1_review.verify_gate1_session(output, engineering, REPOSITORY)
+
+
+def test_manifest_rollback_never_unlinks_competitor_at_temporary_name(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    competitor = b"competitor-temporary-file"
+
+    def replace_then_fail(parent_descriptor: int, source_name: str, _target_name: str) -> None:
+        os.unlink(source_name, dir_fd=parent_descriptor)
+        descriptor = os.open(
+            source_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o400,
+            dir_fd=parent_descriptor,
+        )
+        try:
+            os.write(descriptor, competitor)
+        finally:
+            os.close(descriptor)
+        raise OSError("injected before rename")
+
+    monkeypatch.setattr(gate1_review, "_publish_directory_no_replace", replace_then_fail)
+    with pytest.raises(OSError, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    competitors = list(output.glob(".manifest-*.tmp"))
+    assert len(competitors) == 1
+    assert competitors[0].read_bytes() == competitor
+    assert not (output / "manifest.json").exists()
+
+
+def test_manifest_rename_then_interrupt_rolls_back_owned_published_manifest(
+    tmp_path: Path,
+    fake_context: tuple[Path, list[tuple[str, Path]], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engineering, reviews, _commit = fake_context
+    output = tmp_path / "gate1"
+    original_publish = gate1_review._publish_directory_no_replace
+
+    def rename_then_interrupt(parent_descriptor: int, source_name: str, target_name: str) -> None:
+        original_publish(parent_descriptor, source_name, target_name)
+        raise KeyboardInterrupt("injected after rename")
+
+    monkeypatch.setattr(gate1_review, "_publish_directory_no_replace", rename_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="injected"):
+        gate1_review.run_gate1_review(engineering, output, reviews, REPOSITORY)
+    assert stat.S_IMODE(output.stat().st_mode) == 0o700
+    assert not (output / "manifest.json").exists()
 
 
 @pytest.mark.parametrize("script_name", ["run_gate1_review", "verify_gate1_review"])
