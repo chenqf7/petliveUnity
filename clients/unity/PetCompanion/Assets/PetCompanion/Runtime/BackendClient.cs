@@ -37,6 +37,11 @@ namespace PetCompanion.Runtime
             _runtime = runtime;
         }
 
+        public void Direct(string userInput)
+        {
+            StartCoroutine(DirectForTest(userInput));
+        }
+
         public IEnumerator DirectForTest(string userInput)
         {
             var generation = _generationGate.Begin();

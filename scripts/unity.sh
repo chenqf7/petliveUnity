@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-project_path="clients/unity/PetCompanion"
-results_path="${project_path}/TestResults"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -n "${UNITY_REPOSITORY_ROOT:-}" ]]; then
+  repository_root="$(cd -- "${UNITY_REPOSITORY_ROOT}" && pwd -P)"
+else
+  repository_root="$(cd -- "${script_dir}/.." && pwd -P)"
+fi
+
+project_path="${repository_root}/clients/unity/PetCompanion"
+results_path="${UNITY_TEST_RESULTS_DIR:-${project_path}/TestResults}"
+if [[ "${results_path}" != /* ]]; then
+  results_path="${repository_root}/${results_path}"
+fi
 
 usage() {
   printf 'usage: scripts/unity.sh test <editmode|playmode>\n' >&2
@@ -26,7 +36,7 @@ batch_args=(
   -runTests
   -testPlatform "${platform}"
   -testResults "${results_path}/${platform}.xml"
-  -logFile "${results_path}/${platform}.log"
+  -logFile -
 )
 
 if [[ "${UNITY_DRY_RUN:-0}" == "1" ]]; then
@@ -42,4 +52,4 @@ if [[ ! -x "${editor_binary}" ]]; then
 fi
 
 mkdir -p "${results_path}"
-"${editor_binary}" "${batch_args[@]}"
+exec "${editor_binary}" "${batch_args[@]}"

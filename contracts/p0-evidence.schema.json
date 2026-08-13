@@ -1,0 +1,486 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pet-companion.local/contracts/p0-evidence.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "phase_status",
+    "started_at_utc",
+    "ended_at_utc",
+    "repository",
+    "codex",
+    "unity",
+    "commands",
+    "behavior",
+    "identity",
+    "artifacts",
+    "caveats"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "session_id": {"type": "string", "minLength": 1, "maxLength": 160},
+    "phase_status": {
+      "type": "string",
+      "enum": ["running", "failed", "engineering_complete_waiting_for_human"]
+    },
+    "started_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+    "ended_at_utc": {
+      "oneOf": [{"$ref": "#/$defs/utcTimestamp"}, {"type": "null"}]
+    },
+    "repository": {"$ref": "#/$defs/repository"},
+    "codex": {
+      "oneOf": [{"$ref": "#/$defs/codex"}, {"type": "null"}]
+    },
+    "unity": {
+      "oneOf": [{"$ref": "#/$defs/unity"}, {"type": "null"}]
+    },
+    "commands": {
+      "type": "array",
+      "maxItems": 13,
+      "items": {"$ref": "#/$defs/command"}
+    },
+    "behavior": {
+      "oneOf": [{"$ref": "#/$defs/behavior"}, {"type": "null"}]
+    },
+    "identity": {
+      "oneOf": [{"$ref": "#/$defs/identity"}, {"type": "null"}]
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/artifact"}
+    },
+    "caveats": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 1000}
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "phase_status": {"const": "running"},
+        "ended_at_utc": {"type": "null"}
+      }
+    },
+    {
+      "properties": {
+        "phase_status": {"const": "failed"},
+        "ended_at_utc": {"$ref": "#/$defs/utcTimestamp"}
+      },
+      "anyOf": [
+        {"properties": {"caveats": {"minItems": 1}}},
+        {
+          "properties": {
+            "commands": {
+              "contains": {
+                "properties": {
+                  "status": {"enum": ["failed", "timed_out"]}
+                },
+                "required": ["status"]
+              },
+              "minContains": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "properties": {
+        "phase_status": {"const": "engineering_complete_waiting_for_human"},
+        "ended_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "codex": {"$ref": "#/$defs/successfulCodex"},
+        "unity": {"$ref": "#/$defs/unity"},
+        "commands": {
+          "type": "array",
+          "minItems": 13,
+          "maxItems": 13,
+          "items": {
+            "allOf": [
+              {"$ref": "#/$defs/command"},
+              {
+                "properties": {
+                  "status": {"const": "passed"},
+                  "exit_code": {"const": 0}
+                }
+              }
+            ]
+          }
+        },
+        "behavior": {"$ref": "#/$defs/successfulBehavior"},
+        "identity": {"$ref": "#/$defs/successfulIdentity"}
+      }
+    }
+  ],
+  "$defs": {
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-([0-2][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "relativePosixPath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)(?!.*\\\\)[^/\\u0000]+(?:/[^/\\u0000]+)*$"
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty"],
+      "properties": {
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+        "dirty": {"const": false}
+      }
+    },
+    "codex": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cli_version",
+        "app_server_version",
+        "authenticated",
+        "image_generation",
+        "imagegen_skill_ready",
+        "max_concurrent_turns",
+        "concurrency_smoke_passed",
+        "security_canary_passed"
+      ],
+      "properties": {
+        "cli_version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "app_server_version": {"type": "string", "minLength": 1, "maxLength": 200},
+        "authenticated": {"type": "boolean"},
+        "image_generation": {"type": "boolean"},
+        "imagegen_skill_ready": {"type": "boolean"},
+        "max_concurrent_turns": {"type": "integer", "minimum": 1, "maximum": 2},
+        "concurrency_smoke_passed": {"type": "boolean"},
+        "security_canary_passed": {"type": "boolean"}
+      }
+    },
+    "successfulCodex": {
+      "allOf": [
+        {"$ref": "#/$defs/codex"},
+        {
+          "properties": {
+            "authenticated": {"const": true},
+            "image_generation": {"const": true},
+            "imagegen_skill_ready": {"const": true},
+            "concurrency_smoke_passed": {"const": true},
+            "security_canary_passed": {"const": true}
+          }
+        }
+      ]
+    },
+    "unity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "revision", "editmode_artifact", "playmode_artifact"],
+      "properties": {
+        "version": {"type": "string", "minLength": 1, "maxLength": 100},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 200},
+        "editmode_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "playmode_artifact": {"$ref": "#/$defs/relativePosixPath"}
+      }
+    },
+    "behavior": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested_runs", "completed_runs", "degraded_runs", "results_artifact"],
+      "properties": {
+        "requested_runs": {"type": "integer", "minimum": 0},
+        "completed_runs": {"type": "integer", "minimum": 0},
+        "degraded_runs": {"type": "integer", "minimum": 0},
+        "results_artifact": {"$ref": "#/$defs/relativePosixPath"}
+      }
+    },
+    "successfulBehavior": {
+      "allOf": [
+        {"$ref": "#/$defs/behavior"},
+        {
+          "properties": {
+            "requested_runs": {"const": 20},
+            "completed_runs": {"const": 20},
+            "degraded_runs": {"type": "integer", "minimum": 0, "maximum": 2}
+          }
+        }
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_ids",
+        "source_artifact",
+        "runs_root",
+        "artifact_precheck_exit_code",
+        "human_review_status",
+        "final_verifier_exit_code"
+      ],
+      "properties": {
+        "run_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "maxLength": 200},
+          "uniqueItems": true
+        },
+        "source_artifact": {"$ref": "#/$defs/relativePosixPath"},
+        "runs_root": {"$ref": "#/$defs/relativePosixPath"},
+        "artifact_precheck_exit_code": {"type": ["integer", "null"]},
+        "human_review_status": {"type": "string", "enum": ["pending", "complete"]},
+        "final_verifier_exit_code": {"type": ["integer", "null"]}
+      }
+    },
+    "successfulIdentity": {
+      "allOf": [
+        {"$ref": "#/$defs/identity"},
+        {
+          "properties": {
+            "run_ids": {"minItems": 5, "maxItems": 5},
+            "artifact_precheck_exit_code": {"const": 0},
+            "human_review_status": {"const": "pending"},
+            "final_verifier_exit_code": {"type": "null"}
+          }
+        }
+      ]
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "kind", "bytes", "sha256"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relativePosixPath"},
+        "kind": {
+          "type": "string",
+          "enum": [
+            "schema",
+            "wheel_summary",
+            "compatibility_summary",
+            "compatibility_image",
+            "behavior_summary",
+            "identity_source",
+            "identity_view",
+            "identity_manifest",
+            "identity_precheck",
+            "review_contact_sheet",
+            "review_map",
+            "review_template",
+            "unity_xml",
+            "redacted_failure_tail"
+          ]
+        },
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "argv",
+        "started_at_utc",
+        "ended_at_utc",
+        "exit_code",
+        "status",
+        "summary"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "sync",
+            "pytest",
+            "ruff_check",
+            "ruff_format",
+            "wheel",
+            "codex_compatibility",
+            "behavior_bakeoff",
+            "identity_fixture",
+            "identity_bakeoff",
+            "identity_precheck",
+            "unity_editmode",
+            "unity_playmode",
+            "review_packet"
+          ]
+        },
+        "argv": {"type": "array", "items": {"type": "string"}},
+        "started_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "ended_at_utc": {"$ref": "#/$defs/utcTimestamp"},
+        "exit_code": {"type": "integer"},
+        "status": {"type": "string", "enum": ["passed", "failed", "timed_out"]},
+        "summary": {"$ref": "#/$defs/commandSummary"}
+      }
+    },
+    "commandSummary": {
+      "oneOf": [
+        {"$ref": "#/$defs/dependencySyncSummary"},
+        {"$ref": "#/$defs/pytestSummary"},
+        {"$ref": "#/$defs/ruffSummary"},
+        {"$ref": "#/$defs/wheelSummary"},
+        {"$ref": "#/$defs/codexCompatibilitySummary"},
+        {"$ref": "#/$defs/behaviorBakeoffSummary"},
+        {"$ref": "#/$defs/identityFixtureSummary"},
+        {"$ref": "#/$defs/identityBakeoffSummary"},
+        {"$ref": "#/$defs/identityPrecheckSummary"},
+        {"$ref": "#/$defs/unitySummary"},
+        {"$ref": "#/$defs/reviewPacketSummary"},
+        {"$ref": "#/$defs/failureSummary"}
+      ]
+    },
+    "dependencySyncSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "passed"],
+      "properties": {
+        "kind": {"const": "dependency_sync"},
+        "passed": {"type": "boolean"}
+      }
+    },
+    "pytestSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "passed", "tests"],
+      "properties": {
+        "kind": {"const": "pytest"},
+        "passed": {"type": "boolean"},
+        "tests": {"type": "integer", "minimum": 0}
+      }
+    },
+    "ruffSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "passed", "mode"],
+      "properties": {
+        "kind": {"const": "ruff"},
+        "passed": {"type": "boolean"},
+        "mode": {"type": "string", "enum": ["check", "format"]}
+      }
+    },
+    "wheelSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "passed", "contracts"],
+      "properties": {
+        "kind": {"const": "wheel"},
+        "passed": {"type": "boolean"},
+        "contracts": {"const": 5}
+      }
+    },
+    "codexCompatibilitySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "passed",
+        "cli_version",
+        "app_server_version",
+        "max_concurrent_turns",
+        "authenticated",
+        "image_generation",
+        "imagegen_skill_ready",
+        "concurrency_smoke_passed",
+        "security_canary_passed"
+      ],
+      "properties": {
+        "kind": {"const": "codex_compatibility"},
+        "passed": {"type": "boolean"},
+        "cli_version": {"type": "string", "minLength": 1},
+        "app_server_version": {"type": "string", "minLength": 1},
+        "max_concurrent_turns": {"type": "integer", "minimum": 1, "maximum": 2},
+        "authenticated": {"type": "boolean"},
+        "image_generation": {"type": "boolean"},
+        "imagegen_skill_ready": {"type": "boolean"},
+        "concurrency_smoke_passed": {"type": "boolean"},
+        "security_canary_passed": {"type": "boolean"}
+      }
+    },
+    "behaviorBakeoffSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "requested_runs", "completed_runs", "degraded_runs", "max_latency_ms"],
+      "properties": {
+        "kind": {"const": "behavior_bakeoff"},
+        "requested_runs": {"type": "integer", "minimum": 0},
+        "completed_runs": {"type": "integer", "minimum": 0},
+        "degraded_runs": {"type": "integer", "minimum": 0},
+        "max_latency_ms": {"type": "integer", "minimum": 0}
+      }
+    },
+    "identityFixtureSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "bytes", "sha256"],
+      "properties": {
+        "kind": {"const": "identity_fixture"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "identityBakeoffSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runs", "views"],
+      "properties": {
+        "kind": {"const": "identity_bakeoff"},
+        "runs": {"type": "integer", "minimum": 0},
+        "views": {"type": "integer", "minimum": 0}
+      }
+    },
+    "identityPrecheckSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "runs", "views", "source_sha256", "gate1"],
+      "properties": {
+        "kind": {"const": "identity_precheck"},
+        "runs": {"type": "integer", "minimum": 0},
+        "views": {"type": "integer", "minimum": 0},
+        "source_sha256": {"$ref": "#/$defs/sha256"},
+        "gate1": {"const": "not_evaluated"}
+      }
+    },
+    "unitySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "mode", "total", "passed", "failed", "skipped", "inconclusive"],
+      "properties": {
+        "kind": {"const": "unity"},
+        "mode": {"type": "string", "enum": ["editmode", "playmode"]},
+        "total": {"type": "integer", "minimum": 0},
+        "passed": {"type": "integer", "minimum": 0},
+        "failed": {"type": "integer", "minimum": 0},
+        "skipped": {"type": "integer", "minimum": 0},
+        "inconclusive": {"type": "integer", "minimum": 0}
+      }
+    },
+    "reviewPacketSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "candidates", "templates"],
+      "properties": {
+        "kind": {"const": "review_packet"},
+        "candidates": {"type": "integer", "minimum": 0},
+        "templates": {"type": "integer", "minimum": 0}
+      }
+    },
+    "failureSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "category"],
+      "properties": {
+        "kind": {"const": "failure"},
+        "category": {
+          "type": "string",
+          "enum": [
+            "nonzero_exit",
+            "timeout",
+            "dirty_repository",
+            "changed_head",
+            "unsafe_output",
+            "invalid_summary"
+          ]
+        }
+      }
+    }
+  }
+}

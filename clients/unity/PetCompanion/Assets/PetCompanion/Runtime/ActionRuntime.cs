@@ -1,3 +1,4 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using PetCompanion.Contracts;
@@ -91,24 +92,40 @@ namespace PetCompanion.Runtime
     {
         public string CurrentAction { get; private set; } = "idle_observe";
 
+        internal bool LastJsonInputWasRejected { get; private set; }
+
+        public event Action<string> ActionChanged;
+
         public void PlayJson(string json)
         {
             StopAllCoroutines();
             var playback = ActionPlaybackPlan.FromJson(json);
+            LastJsonInputWasRejected = playback.IsFallbackOnly;
             if (playback.IsFallbackOnly)
             {
-                CurrentAction = playback.Frames[0].Action;
+                SetCurrentAction(playback.Frames[0].Action);
                 return;
             }
 
             StartCoroutine(Play(playback));
         }
 
+        internal void PlayLocalAction(string action)
+        {
+            StopAllCoroutines();
+            var selected = action == "idle_observe"
+                || action == "play_ball"
+                || action == "settle"
+                ? action
+                : "idle_observe";
+            SetCurrentAction(selected);
+        }
+
         private IEnumerator Play(ActionPlaybackPlan playback)
         {
             foreach (var frame in playback.Frames)
             {
-                CurrentAction = frame.Action;
+                SetCurrentAction(frame.Action);
                 if (frame.DurationSeconds > 0f)
                 {
                     yield return new WaitForSeconds(
@@ -116,6 +133,12 @@ namespace PetCompanion.Runtime
                     );
                 }
             }
+        }
+
+        private void SetCurrentAction(string action)
+        {
+            CurrentAction = action;
+            ActionChanged?.Invoke(action);
         }
     }
 }

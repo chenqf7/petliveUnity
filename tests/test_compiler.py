@@ -3,7 +3,9 @@ from pet_companion.contracts import load_fixture, validate_action_plan
 
 
 def test_approach_and_settle_compiles_to_bed_sequence() -> None:
-    plan = compile_intent(load_fixture("behavior-intent.valid.json"), available_props={"favorite_bed"})
+    plan = compile_intent(
+        load_fixture("behavior-intent.valid.json"), available_props={"favorite_bed"}
+    )
 
     validate_action_plan(plan)
     assert plan["steps"] == [

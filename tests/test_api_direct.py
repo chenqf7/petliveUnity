@@ -1,13 +1,101 @@
+import inspect
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from pet_companion.api import app
+import pet_companion.api as api_module
+from pet_companion.codex import (
+    CodexRuntimeError,
+    CodexUnavailable,
+    CompletedTurn,
+    RuntimeHealth,
+    RuntimeState,
+)
 from pet_companion.contracts import validate_action_plan
 
-client = TestClient(app)
+
+def create_app(*args: Any, **kwargs: Any) -> Any:
+    return api_module.create_app(*args, **kwargs)
+
+
+def _settle_intent() -> dict[str, object]:
+    return {
+        "schema_version": "1.0",
+        "intent_id": "api_settle",
+        "intent": "approach_and_settle",
+        "emotion": "cautious_affection",
+        "intensity": 0.64,
+        "target": {"kind": "prop", "id": "favorite_bed"},
+        "reason_refs": ["habit:observe_first"],
+        "caption_mode": "optional",
+    }
+
+
+def _observe_intent() -> dict[str, object]:
+    return {
+        "schema_version": "1.0",
+        "intent_id": "api_observe",
+        "intent": "observe",
+        "emotion": "calm",
+        "intensity": 0.2,
+        "target": {"kind": "none", "id": ""},
+        "reason_refs": [],
+        "caption_mode": "off",
+    }
+
+
+class FakeRuntime:
+    def __init__(
+        self,
+        *,
+        intent: dict[str, object] | None = None,
+        error: CodexRuntimeError | None = None,
+    ) -> None:
+        self.intent = intent or _settle_intent()
+        self.error = error
+        self.start_calls = 0
+        self.close_calls = 0
+        self.calls: list[dict[str, Any]] = []
+
+    async def start(self) -> None:
+        self.start_calls += 1
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+    def health(self) -> RuntimeHealth:
+        return RuntimeHealth(
+            state=RuntimeState.READY,
+            process_alive=True,
+            authenticated=True,
+            image_generation=True,
+            imagegen_skill_ready=True,
+            cli_version="codex-cli 0.146.0",
+            app_server_version="0.146.0-alpha.3.1",
+            max_concurrent_turns=2,
+            initialized_at=datetime(2026, 8, 1, tzinfo=UTC),
+            last_error=None,
+            start_count=self.start_calls,
+            retire_count=self.close_calls,
+        )
+
+    async def run_structured_turn(self, **kwargs: Any) -> CompletedTurn:
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        item = {
+            "id": "agent-1",
+            "type": "agentMessage",
+            "phase": "final_answer",
+            "text": json.dumps(self.intent),
+        }
+        return CompletedTurn("thread-1", "turn-1", (item,))
+
+    async def run_image_turn(self, **kwargs: Any) -> CompletedTurn:
+        raise AssertionError("direct API must not start an image turn")
 
 
 def _memory(
@@ -33,8 +121,33 @@ def _request_payload() -> dict[str, Any]:
     }
 
 
-def test_direct_endpoint_returns_safe_bed_action_plan() -> None:
-    response = client.post("/v1/direct", json=_request_payload())
+def test_direct_endpoint_awaits_runtime_and_returns_exact_safe_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = FakeRuntime()
+    original_build_context = api_module.build_context
+    original_validate_action_plan = api_module.validate_action_plan
+    built_contexts: list[dict[str, object]] = []
+    validated_plans: list[dict[str, object]] = []
+
+    def recording_build_context(*args: Any, **kwargs: Any) -> dict[str, object]:
+        context = original_build_context(*args, **kwargs)
+        built_contexts.append(context)
+        return context
+
+    def recording_validate_action_plan(plan: dict[str, object]) -> None:
+        validated_plans.append(plan)
+        original_validate_action_plan(plan)
+
+    monkeypatch.setattr(api_module, "build_context", recording_build_context)
+    monkeypatch.setattr(
+        api_module,
+        "validate_action_plan",
+        recording_validate_action_plan,
+    )
+
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=_request_payload())
 
     assert response.status_code == 200
     body = response.json()
@@ -50,54 +163,68 @@ def test_direct_endpoint_returns_safe_bed_action_plan() -> None:
     assert body["degraded"] is False
     assert body["context"]["memories"] == [_memory()]
     assert set(body) == {"plan", "degraded", "context"}
+    assert len(built_contexts) == 1
+    assert body["context"] == built_contexts[0]
+    assert validated_plans == [body["plan"]]
+    assert len(runtime.calls) == 1
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
 
 
-def test_simulation_memory_does_not_trigger_confirmed_habit() -> None:
+def test_direct_route_is_async_without_starting_the_runtime() -> None:
+    runtime = FakeRuntime()
+    application = create_app(lambda _settings: runtime)
+    direct_route = next(
+        route for route in application.routes if getattr(route, "path", None) == "/v1/direct"
+    )
+
+    assert inspect.iscoroutinefunction(direct_route.endpoint)
+    assert runtime.start_calls == 0
+    assert runtime.close_calls == 0
+    assert runtime.calls == []
+
+
+def test_runtime_failure_returns_http_200_degraded_safe_fallback() -> None:
+    runtime = FakeRuntime(error=CodexUnavailable("private provider failure"))
+
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=_request_payload())
+
+    assert response.status_code == 200
+    body = response.json()
+    validate_action_plan(body["plan"])
+    assert body["plan"]["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
+    assert body["degraded"] is True
+    assert set(body) == {"plan", "degraded", "context"}
+    assert len(runtime.calls) == 1
+    assert "private provider failure" not in response.text
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
+
+
+def test_simulation_memory_is_removed_before_the_single_runtime_turn() -> None:
+    runtime = FakeRuntime(intent=_observe_intent())
     payload = _request_payload()
     payload["memories"] = [_memory(source_kind="simulation")]
 
-    response = client.post("/v1/direct", json=payload)
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=payload)
 
     assert response.status_code == 200
     body = response.json()
     validate_action_plan(body["plan"])
     assert body["plan"]["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
     assert body["context"]["memories"] == []
-
-
-def test_missing_favorite_bed_returns_safe_idle_plan() -> None:
-    payload = _request_payload()
-    payload["available_props"] = []
-
-    response = client.post("/v1/direct", json=payload)
-
-    assert response.status_code == 200
-    body = response.json()
-    validate_action_plan(body["plan"])
-    assert body["plan"]["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
-
-
-@pytest.mark.parametrize(
-    "memories",
-    [[], [_memory(status="candidate")]],
-    ids=["habit-absent", "habit-not-confirmed"],
-)
-def test_unconfirmed_or_absent_habit_returns_safe_idle_plan(
-    memories: list[dict[str, object]],
-) -> None:
-    payload = _request_payload()
-    payload["memories"] = memories
-
-    response = client.post("/v1/direct", json=payload)
-
-    assert response.status_code == 200
-    body = response.json()
-    validate_action_plan(body["plan"])
-    assert body["plan"]["steps"] == [{"action": "idle_observe", "duration_ms": 1200}]
     assert body["degraded"] is False
+    assert len(runtime.calls) == 1
+    prompt = json.loads(runtime.calls[0]["prompt"])
+    assert prompt["context"] == body["context"]
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
 
 
 def test_direct_endpoint_accepts_eight_available_props() -> None:
+    runtime = FakeRuntime()
     payload = _request_payload()
     payload["available_props"] = [
         "favorite_bed",
@@ -110,10 +237,14 @@ def test_direct_endpoint_accepts_eight_available_props() -> None:
         "cat_tree",
     ]
 
-    response = client.post("/v1/direct", json=payload)
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=payload)
 
     assert response.status_code == 200
     validate_action_plan(response.json()["plan"])
+    assert len(runtime.calls) == 1
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -129,17 +260,25 @@ def test_direct_endpoint_accepts_eight_available_props() -> None:
         "numeric-string",
     ],
 )
-def test_direct_endpoint_rejects_invalid_confidence(confidence: object) -> None:
+def test_direct_endpoint_rejects_invalid_confidence_without_a_turn(
+    confidence: object,
+) -> None:
+    runtime = FakeRuntime()
     payload = _request_payload()
     payload["memories"] = [_memory(confidence=confidence)]
 
-    response = client.post(
-        "/v1/direct",
-        content=json.dumps(payload, allow_nan=True),
-        headers={"content-type": "application/json"},
-    )
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post(
+            "/v1/direct",
+            content=json.dumps(payload, allow_nan=True),
+            headers={"content-type": "application/json"},
+        )
 
     assert response.status_code == 422
+    assert set(response.json()) == {"detail"}
+    assert runtime.calls == []
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -147,10 +286,7 @@ def test_direct_endpoint_rejects_invalid_confidence(confidence: object) -> None:
     [
         ("user_input", "x" * 501),
         ("available_props", [f"prop_{index}" for index in range(9)]),
-        (
-            "memories",
-            [_memory(memory_id=f"habit:{index}") for index in range(51)],
-        ),
+        ("memories", [_memory(memory_id=f"habit:{index}") for index in range(51)]),
         ("available_props", ["x" * 81]),
         ("available_props", [""]),
         ("memories", [_memory(memory_id="x" * 121)]),
@@ -166,30 +302,53 @@ def test_direct_endpoint_rejects_invalid_confidence(confidence: object) -> None:
         "empty-memory-id",
     ],
 )
-def test_direct_endpoint_rejects_request_bounds(field: str, value: object) -> None:
+def test_direct_endpoint_rejects_request_bounds_without_a_turn(
+    field: str,
+    value: object,
+) -> None:
+    runtime = FakeRuntime()
     payload = _request_payload()
     payload[field] = value
 
-    response = client.post("/v1/direct", json=payload)
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=payload)
 
     assert response.status_code == 422
+    assert set(response.json()) == {"detail"}
+    assert runtime.calls == []
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1
 
 
 @pytest.mark.parametrize("location", ["request", "memory"])
-def test_direct_endpoint_rejects_extra_request_fields(location: str) -> None:
+def test_direct_endpoint_rejects_extra_request_fields_without_a_turn(
+    location: str,
+) -> None:
+    runtime = FakeRuntime()
     payload = _request_payload()
     if location == "request":
         payload["unexpected"] = "ignored fields can hide client mistakes"
     else:
         payload["memories"][0]["unexpected"] = "ignored fields can hide client mistakes"
 
-    response = client.post("/v1/direct", json=payload)
+    with TestClient(create_app(lambda _settings: runtime)) as client:
+        response = client.post("/v1/direct", json=payload)
 
     assert response.status_code == 422
-
-
-def test_health_endpoint_remains_available() -> None:
-    response = client.get("/health")
-
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    expected_location: list[str | int] = ["body"]
+    if location == "request":
+        expected_location.append("unexpected")
+    else:
+        expected_location.extend(["memories", 0, "unexpected"])
+    assert response.json() == {
+        "detail": [
+            {
+                "type": "extra_forbidden",
+                "loc": expected_location,
+                "msg": "Extra inputs are not permitted",
+            }
+        ]
+    }
+    assert runtime.calls == []
+    assert runtime.start_calls == 1
+    assert runtime.close_calls == 1

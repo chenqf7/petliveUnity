@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
@@ -31,6 +32,492 @@ namespace PetCompanion.Tests
             + "],"
             + "\"interrupt_policy\":\"at_safe_transition\","
             + "\"fallback_action\":\"idle_observe\"}";
+
+        [Test]
+        public void AvatarViewShowsOnlyRequestedThreeQuarterRenderer()
+        {
+            var gameObject = new GameObject("avatar-view");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(front, threeQuarter, side);
+                view.Show(AvatarAngle.ThreeQuarter);
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.ThreeQuarter)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.True);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewSelectsSideRendererForNinetyDegreeHeading()
+        {
+            var gameObject = new GameObject("heading-avatar-view");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(front, threeQuarter, side);
+                view.SetHeading(90f);
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewReconfigurationDisablesOldRenderers()
+        {
+            var gameObject = new GameObject("reconfigured-avatar-view");
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var newFront = CreateChildRenderer(
+                    gameObject,
+                    "new-front"
+                );
+                var newThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "new-three-quarter"
+                );
+                var newSide = CreateChildRenderer(
+                    gameObject,
+                    "new-side"
+                );
+                var view = gameObject.AddComponent<AvatarView>();
+
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+                view.Configure(newFront, newThreeQuarter, newSide);
+
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(newFront.enabled, Is.True);
+                Assert.That(newThreeQuarter.enabled, Is.False);
+                Assert.That(newSide.enabled, Is.False);
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Front)
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewReconfigurationDisablesSurvivingOldRenderers()
+        {
+            var gameObject = new GameObject(
+                "destroyed-renderer-avatar-view"
+            );
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var newFront = CreateChildRenderer(
+                    gameObject,
+                    "new-front"
+                );
+                var newThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "new-three-quarter"
+                );
+                var newSide = CreateChildRenderer(
+                    gameObject,
+                    "new-side"
+                );
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+
+                Object.DestroyImmediate(oldThreeQuarter.gameObject);
+                view.Configure(newFront, newThreeQuarter, newSide);
+
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(newFront.enabled, Is.True);
+                Assert.That(newThreeQuarter.enabled, Is.False);
+                Assert.That(newSide.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void AvatarViewRejectsDuplicateRenderersAtomically()
+        {
+            var gameObject = new GameObject("duplicate-avatar-view");
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var duplicate = CreateChildRenderer(
+                    gameObject,
+                    "duplicate"
+                );
+                var candidateSide = CreateChildRenderer(
+                    gameObject,
+                    "candidate-side"
+                );
+                duplicate.enabled = false;
+                candidateSide.enabled = false;
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(oldFront, oldThreeQuarter, oldSide);
+                view.Show(AvatarAngle.Side);
+
+                Assert.Throws<System.ArgumentException>(
+                    () => view.Configure(
+                        duplicate,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(oldFront.enabled, Is.False);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.True);
+                Assert.That(duplicate.enabled, Is.False);
+                Assert.That(candidateSide.enabled, Is.False);
+
+                view.Show(AvatarAngle.Front);
+
+                Assert.That(oldFront.enabled, Is.True);
+                Assert.That(oldThreeQuarter.enabled, Is.False);
+                Assert.That(oldSide.enabled, Is.False);
+                Assert.That(duplicate.enabled, Is.False);
+                Assert.That(candidateSide.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderCreatesThreeAngleSprites()
+        {
+            var gameObject = new GameObject(
+                "validation-placeholder"
+            );
+            gameObject.SetActive(false);
+
+            try
+            {
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+
+                view.Configure(front, threeQuarter, side);
+                placeholder.Configure(
+                    front,
+                    threeQuarter,
+                    side
+                );
+                gameObject.SetActive(true);
+
+                yield return null;
+
+                Assert.That(front.sprite, Is.Not.Null);
+                Assert.That(threeQuarter.sprite, Is.Not.Null);
+                Assert.That(side.sprite, Is.Not.Null);
+                Assert.That(front.enabled, Is.True);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderReconfigurationIsAtomic()
+        {
+            var gameObject = new GameObject(
+                "atomic-validation-placeholder"
+            );
+            gameObject.SetActive(false);
+
+            try
+            {
+                var oldFront = CreateChildRenderer(
+                    gameObject,
+                    "old-front"
+                );
+                var oldThreeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "old-three-quarter"
+                );
+                var oldSide = CreateChildRenderer(
+                    gameObject,
+                    "old-side"
+                );
+                var duplicate = CreateChildRenderer(
+                    gameObject,
+                    "duplicate"
+                );
+                var candidateSide = CreateChildRenderer(
+                    gameObject,
+                    "candidate-side"
+                );
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+                placeholder.Configure(
+                    oldFront,
+                    oldThreeQuarter,
+                    oldSide
+                );
+
+                Assert.Throws<System.ArgumentNullException>(
+                    () => placeholder.Configure(
+                        null,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+                Assert.Throws<System.ArgumentException>(
+                    () => placeholder.Configure(
+                        duplicate,
+                        duplicate,
+                        candidateSide
+                    )
+                );
+
+                gameObject.SetActive(true);
+                yield return null;
+
+                Assert.That(oldFront.sprite, Is.Not.Null);
+                Assert.That(oldThreeQuarter.sprite, Is.Not.Null);
+                Assert.That(oldSide.sprite, Is.Not.Null);
+                Assert.That(duplicate.sprite, Is.Null);
+                Assert.That(candidateSide.sprite, Is.Null);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator ValidationPlaceholderPreservesExistingSprite()
+        {
+            var gameObject = new GameObject(
+                "preserving-validation-placeholder"
+            );
+            gameObject.SetActive(false);
+            var texture = new Texture2D(1, 1);
+            var existingSprite = Sprite.Create(
+                texture,
+                new Rect(0f, 0f, 1f, 1f),
+                new Vector2(0.5f, 0.5f),
+                1f
+            );
+
+            try
+            {
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                front.sprite = existingSprite;
+                var placeholder =
+                    gameObject
+                        .AddComponent<ValidationAvatarPlaceholder>();
+                placeholder.Configure(
+                    front,
+                    threeQuarter,
+                    side
+                );
+
+                gameObject.SetActive(true);
+                yield return null;
+
+                Assert.That(front.sprite, Is.SameAs(existingSprite));
+                Assert.That(threeQuarter.sprite, Is.Not.Null);
+                Assert.That(side.sprite, Is.Not.Null);
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+                Object.Destroy(existingSprite);
+                Object.Destroy(texture);
+            }
+        }
+
+        [Test]
+        public void ValidationDemoStartsWithValidatedLookAtAction()
+        {
+            var gameObject = new GameObject("validation-demo");
+            gameObject.SetActive(false);
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+                var client =
+                    gameObject.AddComponent<BackendClient>();
+                var front = CreateChildRenderer(
+                    gameObject,
+                    "front"
+                );
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                var controller =
+                    gameObject
+                        .AddComponent<ValidationSceneController>();
+                controller.Configure(runtime, client, view);
+                gameObject.SetActive(true);
+
+                controller.PlayDemo();
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("look_at")
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator DirectWithNullInputQuicklyUsesSafeIdle()
+        {
+            var gameObject = new GameObject(
+                "invalid-input-direct-client"
+            );
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+                var client =
+                    gameObject.AddComponent<BackendClient>();
+                runtime.PlayJson(LongActionPlanJson);
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("look_at")
+                );
+                var idleTransitions = 0;
+                runtime.ActionChanged += action =>
+                {
+                    if (action == "idle_observe")
+                    {
+                        idleTransitions++;
+                    }
+                };
+
+                Assert.DoesNotThrow(() => client.Direct(null));
+                yield return null;
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+                Assert.That(idleTransitions, Is.EqualTo(1));
+            }
+            finally
+            {
+                Object.Destroy(gameObject);
+            }
+        }
 
         [TestCase("\"quoted\"")]
         [TestCase(@"C:\pet\favorite_bed")]
@@ -446,6 +933,174 @@ namespace PetCompanion.Tests
             );
         }
 
+        [TestCase("walk_to", AvatarAngle.Side)]
+        [TestCase("withdraw", AvatarAngle.Side)]
+        [TestCase("play_ball", AvatarAngle.Side)]
+        [TestCase("look_at", AvatarAngle.ThreeQuarter)]
+        [TestCase("enter_bed", AvatarAngle.ThreeQuarter)]
+        [TestCase("turn_in_bed", AvatarAngle.ThreeQuarter)]
+        [TestCase("idle_observe", AvatarAngle.Front)]
+        [TestCase("greet", AvatarAngle.Front)]
+        [TestCase("settle", AvatarAngle.Front)]
+        [TestCase("unexpected", AvatarAngle.Front)]
+        [TestCase(null, AvatarAngle.Front)]
+        public void AvatarActionPresenterResolvesExpectedAngle(
+            string action,
+            AvatarAngle expected
+        )
+        {
+            Assert.That(
+                AvatarActionPresenter.ResolveAngle(action),
+                Is.EqualTo(expected)
+            );
+        }
+
+        [Test]
+        public void PresenterToleratesUnconfiguredAvatarView()
+        {
+            var gameObject = new GameObject("unconfigured-presenter");
+
+            try
+            {
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+
+                Assert.DoesNotThrow(
+                    () =>
+                        gameObject
+                            .AddComponent<AvatarActionPresenter>()
+                );
+                var view = gameObject.GetComponent<AvatarView>();
+                Assert.That(view, Is.Not.Null);
+
+                Assert.DoesNotThrow(
+                    () => runtime.PlayLocalAction("play_ball")
+                );
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("play_ball")
+                );
+
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                view.Configure(front, threeQuarter, side);
+
+                Assert.DoesNotThrow(
+                    () => runtime.PlayLocalAction("play_ball")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void PresenterShowsOnlySideRendererForLocalPlayBall()
+        {
+            var gameObject = new GameObject("presented-avatar");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                gameObject.AddComponent<AvatarActionPresenter>();
+
+                runtime.PlayLocalAction("play_ball");
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("play_ball")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Side)
+                );
+                Assert.That(front.enabled, Is.False);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.True);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [Test]
+        public void UnknownLocalActionFallsBackToIdleAndFront()
+        {
+            var gameObject = new GameObject("fallback-avatar");
+
+            try
+            {
+                var front = CreateChildRenderer(gameObject, "front");
+                var threeQuarter = CreateChildRenderer(
+                    gameObject,
+                    "three-quarter"
+                );
+                var side = CreateChildRenderer(gameObject, "side");
+                var runtime = gameObject.AddComponent<ActionRuntime>();
+                var view = gameObject.AddComponent<AvatarView>();
+                view.Configure(front, threeQuarter, side);
+                gameObject.AddComponent<AvatarActionPresenter>();
+                runtime.PlayLocalAction("play_ball");
+
+                runtime.PlayLocalAction("walk_to");
+
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+                Assert.That(
+                    view.CurrentAngle,
+                    Is.EqualTo(AvatarAngle.Front)
+                );
+                Assert.That(front.enabled, Is.True);
+                Assert.That(threeQuarter.enabled, Is.False);
+                Assert.That(side.enabled, Is.False);
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator PlaybackPublishesEveryActionInOrder()
+        {
+            var gameObject = new GameObject("runtime-events");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var actions = new List<string>();
+            runtime.ActionChanged += actions.Add;
+
+            runtime.PlayJson(TwoStepPlanJson);
+            yield return new WaitForSeconds(0.15f);
+            yield return new WaitForSeconds(0.3f);
+
+            CollectionAssert.AreEqual(
+                new[] { "look_at", "settle", "idle_observe" },
+                actions
+            );
+            Object.Destroy(gameObject);
+        }
+
         [UnityTest]
         public IEnumerator InvalidPlanFallsBackToIdle()
         {
@@ -456,6 +1111,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
+            Assert.That(runtime.LastJsonInputWasRejected, Is.False);
 
             runtime.PlayJson(
                 "{\"schema_version\":\"1.0\","
@@ -465,6 +1121,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
+            Assert.That(runtime.LastJsonInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(
@@ -485,6 +1142,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("look_at")
             );
+            Assert.That(runtime.LastJsonInputWasRejected, Is.False);
 
             yield return new WaitForSeconds(0.15f);
             Assert.That(
@@ -516,6 +1174,7 @@ namespace PetCompanion.Tests
                 runtime.CurrentAction,
                 Is.EqualTo("idle_observe")
             );
+            Assert.That(runtime.LastJsonInputWasRejected, Is.True);
 
             yield return new WaitForSeconds(0.3f);
             Assert.That(
@@ -523,6 +1182,56 @@ namespace PetCompanion.Tests
                 Is.EqualTo("idle_observe")
             );
             Object.Destroy(gameObject);
+        }
+
+        [Test]
+        public void LocalActionPreservesLastJsonRejectionState()
+        {
+            var gameObject = new GameObject(
+                "runtime-json-rejection-state"
+            );
+
+            try
+            {
+                var runtime =
+                    gameObject.AddComponent<ActionRuntime>();
+
+                runtime.PlayJson("{");
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.True
+                );
+
+                runtime.PlayLocalAction("settle");
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("settle")
+                );
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.True
+                );
+
+                runtime.PlayJson(TwoStepPlanJson);
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.False
+                );
+
+                runtime.PlayLocalAction("not-allowed");
+                Assert.That(
+                    runtime.CurrentAction,
+                    Is.EqualTo("idle_observe")
+                );
+                Assert.That(
+                    runtime.LastJsonInputWasRejected,
+                    Is.False
+                );
+            }
+            finally
+            {
+                Object.DestroyImmediate(gameObject);
+            }
         }
 
         [UnityTest]
@@ -542,6 +1251,23 @@ namespace PetCompanion.Tests
                     || selected == "settle",
                 Is.True
             );
+            Object.Destroy(gameObject);
+        }
+
+        [UnityTest]
+        public IEnumerator AutonomousLoopRoutesSelectionThroughRuntime()
+        {
+            var gameObject = new GameObject("routed-life-loop");
+            var runtime = gameObject.AddComponent<ActionRuntime>();
+            var lifeLoop = gameObject.AddComponent<AutonomousLifeLoop>();
+            lifeLoop.ConfigureDecisionIntervalForTest(0f);
+            string selected = null;
+            lifeLoop.ActionSelected += action => selected = action;
+
+            yield return null;
+
+            Assert.That(selected, Is.Not.Null);
+            Assert.That(runtime.CurrentAction, Is.EqualTo(selected));
             Object.Destroy(gameObject);
         }
 
@@ -592,6 +1318,16 @@ namespace PetCompanion.Tests
             }
 
             Object.Destroy(gameObject);
+        }
+
+        private static SpriteRenderer CreateChildRenderer(
+            GameObject parent,
+            string name
+        )
+        {
+            var child = new GameObject(name);
+            child.transform.SetParent(parent.transform, false);
+            return child.AddComponent<SpriteRenderer>();
         }
     }
 }

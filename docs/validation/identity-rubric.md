@@ -1,5 +1,13 @@
 # Identity Bake-off Rubric
 
+## Engineering prerequisite
+
+Run the identity fixture and bake-off commands as the same local user who has
+completed `codex login`. No model credential belongs in the project environment
+or repository. Before human scoring begins, retain the generated source, all
+five complete run directories, and their manifests in the access-controlled
+evidence set.
+
 ## Review procedure
 
 For each run, compare the same source image with all three generated views:
@@ -10,6 +18,17 @@ Use the same three reviewers for all five runs. Each reviewer must score every
 run independently and blind to the other reviewers' scores. Reviewers must not
 discuss or copy ratings before the CSV is complete, and the same person must
 not appear more than once for a run under a second name.
+
+Build one blind review packet only after the five artifact runs pass the
+artifact-only precheck. Give each reviewer their own numbered blank CSV and the
+five contact sheets labelled only `A` through `E`. Do not give any reviewer the
+blind map, another reviewer's file, or access to another reviewer's scores.
+Each reviewer completes only their own file and returns it independently.
+
+After all three reviewers have returned their completed files, the finalizer
+maps the blind candidate labels back to run IDs and recomputes `total` and
+`pass`. This normalization verifies format and arithmetic only: it cannot prove
+that the named reviewers are real people or that their work was independent.
 
 ## Scoring
 
